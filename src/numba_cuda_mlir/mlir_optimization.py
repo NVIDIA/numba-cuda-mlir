@@ -358,6 +358,10 @@ def _prepare_llvm_ir(module, dump=False) -> bytes:
         get_nvptx64_datalayout(nvvm_ir_version)
     )
     gpu_mod.operation.attributes["llvm.target_triple"] = ir.StringAttr.get(NVPTX64_TRIPLE)
+    # Conversion-generated declarations must not inherit a caller's DISubprogram.
+    for op in gpu_mod.regions[0].blocks[0].operations:
+        if isinstance(op, llvm.LLVMFuncOp) and not op.body.blocks:
+            op.location = ir.Location.unknown()
 
     from numba_cuda_mlir._cext import downgrade_for_libnvvm
 

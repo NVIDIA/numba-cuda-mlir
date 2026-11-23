@@ -6,28 +6,30 @@ import operator
 from numba_cuda_mlir._mlir import ir
 from numba_cuda_mlir._mlir.dialects import arith, cf, func, math
 from numba_cuda_mlir.lowering_utilities import constant, get_or_insert_function
+from numba_cuda_mlir.lowering_utilities.module_assembly import CalleeRef, FunctionRef
 from numba_cuda_mlir import mlir_lowering
 from numba_cuda_mlir.numba_cuda import types
+from numba_cuda_mlir.numba_cuda.compiler import run_frontend
 from numba_cuda_mlir.numba_cuda.core import ir as numba_ir
 from numba_cuda_mlir.numba_cuda.core.errors import TypingError
 from numba_cuda_mlir.runtime_errors import ErrorCode
-from numba_cuda_mlir.tools import generate_mangled_name
+from numba_cuda_mlir.experimental.host import call_graph
+from numba_cuda_mlir.tools import get_dispatcher_symbol
+from numba_cuda_mlir.experimental.host.dispatcher import Dispatcher as HostDispatcher
 
 
 class Lower(mlir_lowering.MLIRLower):
-    def setup_func_op(self):
-        args = [self.get_mlir_type(arg) for arg in self.fndesc.argtypes]
-        results = (
-            []
-            if isinstance(self.fndesc.restype, types.NoneType)
-            else [self.get_return_type(self.fndesc.restype)]
+    def get_function_type(self, args, return_type):
+        return ir.FunctionType.get(
+            [self.get_mlir_type(arg) for arg in args],
+            [] if isinstance(return_type, types.NoneType) else [self.get_return_type(return_type)],
         )
-        name = generate_mangled_name(self.fndesc.qualname, self.fndesc.argtypes)
-        self.metadata["host_symbol_name"] = name
+
+    def setup_func_op(self):
+        name = self.get_function_name()
+        function_type = self.get_function_type(self.fndesc.argtypes, self.fndesc.restype)
         with ir.InsertionPoint(self.mlir_module.body):
-            self.mlir_funcOp = func.FuncOp(
-                name, ir.FunctionType.get(args, results), loc=self.mlir_loc
-            )
+            self.mlir_funcOp = func.FuncOp(name, function_type, loc=self.mlir_loc)
             self.mlir_funcOp.attributes["llvm.emit_c_interface"] = ir.UnitAttr.get()
             self.mlir_funcOp.add_entry_block()
 
@@ -67,7 +69,11 @@ class Lower(mlir_lowering.MLIRLower):
             func.call(
                 [],
                 callback.name.value,
-                [arith.constant(ir.IntegerType.get_signless(32), code)],
+                [
+                    arith.constant(ir.IntegerType.get_signless(32), code)
+                    if isinstance(code, int)
+                    else code
+                ],
             )
             results = self.mlir_funcOp.function_type.value.results
             func.ReturnOp(
@@ -165,17 +171,67 @@ class Lower(mlir_lowering.MLIRLower):
         typ = self.get_numba_type(target.name)
         # Module attributes identifying supported scalar constructors may be
         # resolved by shared lowering; scalar/custom attribute access is not.
-        if not isinstance(typ, types.NumberClass):
+        if not isinstance(typ, (types.NumberClass, types.Dispatcher)):
             raise TypingError(f"host_jit does not support attribute access {attr!r}")
         super().lower_getattr_assign(target, value, attr)
 
+    def declare_callee(self, callee, signature) -> CalleeRef:
+        if not isinstance(callee, HostDispatcher):
+            return super().declare_callee(callee, signature)
+        symbol = get_dispatcher_symbol(callee, signature.args)
+        specialization = call_graph.pending_body(symbol)
+        caller_symbol = self.mlir_funcOp.name.value
+        if specialization is None or specialization.result is not None:
+            cres = callee.compile_for_call(signature)
+            reference = self.declare_compiled_function(cres)
+        else:
+            reference = self.declare_forward_callee(specialization, signature)
+
+        call_graph.record_dependency(caller_symbol, symbol)
+        return reference
+
+    def _lower_host_call(self, target, dispatcher, args, expr):
+        signature = self.fndesc.calltypes[expr]
+        callee = self.declare_callee(dispatcher, signature)
+        operands = [
+            super(Lower, self).lower_cast(
+                self.get_numba_type(arg.name), arg_type, self.load_var(arg)
+            )
+            for arg, arg_type in zip(args, signature.args, strict=True)
+        ]
+        result = func.CallOp(callee.function_type.results, callee.symbol, operands)
+        inline_policy = dispatcher.targetoptions["inline"]
+        inline = inline_policy == "always" or (
+            callable(inline_policy)
+            and inline_policy(expr, self.func_ir, run_frontend(dispatcher.py_func))
+        )
+        # Inlining recursive back edges can repeatedly expand the same cycle.
+        if not inline or not isinstance(callee, FunctionRef):
+            result.attributes["no_inline"] = ir.UnitAttr.get()
+        status = get_or_insert_function(
+            "host_scalar_status",
+            ir.FunctionType.get([], [ir.IntegerType.get_signless(32)]),
+            self.mlir_module.operation,
+        )
+        status.attributes["llvm.emit_c_interface"] = ir.UnitAttr.get()
+        code = func.call([ir.IntegerType.get_signless(32)], status.name.value, [])
+        self._fail_if(arith.cmpi(arith.CmpIPredicate.ne, code, arith.constant(code.type, 0)), code)
+        with ir.InsertionPoint(self._host_active_block):
+            value = (
+                self.from_return(signature.return_type, result.results[0])
+                if result.results
+                else None
+            )
+            self.store_var(target, value)
+
     def lower_call_expr_assign(self, target, fn, args, kws, expr=None):
-        value = self.load_var(fn)
         typ = self.get_numba_type(fn.name)
+        if isinstance(typ, types.Dispatcher) and isinstance(typ.dispatcher, HostDispatcher):
+            return self._lower_host_call(target, typ.dispatcher, args, expr)
+        value = self.load_var(fn)
         if value not in (range, bool, int, float, abs) and not isinstance(typ, types.NumberClass):
             raise TypingError(
-                f"host_jit does not support calls to {getattr(value, '__qualname__', value)!r}; "
-                "only range and scalar constructors/abs are supported"
+                f"host_jit does not support calls to {getattr(value, '__qualname__', value)!r}"
             )
         if value not in (range, abs) and (kws or len(args) != 1):
             raise TypingError("host_jit scalar constructors require one positional argument")

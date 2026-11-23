@@ -52,7 +52,11 @@ from numba_cuda_mlir.lowering_utilities import (
     memref_descriptor_type,
     storage_itemsize_bytes,
 )
-from numba_cuda_mlir.lowering_utilities.module_assembly import FunctionRef, ModuleAssembly
+from numba_cuda_mlir.lowering_utilities.module_assembly import (
+    CalleeRef,
+    FunctionRef,
+    ModuleAssembly,
+)
 from numba_cuda_mlir.compiler import (
     ExternFunction,
     ExternMLIRLibraryFunction,
@@ -262,13 +266,49 @@ class MLIRLower(object):
     def _record_ltoirs_from_linker(self, linker):
         self._linked_ltoirs.extend(linker._ltoirs.values())
 
-    def declare_compiled_function(self, cres, symbol: str) -> FunctionRef:
+    def declare_callee(self, callee, signature) -> CalleeRef:
+        """Return the typed symbol for a call in the current module."""
+        if isinstance(callee, types.RecursiveCall):
+            dispatcher = callee.dispatcher_type.dispatcher
+            pending = dispatcher.pending_specialization(signature.args)
+            if pending is not None:
+                return self.declare_forward_callee(pending, signature)
+            callee = self._resolve_device_dispatcher(dispatcher)
+            signature = signature.args
+        return self.declare_compiled_function(callee.compile_for_call(signature))
+
+    def declare_forward_callee(self, pending, signature):
+        """Declare a recursive edge while its destination body is still compiling."""
+        if pending.symbol == self.mlir_funcOp.name.value:
+            return CalleeRef(pending.symbol, self.mlir_funcOp.function_type.value)
+        function_type = self.get_function_type(signature.args, signature.return_type)
+        scope = self._mlir_gpu_module or self.mlir_module.operation
+        get_or_insert_function(pending.symbol, function_type, scope)
+        self.metadata.setdefault("forward_callees", set()).add((pending, signature.return_type))
+        return CalleeRef(pending.symbol, function_type)
+
+    def declare_compiled_function(self, cres) -> FunctionRef:
         """Record callee requirements and declare its typed MLIR entry point."""
         metadata = cres.metadata
-        unit = metadata["mlir_unit"]
+        entry = metadata["mlir_entry"]
+        unit = entry.unit
         if id(unit) not in self._recorded_compiled_units:
             self._recorded_compiled_units[id(unit)] = unit
             self._callee_needs_nrt |= metadata.get("needs_nrt", False)
+            for pending, return_type in metadata.get("forward_callees", ()):
+                # Host assembles outstanding bodies when building its executable.
+                # A CUDA caller imports them directly into its GPU module.
+                if self._mlir_gpu_module is None:
+                    self.metadata.setdefault("forward_callees", set()).add((pending, return_type))
+                elif pending.symbol == self.mlir_funcOp.name.value:
+                    if return_type != self.fndesc.restype:
+                        raise errors.TypingError(
+                            "recursive device call has inconsistent return type"
+                        )
+                elif pending.result is not None:
+                    self.declare_compiled_function(pending.result)
+                else:
+                    self.metadata.setdefault("forward_callees", set()).add((pending, return_type))
             if self._mlir_gpu_module is not None:
                 if metadata.get("has_runtime_sized_shared_memory", False):
                     self.metadata["has_runtime_sized_shared_memory"] = True
@@ -285,7 +325,17 @@ class MLIRLower(object):
                     for callback in metadata.get(key, ()):
                         if callback not in callbacks:
                             callbacks.append(callback)
-        return self.module_assembly.declare(unit, symbol)
+        return self.module_assembly.declare(unit, entry.symbol)
+
+    def get_function_name(self):
+        """Select the dispatcher's ABI name or the standalone compilation name."""
+        abi_info = self.targetoptions.get("abi_info") or {}
+        if abi_name := abi_info.get("abi_name"):
+            return abi_name
+        return generate_mangled_name(
+            self.fndesc.qualname,
+            [argtype for argtype in self.fndesc.argtypes if not _is_omitted_arg(argtype)],
+        )
 
     def _collect_poly_dbg_types(self):
         """Scan function body to collect polymorphic debug types."""
@@ -389,6 +439,11 @@ class MLIRLower(object):
                 if needs_nrt:
                     self._emit_nrt_function_bodies()
                 self._materialize_deferred_dbg_declare_attrs()
+                self.metadata["mlir_entry"] = FunctionRef(
+                    ir.StringAttr(self.mlir_funcOp.attributes["sym_name"]).value,
+                    self.mlir_funcOp.function_type.value,
+                    self.metadata["mlir_unit"],
+                )
                 assert self.metadata
                 self.metadata["mlir_module"] = self.mlir_module
                 self.metadata["_mlir_has_debug_info"] = self._di_subprogram is not None
@@ -560,6 +615,18 @@ extern "C" __global__ void
             generated_symbols, origin=emit_nrt_functions
         )
 
+    def get_function_type(self, args, return_type):
+        inputs = [
+            self.get_argument_type(leaf)
+            for arg in args
+            if not _is_omitted_arg(arg)
+            for leaf in self._flatten_type(arg)
+        ]
+        results = [self.get_return_type(leaf) for leaf in self._flatten_type(return_type)]
+        return ir.FunctionType.get(
+            inputs, [ty for ty in results if not isinstance(ty, ir.NoneType)]
+        )
+
     def setup_func_op(self):
         # Setup MLIR funcOp
         logging.info(f"Setting up funcOp for {self.fndesc.qualname}")
@@ -586,32 +653,8 @@ extern "C" __global__ void
             self._mlir_gpu_module = gpu.GPUModuleOp(targets=targets, sym_name=get_gpu_module_name())
 
         with ir.InsertionPoint(self.mlir_gpu_module.bodyRegion.blocks.append()):
-            # arguments with default values are represented as Omitted type in Numba,
-            # these arguments are ignored when construct the MLIR function signatures
-            # ommited arguments will be initialized at the beginning of the MLIR function.
-            #
-            # Note: this approach is different from clang and other compilers, which
-            # embedded default values at function callsite instead of initializing them
-            # at the beginning of the callee function. The reason is simply because this
-            # lowering class does not have a global view of the invoked user-defined function
-            # due to the nature of jit compilation.
-            non_omitted_argtypes = [
-                argty for argty in self.fndesc.argtypes if not _is_omitted_arg(argty)
-            ]
-            # Flatten tuple types for MLIR function signature
-            flat_argtypes = []
-            for argty in non_omitted_argtypes:
-                flat_argtypes.extend(self._flatten_type(argty))
-            argtypes = [self.get_argument_type(argtype) for argtype in flat_argtypes]
-            flat_restypes = self._flatten_type(self.fndesc.restype)
-            restypes = [self.get_return_type(rt) for rt in flat_restypes]
-            # Opaque types (DType, Function, Module, ...) lower to MLIR NoneType
-            # and have no runtime representation, so the function returns void.
-            restypes = [rt for rt in restypes if not isinstance(rt, ir.NoneType)]
-            if not restypes:
-                mlir_funcOp_type = ir.FunctionType.get(argtypes, [])
-            else:
-                mlir_funcOp_type = ir.FunctionType.get(argtypes, restypes)
+            mlir_funcOp_type = self.get_function_type(self.fndesc.argtypes, self.fndesc.restype)
+            restypes = mlir_funcOp_type.results
 
             # A function is a kernel when device=True is not set AND it returns
             # void.  Non-void functions are always device functions (kernels
@@ -628,14 +671,7 @@ extern "C" __global__ void
                 )
             kernel = not self.targetoptions.get("device", False) and not restypes
 
-            abi_info = self.targetoptions.get("abi_info") or {}
-            if abi_name := abi_info.get("abi_name"):
-                sym_name = abi_name
-            else:
-                sym_name = generate_mangled_name(
-                    self.fndesc.qualname,
-                    [argtype for argtype in self.fndesc.argtypes if not _is_omitted_arg(argtype)],
-                )
+            sym_name = self.get_function_name()
 
             if kernel:
                 self.mlir_funcOp = gpu.GPUFuncOp(
@@ -1808,77 +1844,38 @@ extern "C" __global__ void
             return fn._device_dispatcher
         return fn
 
-    def _compile_and_declare_device_callee(self, fn, args, kws):
-        device_fn = self._resolve_device_dispatcher(fn)
-        folded_argtypes, call_vars, call_argtypes = self._fold_dispatcher_call_args(
-            device_fn, args, kws
+    def _compile_and_declare_device_callee(self, fn, args, kws, signature=None):
+        if isinstance(fn, types.RecursiveCall):
+            dispatcher = fn.dispatcher_type.dispatcher
+        else:
+            fn = self._resolve_device_dispatcher(fn)
+            dispatcher = fn
+        folded_args, call_vars, call_argtypes = self._fold_dispatcher_call_args(
+            dispatcher, args, kws
         )
-        generation = getattr(device_fn, "_compilation_generation", 0)
-        symbol = generate_mangled_name(
-            f"{device_fn.py_func.__qualname__}_{id(device_fn)}_g{generation}",
-            folded_argtypes,
+        callee = self.declare_callee(
+            fn, signature.replace(args=folded_args) if signature else folded_args
         )
-        cres = device_fn._compile_as_device_callee(folded_argtypes, abi_name=symbol)
-        return self.declare_compiled_function(cres, symbol), call_vars, call_argtypes
+        return callee, call_vars, call_argtypes
 
     def build_user_defined_function_call(
         self,
         target: numba_ir.Var,
-        fn: dispatcher._DispatcherBase,
+        fn: dispatcher._DispatcherBase | types.RecursiveCall,
         args: list[numba_ir.Var],
         kws: list[tuple[str, numba_ir.Var]] | None = None,
+        signature=None,
     ):
-        if kws is None:
-            kws = []
-
-        callee, call_vars, call_argtypes = self._compile_and_declare_device_callee(fn, args, kws)
+        callee, call_vars, call_argtypes = self._compile_and_declare_device_callee(
+            fn, args, kws, signature
+        )
         callee_function_type = callee.function_type.results
-        call_results = self._call_results_tuple(
-            func.call(
-                result=callee_function_type,
-                callee=callee.symbol,
-                operands_=self._call_operands_from_vars(call_vars, expected_types=call_argtypes),
-            )
-        )
+        operands = self._call_operands_from_vars(call_vars, expected_types=call_argtypes)
+        call = func.CallOp(callee_function_type, callee.symbol, operands)
+        if not isinstance(callee, FunctionRef):
+            call.attributes["no_inline"] = ir.UnitAttr.get()
+        call_results = tuple(call.results)
 
-        target_type = self.get_numba_type(target.name)
-        if len(callee_function_type) == 0:
-            return ir.NoneType.get()
-        raw_result = (
-            self._unflatten_abi_value(target_type, iter(call_results))
-            if isinstance(target_type, types.BaseTuple) and len(callee_function_type) > 1
-            else call_results[0]
-            if len(callee_function_type) == 1
-            else tuple(call_results)
-        )
-        return self.from_return(target_type, raw_result)
-
-    def build_recursive_call(
-        self,
-        target: numba_ir.Var,
-        fn_type: types.RecursiveCall,
-        args: list[numba_ir.Var],
-        kws: list[tuple[str, numba_ir.Var]] | None = None,
-    ):
-        """Emit a call to the recursive specialization selected by typing."""
-        if kws is None:
-            kws = []
-        dispatcher = fn_type.dispatcher_type.dispatcher
-        argtypes, _, _ = self._fold_dispatcher_call_args(dispatcher, args, kws)
-        if argtypes != self.fndesc.argtypes:
-            # A literal entry argument can become runtime-valued on recursion,
-            # e.g. fib(10) calls fib(n - 1). Do not recurse into the literal body.
-            return self.build_user_defined_function_call(target, dispatcher, args, kws)
-        assert self.mlir_funcOp is not None
-        callee_function_type = self.mlir_funcOp.function_type.value.results
-        callee_name = self.mlir_funcOp.name.value
-        call_results = self._call_results_tuple(
-            func.call(
-                result=callee_function_type,
-                callee=callee_name,
-                operands_=self._call_operands_from_vars(args, kws),
-            )
-        )
         target_type = self.get_numba_type(target.name)
         if len(callee_function_type) == 0:
             return ir.NoneType.get()
@@ -2333,7 +2330,9 @@ extern "C" __global__ void
         fn_type = self.get_numba_type(fn.name)
 
         if isinstance(fn_type, types.RecursiveCall):
-            call = self.build_recursive_call(target, fn_type, args, kws)
+            call = self.build_user_defined_function_call(
+                target, fn_type, args, kws, self.fndesc.calltypes[expr]
+            )
             self.store_var(target, call)
             return
 

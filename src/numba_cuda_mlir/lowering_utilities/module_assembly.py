@@ -108,11 +108,17 @@ def _reconcile_symbol(existing: SymbolEntry, incoming: SymbolEntry) -> SymbolEnt
 
 
 @dataclass(frozen=True)
-class FunctionRef:
-    """A typed symbol reference retaining the unit that owns its MLIR type."""
+class CalleeRef:
+    """The native symbol and function type needed to emit a call."""
 
     symbol: str
     function_type: ir.FunctionType
+
+
+@dataclass(frozen=True)
+class FunctionRef(CalleeRef):
+    """A typed symbol reference retaining its compiled body."""
+
     unit: "AssemblyUnit" = field(repr=False, compare=False)
 
 

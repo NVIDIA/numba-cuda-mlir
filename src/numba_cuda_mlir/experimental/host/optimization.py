@@ -4,11 +4,13 @@
 from numba_cuda_mlir._mlir import ir
 from numba_cuda_mlir._mlir.passmanager import PassManager
 from numba_cuda_mlir.lowering_utilities import context as mlir_context
+from numba_cuda_mlir.lowering_utilities.module_assembly import ModuleAssembly
 from numba_cuda_mlir.mlir_lowering import get_mlir_module_str
 
 
 TO_LLVM_DIALECT_PIPELINE = [
     "reconcile-unrealized-casts",
+    "inline",
     "convert-scf-to-cf",
     "convert-math-to-llvm",
     "finalize-memref-to-llvm{index-bitwidth=64}",
@@ -22,9 +24,38 @@ TO_LLVM_DIALECT_PIPELINE = [
 ]
 
 
+def _host_module(cres):
+    metadata = cres.metadata
+    recursive_callees = metadata.get("forward_callees")
+    if not recursive_callees:
+        host_mlir = get_mlir_module_str(metadata)
+        return ir.Module.parse(host_mlir), host_mlir
+
+    # Recursive declarations can only be filled once all linked bodies exist.
+    root = metadata["mlir_entry"]
+    module = ir.Module.create(ir.Location.unknown())
+    for name in root.unit.module.operation.attributes.keys():
+        module.operation.attributes[name] = root.unit.module.operation.attributes[name]
+    assembly = ModuleAssembly(module, module.body, private=True)
+    assembly.declare(root.unit, root.symbol)
+    visited = {id(root.unit)}
+    backlog = list(recursive_callees)
+    while backlog:
+        callee, _ = backlog.pop()
+        callee_metadata = callee.result.metadata
+        entry = callee_metadata["mlir_entry"]
+        if id(entry.unit) not in visited:
+            visited.add(id(entry.unit))
+            assembly.declare(entry.unit, entry.symbol)
+            backlog.extend(callee_metadata.get("forward_callees", ()))
+    assembly.finish()
+    del ir.SymbolTable(module.operation)[root.symbol].attributes["sym_visibility"]
+    return module, str(module)
+
+
 def lower_to_llvm_dialect(cres):
     with mlir_context.get_context():
-        module = ir.Module.parse(get_mlir_module_str(cres.metadata))
+        module, host_mlir = _host_module(cres)
         options = cres.metadata["targetoptions"]
         if options.get("dump_mlir") or options.get("dump"):
             print(f"=============== Host MLIR ===============\n\n{module}\n")
@@ -34,4 +65,4 @@ def lower_to_llvm_dialect(cres):
         pass_manager.run(module.operation)
         if options.get("dump_llvm_dialect") or options.get("dump"):
             print(f"=============== Host LLVM-Dialect MLIR ===============\n\n{module}\n")
-        return module
+        return module, host_mlir

@@ -6,6 +6,8 @@ import inspect
 from numba_cuda_mlir.experimental.host.dispatcher import Dispatcher
 from numba_cuda_mlir.numba_cuda import types, typing
 from numba_cuda_mlir.numba_cuda.core import sigutils
+from numba_cuda_mlir.numba_cuda.core.compiler_lock import global_compiler_lock
+from numba_cuda_mlir.numba_cuda.core.typeinfer import register_dispatcher
 
 
 def host_jit(func_or_sig=None, **options):
@@ -59,10 +61,15 @@ def host_jit(func_or_sig=None, **options):
 
     def decorate(function):
         dispatcher = Dispatcher(function, dict(targetoptions))
-        if signatures is not None:
-            _compile_requested_signatures(dispatcher, signatures)
-        else:
-            _compile_annotated_signature(dispatcher)
+        has_return_annotation = (
+            dispatcher._signature.return_annotation is not inspect.Signature.empty
+        )
+        if signatures is not None or has_return_annotation:
+            with global_compiler_lock, register_dispatcher(dispatcher):
+                if signatures is not None:
+                    _compile_requested_signatures(dispatcher, signatures)
+                else:
+                    _compile_annotated_signature(dispatcher)
         return dispatcher
 
     # Signature interpretation takes precedence over callable interpretation.
@@ -79,6 +86,7 @@ def _validated_options(options):
         "dump_numba_ir": False,
         "dump_mlir": False,
         "dump_llvm_dialect": False,
+        "inline": "never",
     }
     unknown = set(options).difference(targetoptions)
     if unknown:
@@ -86,7 +94,9 @@ def _validated_options(options):
     targetoptions.update(options)
     if type(targetoptions["opt_level"]) is not int or not 0 <= targetoptions["opt_level"] <= 3:
         raise ValueError("opt_level must be an integer between 0 and 3")
-    for key in targetoptions.keys() - {"opt_level"}:
+    if targetoptions["inline"] not in ("never", "always") and not callable(targetoptions["inline"]):
+        raise ValueError("host_jit inline must be 'never', 'always', or a callable")
+    for key in targetoptions.keys() - {"opt_level", "inline"}:
         if not isinstance(targetoptions[key], bool):
             raise TypeError(f"{key} must be a boolean")
     return targetoptions

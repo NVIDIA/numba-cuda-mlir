@@ -3,6 +3,7 @@
 from numba_cuda_mlir import cuda
 from numba_cuda_mlir.errors import TypingError
 import inspect
+import sys
 import numpy as np
 import pytest
 
@@ -61,6 +62,107 @@ def test_self_recursion():
     out = np.zeros(1, dtype=np.int64)
     kernel[1, 1](out)
     assert out[0] == 55
+
+
+@pytest.mark.parametrize("odd_first", [False, True])
+@pytest.mark.parametrize("inline", ["always", "never"])
+def test_mutual_recursion_from_either_entry(odd_first, inline):
+    @cuda.jit(device=True, inline=inline)
+    def even(n):
+        return odd(n - 1) if n else True
+
+    @cuda.jit(device=True, inline=inline)
+    def odd(n):
+        return even(n - 1) if n else False
+
+    def make_kernel(entry):
+        @cuda.jit
+        def kernel(values, out):
+            i = cuda.grid(1)
+            out[i] = entry(values[i])
+
+        return kernel
+
+    values = np.arange(8, dtype=np.int64)
+    for entry in (odd, even) if odd_first else (even, odd):
+        out = np.empty_like(values)
+        make_kernel(entry)[1, values.size](values, out)
+        np.testing.assert_array_equal(out, values % 2 == int(entry is odd))
+
+
+def test_mutual_recursion_retries_callee_after_ancestor_failure(monkeypatch):
+    from numba_cuda_mlir import mlir_compiler
+
+    @cuda.jit(device=True, inline="never")
+    def even(n):
+        return odd(n - 1) if n else True
+
+    @cuda.jit(device=True, inline="never")
+    def odd(n):
+        return even(n - 1) if n else False
+
+    @cuda.jit
+    def call_even(values, out):
+        i = cuda.grid(1)
+        out[i] = even(values[i])
+
+    @cuda.jit
+    def call_odd(values, out):
+        i = cuda.grid(1)
+        out[i] = odd(values[i])
+
+    compile_mlir = mlir_compiler.compile_mlir
+    odd_compilations = 0
+    fail_ancestor = True
+
+    def fail_even_once(pyfunc, return_type, args, targetoptions):
+        nonlocal odd_compilations, fail_ancestor
+        cres = compile_mlir(pyfunc, return_type, args, targetoptions)
+        if pyfunc is odd.py_func:
+            odd_compilations += 1
+        if pyfunc is even.py_func and fail_ancestor:
+            fail_ancestor = False
+            raise RuntimeError("injected recursive ancestor compilation failure")
+        return cres
+
+    values = np.arange(8, dtype=np.int64)
+    out = np.empty_like(values)
+    monkeypatch.setattr(mlir_compiler, "compile_mlir", fail_even_once)
+    with pytest.raises(RuntimeError, match="injected recursive ancestor compilation failure"):
+        call_even[1, values.size](values, out)
+
+    call_odd[1, values.size](values, out)
+    np.testing.assert_array_equal(out, values % 2)
+    call_even[1, values.size](values, out)
+    np.testing.assert_array_equal(out, values % 2 == 0)
+
+    # Correct output alone does not prove the failed ancestor's callee was retried.
+    assert odd_compilations == 2
+
+
+def test_recursive_module_calls_with_different_signatures(monkeypatch):
+    module = sys.modules[__name__]
+
+    @cuda.jit(device=True, inline="never")
+    def even(n):
+        return module.parity_odd(n - 1, False) if n else True
+
+    @cuda.jit(device=True, inline="never")
+    def odd(n, base):
+        return module.parity_even(n - 1) if n else base
+
+    monkeypatch.setattr(module, "parity_even", even, raising=False)
+    monkeypatch.setattr(module, "parity_odd", odd, raising=False)
+
+    @cuda.jit
+    def kernel(values, out):
+        i = cuda.grid(1)
+        out[i] = even(values[i])
+
+    values = np.arange(8, dtype=np.int64)
+    out = np.empty_like(values)
+    kernel[1, values.size](values, out)
+    np.testing.assert_array_equal(out, values % 2 == 0)
 
 
 def test_none_equality_in_device_func():

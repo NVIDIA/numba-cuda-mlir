@@ -1447,9 +1447,17 @@ def cbrt(builder, target, args, kwargs):
 def fma(builder, target, args, kwargs):
     from numba_cuda_mlir._mlir.dialects import math
 
-    x, y, z = builder.load_vars(args)
-    res = math.fma(x, y, z)
-    builder.store_var(target, res)
+    result_type = builder.get_numba_type(target.name)
+    mlir_result_type = builder.get_mlir_type(result_type)
+    operands = [
+        convert(
+            builder.load_var(arg),
+            mlir_result_type,
+            signed=get_conversion_signedness(builder.get_numba_type(arg.name), result_type),
+        )
+        for arg in args
+    ]
+    builder.store_var(target, math.fma(*operands))
 
 
 @lower(cuda.ffs, types.Number)

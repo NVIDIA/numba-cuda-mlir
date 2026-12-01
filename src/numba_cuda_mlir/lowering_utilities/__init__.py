@@ -25,7 +25,6 @@ from numba_cuda_mlir._mlir.dialects import (
     func,
     gpu,
     llvm,
-    cf,
     builtin,
     complex as complex_dialect,
     vector as vector_dialect,
@@ -71,7 +70,7 @@ def memref_descriptor_type(rank: int) -> ir.Type:
     return ir.Type.parse(f"!llvm.struct<({fields})>")
 
 
-def memref_data_pointer(array: ir.Value) -> ir.Value:
+def memref_data_pointer(array: ir.Value, *, unit_bytes: int | None = None) -> ir.Value:
     """Return the memref's data pointer (aligned pointer + offset) as a generic ``!llvm.ptr``.
 
     Stays in the pointer domain (``extractvalue`` + ``getelementptr``) rather than
@@ -86,7 +85,9 @@ def memref_data_pointer(array: ir.Value) -> ir.Value:
     desc = builtin.unrealized_conversion_cast([memref_descriptor_type(mr_type.rank)], [array])
     aligned_ptr = llvm.extractvalue(llvm.PointerType.get(), desc, [1])
     offset = llvm.extractvalue(T.i64(), desc, [2])
-    elem_bytes = arith.constant(T.i64(), get_type_size_bytes(mr_type.element_type))
+    if unit_bytes is None:
+        unit_bytes = get_type_size_bytes(mr_type.element_type)
+    elem_bytes = arith.constant(T.i64(), unit_bytes)
     return llvm_ptr_add_bytes(aligned_ptr, arith.muli(offset, elem_bytes))
 
 
@@ -119,7 +120,9 @@ def _memref_index_offset(array: ir.Value, indices: list[ir.Value]) -> ir.Value:
     return linear_idx
 
 
-def memref_to_llvm_ptr(array: ir.Value, indices: list[ir.Value]) -> ir.Value:
+def memref_to_llvm_ptr(
+    array: ir.Value, indices: list[ir.Value], *, unit_bytes: int | None = None
+) -> ir.Value:
     """Convert memref + indices to LLVM pointer.
 
     Extracts base pointer from a potentially-strided memref and computes the
@@ -132,7 +135,7 @@ def memref_to_llvm_ptr(array: ir.Value, indices: list[ir.Value]) -> ir.Value:
     Returns:
         LLVM pointer (!llvm.ptr) to the indexed element
     """
-    base_ptr = memref_data_pointer(array)
+    base_ptr = memref_data_pointer(array, unit_bytes=unit_bytes)
     ptr_type = base_ptr.type
 
     # Advance the pointer in bytes, not by a typed getelementptr: LLVM's data
@@ -141,7 +144,9 @@ def memref_to_llvm_ptr(array: ir.Value, indices: list[ir.Value]) -> ir.Value:
     # incorrectly.
     linear_idx = _memref_index_offset(array, indices)
     mr_elem_type = ir.MemRefType(array.type).element_type
-    elem_bytes = arith.constant(T.i64(), get_type_size_bytes(mr_elem_type))
+    if unit_bytes is None:
+        unit_bytes = get_type_size_bytes(mr_elem_type)
+    elem_bytes = arith.constant(T.i64(), unit_bytes)
     byte_offset = arith.muli(linear_idx, elem_bytes)
     return llvm.getelementptr(
         ptr_type,
@@ -153,15 +158,31 @@ def memref_to_llvm_ptr(array: ir.Value, indices: list[ir.Value]) -> ir.Value:
     )
 
 
-def convert_array_storage(array, target_type):
+def convert_array_storage(array, target_type, dtype, *, src_dtype=None):
     """Rescale descriptor units for a view conversion, without copying payload."""
     if array.type == target_type:
         return array
     src_type = ir.MemRefType(array.type)
-    src_bytes = get_type_size_bytes(src_type.element_type)
-    dst_bytes = get_type_size_bytes(target_type.element_type)
+    from numba_cuda_mlir.type_defs.vector_types import VectorType
+
+    def descriptor_unit_bytes(element_type, dtype):
+        if isinstance(dtype, VectorType):
+            return get_type_storage_layout(element_type)[0]
+        return get_type_size_bytes(element_type)
+
+    src_bytes = descriptor_unit_bytes(src_type.element_type, src_dtype or dtype)
+    dst_bytes = descriptor_unit_bytes(target_type.element_type, dtype)
     if src_bytes == dst_bytes and src_type.element_type == target_type.element_type:
         return convert(array, target_type)
+    if (
+        src_dtype is None
+        and isinstance(dtype, VectorType)
+        and dtype.length > dtype.shape[-1]
+        and dst_bytes == 1
+        and src_bytes != get_type_size_bytes(src_type.element_type)
+    ):
+        # Array strides cannot describe padding between rows inside an element.
+        raise TypeError("Cannot implicitly convert a vector with padded rows to packed storage")
     if src_bytes % dst_bytes:
         raise TypeError("Cannot implicitly convert byte-based array storage to typed storage")
     md = memref.extract_strided_metadata(array)
@@ -172,7 +193,7 @@ def convert_array_storage(array, target_type):
         nonlocal desc
         desc = llvm.insertvalue(desc, value, list(pos))
 
-    ptr = memref_data_pointer(array)
+    ptr = memref_data_pointer(array, unit_bytes=src_bytes)
     ins(ptr, 0)
     ins(ptr, 1)
     ins(arith.constant(T.i64(), 0), 2)
@@ -180,7 +201,11 @@ def convert_array_storage(array, target_type):
     for i in range(rank):
         ins(convert(md[2 + i], T.i64()), 3, i)
         ins(arith.muli(convert(md[2 + rank + i], T.i64()), factor), 4, i)
-    return builtin.unrealized_conversion_cast([target_type], [desc])
+    generic_type = ir.MemRefType.get(
+        target_type.shape, target_type.element_type, target_type.layout
+    )
+    result = builtin.unrealized_conversion_cast([generic_type], [desc])
+    return result if generic_type == target_type else memref.memory_space_cast(target_type, result)
 
 
 def byte_array_view(array_type, backing, shape):
@@ -378,6 +403,22 @@ def get_type_size_bytes(ty: ir.Type) -> int:
     return max(1, (get_type_width(ty) + 7) // 8)
 
 
+def get_type_storage_layout(ty: ir.Type) -> tuple[int, int]:
+    """Return the element allocation size and ABI alignment in bytes."""
+    if isinstance(ty, ir.VectorType):
+        # LLVM pads the innermost vector to its power-of-two ABI alignment.
+        # Outer dimensions lower to arrays of those padded vectors.
+        inner_type = ir.VectorType.get([ty.shape[-1]], ty.element_type)
+        inner_bytes = get_type_size_bytes(inner_type)
+        alignment = 1 << (inner_bytes - 1).bit_length()
+        size = alignment
+        for dimension in ty.shape[:-1]:
+            size *= dimension
+        return size, alignment
+    size = get_type_size_bytes(ty)
+    return size, size
+
+
 def _lookup_datamodel_type(numba_type: types.Type, context: str) -> ir.Type:
     from numba_cuda_mlir.models import mlir_data_manager
 
@@ -432,13 +473,18 @@ def storage_bitwidth(numba_type: types.Type) -> int:
 
 def storage_itemsize_bytes(numba_type: types.Type) -> int:
     from numba_cuda_mlir.types import NestedArray, Record
+    from numba_cuda_mlir.type_defs.vector_types import VectorType
 
     if isinstance(numba_type, Record):
         return numba_type.size
     if isinstance(numba_type, NestedArray):
         return storage_itemsize_bytes(numba_type.dtype)
 
-    dtype = getattr(numba_type, "dtype", numba_type)
+    dtype = (
+        numba_type
+        if isinstance(numba_type, VectorType)
+        else getattr(numba_type, "dtype", numba_type)
+    )
     if isinstance(dtype, Record):
         return dtype.size
     if isinstance(dtype, NestedArray):
@@ -449,6 +495,12 @@ def storage_itemsize_bytes(numba_type: types.Type) -> int:
         return getattr(dtype, "count", 1) * np.dtype("U1").itemsize
     if isinstance(dtype, types.CharSeq):
         return getattr(dtype, "count", 1)
+    if isinstance(dtype, VectorType):
+        if isinstance(numba_type, types.Array):
+            from numba_cuda_mlir.array_storage import ArrayStorageLayout
+
+            return ArrayStorageLayout(numba_type).itemsize
+        return get_type_storage_layout(get_storage_type(dtype))[0]
     bitwidth = storage_bitwidth(dtype)
     return (bitwidth + 7) // 8
 
@@ -557,6 +609,15 @@ def storage_to_value(numba_type: types.Type, value: ir.Value) -> ir.Value:
     return convert(value, value_type)
 
 
+def _packed_vector_rows(vector_type, ptr):
+    # LLVM pads the innermost rows of a multidimensional vector in memory.
+    row_type = T.vector(vector_type.shape[-1], element_type=vector_type.element_type)
+    row_bytes = get_type_size_bytes(row_type)
+    for i, position in enumerate(np.ndindex(*vector_type.shape[:-1])):
+        offset = arith.constant(T.i64(), i * row_bytes)
+        yield list(position), row_type, llvm_ptr_add_bytes(ptr, offset)
+
+
 def array_element_value_load(
     array_type: types.Array,
     array: ir.Value,
@@ -571,8 +632,14 @@ def array_element_value_load(
         return memref_to_llvm_ptr(array, list(indices))
     if dynamic_shared_memory or layout.byte_addressed:
         storage_type = get_storage_type(array_type.dtype)
-        ptr = memref_to_llvm_ptr(array, list(indices))
-        stored = llvm_ptr_load(storage_type, ptr, alignment=layout.alignment)
+        ptr = memref_to_llvm_ptr(array, list(indices), unit_bytes=layout.unit_bytes)
+        if layout.has_packed_vector_rows:
+            stored = _zero_value_for_type(storage_type)
+            for pos, row_type, row_ptr in _packed_vector_rows(storage_type, ptr):
+                row = llvm_ptr_load(row_type, row_ptr, alignment=1)
+                stored = vector_dialect.insert(row, stored, [], pos)
+        else:
+            stored = llvm_ptr_load(storage_type, ptr, alignment=layout.alignment)
     else:
         stored = memref.load(array, list(indices))
     return storage_to_value(array_type.dtype, stored)
@@ -596,8 +663,12 @@ def array_element_value_store(
         return
     stored = value_to_storage(array_type.dtype, value, signed=signed)
     if dynamic_shared_memory or layout.byte_addressed:
-        ptr = memref_to_llvm_ptr(array, list(indices))
-        llvm_ptr_store(stored, ptr, alignment=layout.alignment)
+        ptr = memref_to_llvm_ptr(array, list(indices), unit_bytes=layout.unit_bytes)
+        if layout.has_packed_vector_rows:
+            for pos, _, row_ptr in _packed_vector_rows(stored.type, ptr):
+                llvm_ptr_store(vector_dialect.extract(stored, [], pos), row_ptr, alignment=1)
+        else:
+            llvm_ptr_store(stored, ptr, alignment=layout.alignment)
     else:
         memref.store(value=stored, memref=array, indices=list(indices))
 
@@ -683,7 +754,9 @@ def value_tensor_to_storage_memref(array_type: types.Array, tensor_value: ir.Val
     storage_element_type = get_storage_type(array_type.dtype)
     if tensor_value.type.element_type == storage_element_type:
         return convert_array_storage(
-            tensor_to_memref(tensor_value), ArrayStorageLayout(array_type).memref_type()
+            tensor_to_memref(tensor_value),
+            ArrayStorageLayout(array_type).memref_type(),
+            array_type.dtype,
         )
 
     result_type = T.tensor(*tensor_value.type.shape, storage_element_type)
@@ -700,7 +773,9 @@ def value_tensor_to_storage_memref(array_type: types.Array, tensor_value: ir.Val
     with ir.InsertionPoint(block):
         linalg.yield_([value_to_storage(array_type.dtype, block.arguments[0])])
     return convert_array_storage(
-        tensor_to_memref(result.result[0]), ArrayStorageLayout(array_type).memref_type()
+        tensor_to_memref(result.result[0]),
+        ArrayStorageLayout(array_type).memref_type(),
+        array_type.dtype,
     )
 
 
@@ -969,16 +1044,6 @@ def set_error_code_if_zero(error_ptr: ir.Value, error_code: int):
         llvm.AtomicOrdering.monotonic,
         llvm.AtomicOrdering.monotonic,
     )
-
-
-def set_error_and_return(
-    condition: ir.Value, error_memref: ir.Value, error_code: int, return_block: ir.Block
-):
-    """If condition is false, set error code and branch to return block."""
-    with scf.if_ctx_manager(arith.cmpi(arith.CmpIPredicate.eq, condition, false())):
-        set_error_code_if_zero(error_memref, error_code)
-        cf.br([], return_block)
-        scf.yield_([])
 
 
 def bool_of(value: ir.Value | bool) -> ir.Value:
@@ -1444,7 +1509,7 @@ class DeferredMethodCall(DeferredLowering):
 @dataclass
 class RangeObject:
     """
-    Holds the state of a range object.
+    Holds immutable range endpoints and trip count; iterators own their progress.
     """
 
     @staticmethod
@@ -1460,100 +1525,102 @@ class RangeObject:
                     raise InternalCompilerError(f"Unsupported integer type: {val.type}")
         return ir.IntegerType.get_signless(max_width)
 
-    def __init__(self, lower, start: ir.Value, stop: ir.Value, step: ir.Value):
+    def __init__(self, lower, start: ir.Value, stop: ir.Value, step: ir.Value, *, signed=True):
         element_type = self._unify_integer_types(start, stop, step)
-
-        with lower.alloca_insertion_point():
-            self._memref = memref.alloca(T.memref(5, element_type), [], [])
 
         start_val = convert(start, element_type, signed=True)
         stop_val = convert(stop, element_type, signed=True)
         step_val = convert(step, element_type, signed=True)
-        zero = arith.constant(element_type, 0)
-        one = arith.constant(element_type, 1)
 
-        # Store start/stop/step
-        memref.store(start_val, self._memref, [index_of(0)])
-        memref.store(stop_val, self._memref, [index_of(1)])
-        memref.store(step_val, self._memref, [index_of(2)])
-
-        # Step must not be zero - add runtime check if error checking is enabled
-        error_memref = lower._get_or_create_error_global()
-        if error_memref is not None:
-            from numba_cuda_mlir.mlir_lowering import KERNEL_ERROR_CODES
-
-            step_is_zero = arith.cmpi(predicate=arith.CmpIPredicate.eq, lhs=step_val, rhs=zero)
-            with scf.if_ctx_manager(step_is_zero):
-                set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ZeroDivisionError])
-                scf.yield_([])
-
-        # Compute trip-count in i64 to avoid issues with mixed signed/unsigned
-        # semantics on narrow integer types, then truncate back.
+        # Endpoint distance can occupy all 64 bits, even for signed inputs.
+        # Compare endpoints before subtraction and divide unsigned magnitudes;
+        # (distance - 1) / stride + 1 avoids overflowing a ceiling numerator.
         i64 = T.i64()
-        start_i64 = convert(start_val, i64, signed=True)
-        stop_i64 = convert(stop_val, i64, signed=True)
-        step_i64 = convert(step_val, i64, signed=True)
+        start_i64 = convert(start_val, i64, signed=signed)
+        stop_i64 = convert(stop_val, i64, signed=signed)
+        step_i64 = convert(step_val, i64, signed=signed)
         zero_i64 = arith.constant(i64, 0)
         one_i64 = arith.constant(i64, 1)
+        predicate = arith.CmpIPredicate.slt if signed else arith.CmpIPredicate.ult
+        step_positive = (
+            arith.cmpi(arith.CmpIPredicate.sgt, step_i64, zero_i64)
+            if signed
+            else arith.cmpi(arith.CmpIPredicate.ne, step_i64, zero_i64)
+        )
+        nonempty = arith.select(
+            step_positive,
+            arith.cmpi(predicate, start_i64, stop_i64),
+            arith.cmpi(predicate, stop_i64, start_i64),
+        )
+        nonempty = arith.andi(nonempty, arith.cmpi(arith.CmpIPredicate.ne, step_i64, zero_i64))
+        distance = arith.select(
+            step_positive,
+            arith.subi(stop_i64, start_i64),
+            arith.subi(start_i64, stop_i64),
+        )
+        stride = arith.select(step_positive, step_i64, arith.subi(zero_i64, step_i64))
+        # GPU error reporting continues after a zero step; never divide by zero.
+        stride = arith.select(arith.cmpi(arith.CmpIPredicate.ne, stride, zero_i64), stride, one_i64)
+        distance = arith.select(nonempty, distance, one_i64)
+        count = arith.addi(arith.divui(arith.subi(distance, one_i64), stride), one_i64)
+        count = arith.select(nonempty, count, zero_i64)
+        value_type = llvm.StructType.get_literal([element_type] * 3 + [i64])
+        value = llvm.UndefOp(value_type).result
+        for position, field in enumerate((start_val, stop_val, step_val, count)):
+            value = llvm.insertvalue(value, field, [position])
+        self._value = value
+        self._signed = signed
 
-        diff = arith.subi(lhs=stop_i64, rhs=start_i64)
-        neg_diff = arith.subi(lhs=zero_i64, rhs=diff)
-        neg_step = arith.subi(lhs=zero_i64, rhs=step_i64)
-        step_positive = arith.cmpi(arith.CmpIPredicate.sgt, lhs=step_i64, rhs=zero_i64)
-
-        # Positive step: ceildiv(diff, step) if diff > 0 else 0
-        pos_numerator = arith.addi(lhs=diff, rhs=arith.subi(lhs=step_i64, rhs=one_i64))
-        pos_count = arith.divui(lhs=pos_numerator, rhs=step_i64)
-        diff_positive = arith.cmpi(arith.CmpIPredicate.sgt, lhs=diff, rhs=zero_i64)
-        pos_result = arith.select(diff_positive, pos_count, zero_i64)
-
-        # Negative step: ceildiv(neg_diff, neg_step) if neg_diff > 0 else 0
-        neg_numerator = arith.addi(lhs=neg_diff, rhs=arith.subi(lhs=neg_step, rhs=one_i64))
-        neg_count = arith.divui(lhs=neg_numerator, rhs=neg_step)
-        neg_diff_positive = arith.cmpi(arith.CmpIPredicate.sgt, lhs=neg_diff, rhs=zero_i64)
-        neg_result = arith.select(neg_diff_positive, neg_count, zero_i64)
-
-        count = arith.select(step_positive, pos_result, neg_result)
-        count = convert(count, element_type, signed=True)
-        memref.store(count, self._memref, [index_of(3)])
-        memref.store(start_val, self._memref, [index_of(4)])
+    @classmethod
+    def from_value(cls, value: ir.Value, *, signed=True):
+        result = object.__new__(cls)
+        result._value = value
+        result._signed = signed
+        return result
 
     def get_mlir_type(self) -> ir.Type:
-        return self._memref.type
+        return self._value.type
+
+    def get_iterator(self, lower):
+        iterator = RangeObject.from_value(self._value, signed=self._signed)
+        with lower.alloca_insertion_point():
+            iterator._count_memref = memref.alloca(T.memref(1, T.i64()), [], [])
+            iterator._iter_memref = memref.alloca(T.memref(1, self._value.type.body[0]), [], [])
+        memref.store(self.count, iterator._count_memref, [index_of(0)])
+        memref.store(self.start, iterator._iter_memref, [index_of(0)])
+        return iterator
 
     @property
     def start(self) -> ir.Value:
-        return memref.load(self._memref, [index_of(0)])
+        return llvm.extractvalue(self._value.type.body[0], self._value, [0])
 
     @property
     def stop(self) -> ir.Value:
-        return memref.load(self._memref, [index_of(1)])
+        return llvm.extractvalue(self._value.type.body[1], self._value, [1])
 
     @property
     def step(self) -> ir.Value:
-        return memref.load(self._memref, [index_of(2)])
+        return llvm.extractvalue(self._value.type.body[2], self._value, [2])
 
     @property
     def count(self) -> ir.Value:
-        return memref.load(self._memref, [index_of(3)])
+        if hasattr(self, "_count_memref"):
+            return memref.load(self._count_memref, [index_of(0)])
+        return llvm.extractvalue(T.i64(), self._value, [3])
 
     @property
     def iter(self) -> ir.Value:
-        return memref.load(self._memref, [index_of(4)])
+        return memref.load(self._iter_memref, [index_of(0)])
 
-    def __next__(self) -> ir.Value:
-        raise NotImplementedError()
-
-    def next(self) -> ir.Value:
+    def next(self) -> "IterResult":
         """
         Compute (value, is_valid) and update internal state.
         """
-        int_type = self._memref.type.element_type
-        zero = int_of(0, int_type)
-        one = int_of(1, int_type)
+        zero = int_of(0, T.i64())
+        one = int_of(1, T.i64())
 
         current_count = self.count
-        is_valid = arith.cmpi(predicate=arith.CmpIPredicate.sgt, lhs=current_count, rhs=zero)
+        is_valid = arith.cmpi(predicate=arith.CmpIPredicate.ne, lhs=current_count, rhs=zero)
         current_value = self.iter
 
         # Compute updated state (predicated without control flow)
@@ -1567,14 +1634,10 @@ class RangeObject:
         )
 
         # Store updates
-        memref.store(updated_count, self._memref, [index_of(3)])
-        memref.store(updated_iter, self._memref, [index_of(4)])
+        memref.store(updated_count, self._count_memref, [index_of(0)])
+        memref.store(updated_iter, self._iter_memref, [index_of(0)])
 
-        result_type = T.memref(2, int_type)
-        result = memref.alloca(memref=result_type, dynamic_sizes=[], symbol_operands=[])
-        memref.store(current_value, result, [index_of(0)])
-        memref.store(convert(is_valid, int_type), result, [index_of(1)])
-        return result
+        return IterResult(current_value, is_valid)
 
 
 class IterResult:
@@ -2038,15 +2101,14 @@ def broadcast_shapes_for_binary_op(
             is_broadcastable = shape.is_broadcastable([sa, sb])
             if builder is not None:
                 error_memref = builder._get_or_create_error_global()
-                if error_memref is not None:
-                    from numba_cuda_mlir.mlir_lowering import KERNEL_ERROR_CODES
+                from numba_cuda_mlir.mlir_lowering import KERNEL_ERROR_CODES
 
-                    not_broadcastable = arith.xori(
-                        is_broadcastable, arith.constant(result=T.i(1), value=1)
-                    )
-                    with scf.if_ctx_manager(not_broadcastable):
-                        set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
-                        scf.yield_([])
+                not_broadcastable = arith.xori(
+                    is_broadcastable, arith.constant(result=T.i(1), value=1)
+                )
+                with scf.if_ctx_manager(not_broadcastable):
+                    set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
+                    scf.yield_([])
             sh = shape.broadcast(shapes=[sb, sa], result=sa.type)
             a, b = tensor.reshape(a, sh), tensor.reshape(b, sh)
             return a, b

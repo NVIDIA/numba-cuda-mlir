@@ -73,6 +73,7 @@ import warnings
 import numpy as np
 from numba_cuda_mlir.errors import ExtensionError
 from numba_cuda_mlir import _cext
+from cuda.core import ObjectCode
 from numba_cuda_mlir._cext import LaunchConfiguration
 import cProfile
 import pstats
@@ -3049,6 +3050,16 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 print(f"Profile saved to: {profile_opt}", file=sys.stderr)
 
     def _compile(self, args):
+        """Compile for these arguments and load the result.
+
+        Returns what the native launcher needs: the loaded kernel, the handle
+        of the library holding it, whether it must launch cooperatively, and a
+        callback to run once the kernel is installed (or None).
+
+        The kernel is a ``cuda.core.Kernel``. It keeps its ``ObjectCode``, and
+        so the loaded module, alive for as long as the launcher holds it, which
+        is what unloads the library when the kernel is evicted.
+        """
         with global_compiler_lock:
             result = self._compile_impl(args)
             cubin, func_name, cooperative = result
@@ -3056,14 +3067,16 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
             has_runtime_sized_shared_memory = getattr(
                 result, "has_runtime_sized_shared_memory", False
             )
+            object_code = ObjectCode.from_cubin(cubin)
+            kernel = object_code.get_kernel(func_name)
             post_load = (
                 self._make_post_load_hook()
                 if (self._module_setup_callbacks or self._module_teardown_callbacks)
                 else None
             )
             return (
-                cubin,
-                func_name,
+                kernel,
+                int(object_code.handle),
                 cooperative,
                 post_load,
                 array_abi,

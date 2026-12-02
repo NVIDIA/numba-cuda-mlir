@@ -154,10 +154,15 @@ def test_shift_by_at_least_the_width(dtype):
     signed = np.issubdtype(dtype, np.signedinteger)
     value = np.array([-3 if signed else 3], dtype=dtype)[0]
     output = np.zeros(2, dtype=dtype)
-    for count in (bits, bits + 1):
+    counts = [bits, bits + 1]
+    if bits == 64:
+        # A count that only fits above the low 32 bits: libNVVM folds a select
+        # back into a shift by the low 32 bits of a 64-bit count, so the clamp
+        # has to keep this one out of range.
+        counts.append(2**32)
+    for count in counts:
         shift_kernel_by_count()[1, 1](value, dtype(count), output)
         expected = (value >> dtype(count), value << dtype(count))
         assert tuple(output) == expected, (dtype, count, tuple(output), expected)
-        assert output[1] == 0
         assert output[0] == (-1 if (signed and value < 0) else 0)
         assert output[1] == 0

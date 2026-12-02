@@ -190,15 +190,20 @@ class MLIRCache(Cache):
 
     def _option_key(self):
         """Key for the target options that can change the emitted binary."""
-        from numba_cuda_mlir.tools import resolve_gpu_target
-
         targetoptions = self._targetoptions
-        gpu_target = resolve_gpu_target(targetoptions)
+        # The dispatcher resolves the target options after the cache is created,
+        # so the key is built here, once per lookup and save, from the resolved
+        # options. ``chip`` is set by then; resolving it would query the device.
+        chip = targetoptions.get("chip")
+        if chip is None:
+            from numba_cuda_mlir.tools import resolve_gpu_target
+
+            chip = resolve_gpu_target(targetoptions)["chip"]
         return tuple(
             (name, _cache_key_value(value))
             for name, value in sorted(targetoptions.items())
             if name not in _NON_CODEGEN_OPTIONS
-        ) + (("chip", gpu_target["chip"]),)
+        ) + (("chip", chip),)
 
     def _index_key(self, sig, codegen):
         key = super()._index_key(sig, codegen)

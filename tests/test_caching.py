@@ -473,6 +473,19 @@ def _option_key(targetoptions):
     return cache._option_key()
 
 
+def test_key_follows_options_resolved_after_the_cache_exists():
+    """The dispatcher resolves the target options after creating the cache."""
+
+    def kernel(x):
+        x[0] = 1
+
+    targetoptions = {"chip": None, "cc": None}
+    cache = MLIRCache(kernel, targetoptions)
+    before = cache._option_key()
+    targetoptions["chip"] = "sm_86"
+    assert cache._option_key() != before
+
+
 class TestCacheKeyTargetOptions:
     """Test that the cache key covers every option that changes the binary."""
 

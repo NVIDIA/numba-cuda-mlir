@@ -139,6 +139,9 @@ class MLIRBackend(LoweringPass):
     def __init__(self):
         LoweringPass.__init__(self)
 
+    def create_lowerer(self, state, fndesc):
+        return lowering.GPULower(state.targetctx, fndesc, state.func_ir, metadata=state.metadata)
+
     def run_pass(self, state):
         """
         Back-end: Packages lowering output in a compile result
@@ -177,7 +180,7 @@ class MLIRBackend(LoweringPass):
 
         library = MLIRLibrary(code)
 
-        lower = lowering.MLIRLower(targetctx, fndesc, func_ir, metadata=metadata)
+        lower = self.create_lowerer(state, fndesc)
 
         try:
             with targetctx.push_code_library(library):
@@ -209,6 +212,7 @@ class MLIRBackend(LoweringPass):
 def get_compiler_class(
     targetoptions: Dict[str, Any],
     launch_config_tracker=None,
+    backend_pass=MLIRBackend,
 ):
     class MLIRCompiler(CompilerBase):
         @staticmethod
@@ -252,7 +256,7 @@ def get_compiler_class(
             pm.add_pass(AnnotateTypes, "annotate types")
 
             # Lowering to MLIR
-            pm.add_pass(MLIRBackend, "Run MLIR backend")
+            pm.add_pass(backend_pass, "Run MLIR backend")
 
             pm.finalize()
             return pm

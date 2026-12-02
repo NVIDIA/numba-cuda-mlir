@@ -592,9 +592,11 @@ class TestCacheKeyMaxRegisters:
                 env=env,
             )
             assert result.returncode == 0, result.stdout + result.stderr
+            # NUMBA_DEBUG_CACHE=1 adds "[cache] ..." lines, so pick the record
+            # the helper prints rather than every token on stdout.
+            line = next(line for line in result.stdout.splitlines() if line.startswith("regs="))
             values = dict(
-                (name, int(value))
-                for name, value in (item.split("=") for item in result.stdout.split())
+                (name, int(value)) for name, value in (item.split("=") for item in line.split())
             )
             return values
 
@@ -622,3 +624,40 @@ class TestCacheKeyMaxRegisters:
         again = run("uncapped", tmp_path / "mixed")
         assert again["hits"] == 1
         assert again["regs"] == reference["regs"]
+
+
+class _UnhashableInline:
+    """A callable with ``__hash__ = None``, as an ``inline`` option could be."""
+
+    __hash__ = None
+
+    def __init__(self, aggressive=True):
+        self.aggressive = aggressive
+
+    def __repr__(self):
+        return f"_UnhashableInline(aggressive={self.aggressive})"
+
+    def __call__(self, *args):
+        return self.aggressive
+
+
+class TestCacheKeyUnhashableOptions:
+    """The key is stored in a pickled index and looked up in a dict."""
+
+    def test_unhashable_callable_keeps_the_key_usable(self):
+        key = _option_key({"inline": _UnhashableInline()})
+        assert isinstance(hash(key), int)
+        assert key == _option_key({"inline": _UnhashableInline()})
+
+    def test_unhashable_callable_content_changes_the_key(self):
+        assert _option_key({"inline": _UnhashableInline()}) != _option_key(
+            {"inline": _UnhashableInline(aggressive=False)}
+        )
+
+    def test_unhashable_callable_is_distinguished_by_type(self):
+        class OtherUnhashable(_UnhashableInline):
+            __hash__ = None
+
+        assert _option_key({"inline": _UnhashableInline()}) != _option_key(
+            {"inline": OtherUnhashable()}
+        )

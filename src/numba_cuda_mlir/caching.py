@@ -57,6 +57,19 @@ def _cache_key_value(value):
             getattr(value, "__qualname__", None),
             hashlib.sha256(code.co_code).hexdigest(),
         )
+    try:
+        hash(value)
+    except TypeError:
+        # An unhashable value (a callable instance with ``__hash__ = None``, for
+        # example) would break the pickled index, which looks the key up in a
+        # dict. Fall back to a content-level fingerprint: ``repr`` is content
+        # based for value types, and if it embeds an address the key changes per
+        # process, which costs a cache miss but never serves a stale build.
+        return (
+            type(value).__module__,
+            type(value).__qualname__,
+            repr(value),
+        )
     return value
 
 

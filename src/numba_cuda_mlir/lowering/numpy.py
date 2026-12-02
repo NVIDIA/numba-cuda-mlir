@@ -22,6 +22,7 @@ from numba_cuda_mlir._mlir.dialects import (
 )
 from numba_cuda_mlir._mlir.extras import types as T
 from numba_cuda_mlir._mlir import ir
+from numba_cuda_mlir.lowering.shift import shift_fn
 from numba_cuda_mlir.lowering_registry import LoweringRegistry
 from numba_cuda_mlir.type_defs.vector_types import VectorType
 from numba_cuda_mlir.numba_cuda.np import numpy_support
@@ -4795,34 +4796,6 @@ def np_bitwise_not_array_to_array_cg(builder, target, args, kwargs):
 # Shift ufuncs
 
 
-def _shift_fn(left, signed):
-    """A shift as NumPy defines it (npy_lshift, npy_rshift).
-
-    Shifting by the bit width or more, or by a negative count, gives 0, or -1 for a
-    right shift of a negative value. MLIR's shifts give poison there, so shift by the
-    count clamped to width - 1 and select 0 for the counts out of range.
-    """
-
-    def shift(a, n):
-        def const(value):
-            return arith.constant(result=a.type, value=value)
-
-        width = a.type.width
-        in_range = arith.cmpi(arith.CmpIPredicate.ult, n, const(width))
-        # Clamp even though the select drops the result: for sm_100+, libNVVM 13.4 folds a
-        # select of the unclamped shift into a PTX shift by the low 32 bits of a 64-bit
-        # count, so 1 << 2**32 gave 1. A clamp written as a select on in_range gets folded
-        # away the same way.
-        count = arith.minui(n, const(width - 1))
-        if signed and not left:
-            # Shifting by width - 1 fills the value with its sign bit, giving 0 or -1
-            return arith.shrsi(a, count)
-        shifted = arith.shli(a, count) if left else arith.shrui(a, count)
-        return arith.select(in_range, shifted, const(0))
-
-    return shift
-
-
 def _shift_op(builder, ufunc, a_type, b_type, out_type):
     """ufunc for values of scalar types a_type and b_type, giving an out_type value.
 
@@ -4832,7 +4805,7 @@ def _shift_op(builder, ufunc, a_type, b_type, out_type):
     loop_type = loop.outputs[0]
     value_type = builder.get_value_type(loop_type)
     out_value_type = builder.get_value_type(out_type)
-    shift = _shift_fn(ufunc is np.left_shift, loop_type.signed)
+    shift = shift_fn(ufunc is np.left_shift, loop_type.signed)
 
     def op(a, n):
         a = convert(a, value_type, signed=get_conversion_signedness(a_type, loop_type))

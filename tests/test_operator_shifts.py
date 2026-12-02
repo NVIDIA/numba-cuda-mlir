@@ -130,3 +130,34 @@ def test_shift_without_integer_loop_widens_to_pointer_width():
 
     sig = shift_template(builtins.BitwiseRightShift).generic((types.uint64, types.int64), {})
     assert sig.return_type == types.uint64
+
+
+def shift_kernel_by_count():
+    """A kernel shifting one value by one runtime count."""
+
+    @cuda.jit
+    def kernel(value, count, output):
+        output[0] = value >> count
+        output[1] = value << count
+
+    return kernel
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_shift_by_at_least_the_width(dtype):
+    """Counts at or beyond the width give 0, or -1 for a signed right shift.
+
+    MLIR's shifts give poison there, so the lowering clamps the count and selects
+    the result, as ``npy_lshift`` and ``npy_rshift`` do.
+    """
+    bits = np.iinfo(dtype).bits
+    signed = np.issubdtype(dtype, np.signedinteger)
+    value = np.array([-3 if signed else 3], dtype=dtype)[0]
+    output = np.zeros(2, dtype=dtype)
+    for count in (bits, bits + 1):
+        shift_kernel_by_count()[1, 1](value, dtype(count), output)
+        expected = (value >> dtype(count), value << dtype(count))
+        assert tuple(output) == expected, (dtype, count, tuple(output), expected)
+        assert output[1] == 0
+        assert output[0] == (-1 if (signed and value < 0) else 0)
+        assert output[1] == 0

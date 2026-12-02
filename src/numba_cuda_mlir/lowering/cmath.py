@@ -190,9 +190,9 @@ def cmath_polar_cg(mlir_lower, target, args, kwargs):
     x = mlir_lower.load_var(args[0])
     real = complex_dialect.re(x)
     imag = complex_dialect.im(x)
-    # r = hypot(real, imag)
-    r_sq = arith.addf(arith.mulf(real, real), arith.mulf(imag, imag))
-    r = math_dialect.sqrt(r_sq)
+    # complex.abs is scaled; sqrt(real*real + imag*imag) overflows above
+    # sqrt(DBL_MAX) and underflows to zero below sqrt(DBL_TRUE_MIN).
+    r = complex_dialect.abs(x)
     # phi = atan2(imag, real)
     phi = math_dialect.atan2(imag, real)
     mlir_lower.store_var(target, (r, phi))
@@ -349,11 +349,10 @@ def cmath_log_cg(mlir_lower, target, args, kwargs):
         x = complex_dialect.re(z)
         y = complex_dialect.im(z)
 
-        # log|z| = log(hypot(x, y))
-        x_sq = arith.mulf(x, x)
-        y_sq = arith.mulf(y, y)
-        hypot_xy = math_dialect.sqrt(arith.addf(x_sq, y_sq))
-        log_abs = math_dialect.log(hypot_xy)
+        # log|z|, with complex.abs rather than sqrt(x*x + y*y): the latter
+        # overflows above sqrt(DBL_MAX) and underflows to zero below
+        # sqrt(DBL_TRUE_MIN), for inputs whose log is an ordinary number.
+        log_abs = math_dialect.log(complex_dialect.abs(z))
 
         # arg(z) = atan2(y, x)
         phase = math_dialect.atan2(y, x)
@@ -391,11 +390,12 @@ def cmath_log10_cg(mlir_lower, target, args, kwargs):
     x = convert(complex_dialect.re(z), element_type)
     y = convert(complex_dialect.im(z), element_type)
 
-    # log10(z) = log(z) / ln(10), where log(z) = log|z| + i*arg(z)
-    x_sq = arith.mulf(x, x)
-    y_sq = arith.mulf(y, y)
-    hypot_xy = math_dialect.sqrt(arith.addf(x_sq, y_sq))
-    log_abs = math_dialect.log(hypot_xy)
+    # log10(z) = log(z) / ln(10), where log(z) = log|z| + i*arg(z). Take the
+    # modulus from complex.abs, which is scaled, rather than
+    # sqrt(x*x + y*y), which overflows above sqrt(DBL_MAX) and underflows to
+    # zero below sqrt(DBL_TRUE_MIN). Rebuild at element_type so the modulus is
+    # computed at the width the result is returned in.
+    log_abs = math_dialect.log(complex_dialect.abs(complex_dialect.create_(target_mlir_type, x, y)))
     phase = math_dialect.atan2(y, x)
 
     ln10 = arith.constant(result=element_type, value=2.302585092994046)

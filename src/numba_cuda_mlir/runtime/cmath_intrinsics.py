@@ -38,6 +38,28 @@ def _neg_zero(fty):
     return arith.constant(-0.0, fty)
 
 
+def _modulus(x, y, fty):
+    """``|x + iy|``, scaled so it holds wherever the answer is representable.
+
+    ``sqrt(x*x + y*y)`` overflows above ``sqrt(DBL_MAX)`` and underflows to
+    zero below ``sqrt(DBL_TRUE_MIN)``, for inputs whose modulus is an ordinary
+    number. Factoring out the larger component bounds the squared term by 1.
+    This is the expansion ``convert-complex-to-standard`` gives ``complex.abs``;
+    the dialect op is unavailable here because this module builds its bodies
+    from separate real and imaginary floats.
+    """
+    abs_x = math_dialect.absf(x)
+    abs_y = math_dialect.absf(y)
+    larger = arith.maximumf(abs_x, abs_y)
+    smaller = arith.minimumf(abs_x, abs_y)
+    ratio = arith.divf(smaller, larger)
+    one = arith.constant(1.0, fty)
+    scaled = arith.mulf(larger, math_dialect.sqrt(arith.addf(one, arith.mulf(ratio, ratio))))
+    # larger == 0 means both components are zero, and 0/0 would be NaN.
+    both_zero = arith.cmpf(arith.CmpFPredicate.OEQ, larger, _zero(fty))
+    return arith.select(both_zero, _zero(fty), scaled)
+
+
 @func.func(sym_visibility="private", generics=[FTy])
 def cmath_exp(z_real: FTy, z_imag: FTy):
     c0 = _zero(FTy)
@@ -404,10 +426,13 @@ def cmath_sqrt(z_real: FTy, z_imag: FTy):
                     with else_(result_ynan3):
                         abs_x = math_dialect.absf(x)
                         abs_y = math_dialect.absf(y)
-                        x2 = arith.mulf(x, x)
-                        y2 = arith.mulf(y, y)
-                        modulus = math_dialect.sqrt(arith.addf(x2, y2))
-                        t = math_dialect.sqrt(arith.mulf(half, arith.addf(abs_x, modulus)))
+                        modulus = _modulus(x, y, FTy)
+                        # Halve each term before adding: 0.5 * (|x| + |z|)
+                        # overflows for |z| > DBL_MAX/2 however exact the
+                        # modulus is.
+                        t = math_dialect.sqrt(
+                            arith.addf(arith.mulf(half, abs_x), arith.mulf(half, modulus))
+                        )
                         x_is_neg = arith.cmpf(arith.CmpFPredicate.OLT, x, c0)
                         two_t = arith.mulf(two, t)
                         y_div_2t = arith.divf(y, two_t)

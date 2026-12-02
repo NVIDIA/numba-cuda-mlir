@@ -60,6 +60,133 @@ def _modulus(x, y, fty):
     return arith.select(both_zero, _zero(fty), scaled)
 
 
+def _csqrt(x, y, fty):
+    """``sqrt(x + iy)`` for finite operands, as a (real, imaginary) pair.
+
+    The same expression cmath_sqrt uses once its special-value branches have
+    been taken. Factored out because c_asinh needs two square roots and the
+    runtime functions cannot call one another.
+    """
+    c0 = _zero(fty)
+    half = arith.constant(0.5, fty)
+    two = arith.constant(2.0, fty)
+    abs_x = math_dialect.absf(x)
+    abs_y = math_dialect.absf(y)
+    modulus = _modulus(x, y, fty)
+    t = math_dialect.sqrt(arith.addf(arith.mulf(half, abs_x), arith.mulf(half, modulus)))
+    two_t = arith.mulf(two, t)
+    x_is_neg = arith.cmpf(arith.CmpFPredicate.OLT, x, c0)
+    real = arith.select(x_is_neg, arith.divf(abs_y, two_t), t)
+    imag = arith.select(x_is_neg, math_dialect.copysign(t, y), arith.divf(y, two_t))
+    # t is zero only when both operands are, where the division is 0/0.
+    both_zero = arith.cmpf(arith.CmpFPredicate.OEQ, t, c0)
+    return (
+        arith.select(both_zero, c0, real),
+        arith.select(both_zero, math_dialect.copysign(c0, y), imag),
+    )
+
+
+def _asinh_finite(x, y, fty):
+    """``asinh(x + iy)`` for operands that are neither infinite nor NaN.
+
+    CPython's ``c_asinh``. The large branch halves both operands before taking
+    the modulus, which keeps ``log`` in range up to DBL_MAX; the small branch
+    goes through two square roots rather than ``log(a + sqrt(a*a - 1))``,
+    which loses the whole imaginary part to cancellation once ``a`` rounds
+    to 1.
+    """
+    ln2_times_2 = arith.constant(1.3862943611198906, fty)
+    half = arith.constant(0.5, fty)
+    one = arith.constant(1.0, fty)
+    # CPython's CM_LARGE_DOUBLE: a quarter of the largest finite value, above
+    # which the squared intermediates of the small branch would overflow.
+    large = arith.constant(1.7976931348623157e308 / 4.0, fty)
+
+    is_large = arith.ori(
+        arith.cmpf(arith.CmpFPredicate.OGT, math_dialect.absf(x), large),
+        arith.cmpf(arith.CmpFPredicate.OGT, math_dialect.absf(y), large),
+    )
+
+    with if_(is_large, results=[fty, fty]) as result:
+        magnitude = arith.addf(
+            math_dialect.log(_modulus(arith.mulf(half, x), arith.mulf(half, y), fty)),
+            ln2_times_2,
+        )
+        scf.yield_(
+            math_dialect.copysign(magnitude, x),
+            math_dialect.atan2(y, math_dialect.absf(x)),
+        )
+    with else_(result):
+        s_real, s_imag = _csqrt(arith.addf(one, y), arith.negf(x), fty)
+        t_real, t_imag = _csqrt(arith.subf(one, y), x, fty)
+        real_res = math_dialect.asinh(
+            arith.subf(arith.mulf(s_real, t_imag), arith.mulf(t_real, s_imag))
+        )
+        imag_res = math_dialect.atan2(
+            y, arith.subf(arith.mulf(s_real, t_real), arith.mulf(s_imag, t_imag))
+        )
+        scf.yield_(real_res, imag_res)
+    return result.results[0], result.results[1]
+
+
+def _asinh_pair(x, y, fty):
+    """``asinh(x + iy)`` including every special value, as a pair.
+
+    Emitted inline rather than called, because the runtime functions in this
+    module are independent. cmath_asin derives from this by the identity
+    ``asin(z) = -i * asinh(iz)``, which is how CPython defines it and which
+    gives asin its whole special-value table for free.
+    """
+    c0 = _zero(fty)
+    nan = _nan(fty)
+    inf = _inf(fty)
+    pi_over_2 = arith.constant(1.5707963267948966, fty)
+    pi_over_4 = arith.constant(0.7853981633974483, fty)
+
+    x_isnan = math_dialect.isnan(x)
+    y_isnan = math_dialect.isnan(y)
+    x_isinf = math_dialect.isinf(x)
+    y_isinf = math_dialect.isinf(y)
+
+    with if_(x_isinf, results=[fty, fty]) as result:
+        with if_(y_isnan, results=[fty, fty]) as result_ynan:
+            scf.yield_(x, nan)
+        with else_(result_ynan):
+            with if_(y_isinf, results=[fty, fty]) as result_yinf:
+                scf.yield_(math_dialect.copysign(inf, x), math_dialect.copysign(pi_over_4, y))
+            with else_(result_yinf):
+                scf.yield_(math_dialect.copysign(inf, x), math_dialect.copysign(c0, y))
+            scf.yield_(result_yinf.results)
+        scf.yield_(result_ynan.results)
+    with else_(result):
+        with if_(y_isinf, results=[fty, fty]) as result_yinf2:
+            with if_(x_isnan, results=[fty, fty]) as result_xnan:
+                # asinh(nan ± inf j) is (inf, nan): the magnitude is known to
+                # be infinite whatever the real part was.
+                scf.yield_(inf, nan)
+            with else_(result_xnan):
+                scf.yield_(math_dialect.copysign(inf, x), math_dialect.copysign(pi_over_2, y))
+            scf.yield_(result_xnan.results)
+        with else_(result_yinf2):
+            with if_(x_isnan, results=[fty, fty]) as result_xnan2:
+                y_is_zero = arith.cmpf(arith.CmpFPredicate.OEQ, y, c0)
+                with if_(y_is_zero, results=[fty, fty]) as result_yz:
+                    scf.yield_(x, y)
+                with else_(result_yz):
+                    scf.yield_(nan, nan)
+                scf.yield_(result_yz.results)
+            with else_(result_xnan2):
+                with if_(y_isnan, results=[fty, fty]) as result_ynan2:
+                    scf.yield_(nan, nan)
+                with else_(result_ynan2):
+                    real_res, imag_res = _asinh_finite(x, y, fty)
+                    scf.yield_(real_res, imag_res)
+                scf.yield_(result_ynan2.results)
+            scf.yield_(result_xnan2.results)
+        scf.yield_(result_yinf2.results)
+    return result.results[0], result.results[1]
+
+
 @func.func(sym_visibility="private", generics=[FTy])
 def cmath_exp(z_real: FTy, z_imag: FTy):
     c0 = _zero(FTy)
@@ -455,170 +582,6 @@ def cmath_sqrt(z_real: FTy, z_imag: FTy):
 
 
 @func.func(sym_visibility="private", generics=[FTy])
-def cmath_acos(z_real: FTy, z_imag: FTy):
-    c0 = _zero(FTy)
-    c1 = arith.constant(1.0, FTy)
-    nan = _nan(FTy)
-    inf = _inf(FTy)
-    pi = arith.constant(3.141592653589793, FTy)
-    pi_over_2 = arith.constant(1.5707963267948966, FTy)
-
-    x = z_real
-    y = z_imag
-
-    x_is_zero = arith.cmpf(arith.CmpFPredicate.OEQ, x, c0)
-    y_is_zero = arith.cmpf(arith.CmpFPredicate.OEQ, y, c0)
-    x_isinf = math_dialect.isinf(x)
-    y_isinf = math_dialect.isinf(y)
-    x_isnan = math_dialect.isnan(x)
-    y_isnan = math_dialect.isnan(y)
-    x_is_neg = arith.cmpf(arith.CmpFPredicate.OLT, x, c0)
-
-    both_zero = arith.andi(x_is_zero, y_is_zero)
-    with if_(both_zero, results=[FTy, FTy]) as result:
-        neg_y = arith.negf(y)
-        scf.yield_(pi_over_2, neg_y)
-    with else_(result):
-        with if_(y_isinf, results=[FTy, FTy]) as result_yinf:
-            imag_res = arith.negf(y)
-            scf.yield_(pi_over_2, imag_res)
-        with else_(result_yinf):
-            with if_(x_isinf, results=[FTy, FTy]) as result_xinf:
-                with if_(y_isnan, results=[FTy, FTy]) as result_ynan:
-                    scf.yield_(nan, nan)
-                with else_(result_ynan):
-                    neg_y_inf = arith.negf(y)
-                    imag_pos_inf = math_dialect.copysign(c0, neg_y_inf)
-                    imag_neg_inf = math_dialect.copysign(inf, neg_y_inf)
-                    real_res = arith.select(x_is_neg, pi, c0)
-                    imag_res = arith.select(x_is_neg, imag_neg_inf, imag_pos_inf)
-                    scf.yield_(real_res, imag_res)
-                scf.yield_(result_ynan.results)
-            with else_(result_xinf):
-                with if_(x_isnan, results=[FTy, FTy]) as result_xnan:
-                    scf.yield_(nan, nan)
-                with else_(result_xnan):
-                    with if_(y_isnan, results=[FTy, FTy]) as result_ynan2:
-                        scf.yield_(nan, nan)
-                    with else_(result_ynan2):
-                        x2 = arith.mulf(x, x)
-                        y2 = arith.mulf(y, y)
-                        one_minus_x2_plus_y2 = arith.subf(c1, arith.subf(x2, y2))
-                        two_xy = arith.mulf(arith.constant(2.0, FTy), arith.mulf(x, y))
-                        neg_two_xy = arith.negf(two_xy)
-                        mod_sq = arith.addf(
-                            arith.mulf(one_minus_x2_plus_y2, one_minus_x2_plus_y2),
-                            arith.mulf(neg_two_xy, neg_two_xy),
-                        )
-                        mod = math_dialect.sqrt(mod_sq)
-                        phase = math_dialect.atan2(neg_two_xy, one_minus_x2_plus_y2)
-                        sqrt_mod = math_dialect.sqrt(mod)
-                        half_phase = arith.mulf(arith.constant(0.5, FTy), phase)
-                        sqrt_real = arith.mulf(sqrt_mod, math_dialect.cos(half_phase))
-                        sqrt_imag = arith.mulf(sqrt_mod, math_dialect.sin(half_phase))
-                        sum_real = arith.subf(x, sqrt_imag)
-                        sum_imag = arith.addf(y, sqrt_real)
-                        log_mod = math_dialect.log(
-                            math_dialect.sqrt(
-                                arith.addf(
-                                    arith.mulf(sum_real, sum_real),
-                                    arith.mulf(sum_imag, sum_imag),
-                                )
-                            )
-                        )
-                        log_phase = math_dialect.atan2(sum_imag, sum_real)
-                        final_real = log_phase
-                        final_imag = arith.negf(log_mod)
-                        scf.yield_(final_real, final_imag)
-                    scf.yield_(result_ynan2.results)
-                scf.yield_(result_xnan.results)
-            scf.yield_(result_xinf.results)
-        scf.yield_(result_yinf.results)
-    return result.results[0], result.results[1]
-
-
-@func.func(sym_visibility="private", generics=[FTy])
-def cmath_acosh(z_real: FTy, z_imag: FTy):
-    c0 = _zero(FTy)
-    c1 = arith.constant(1.0, FTy)
-    nan = _nan(FTy)
-    inf = _inf(FTy)
-    pi = arith.constant(3.141592653589793, FTy)
-    pi_over_2 = arith.constant(1.5707963267948966, FTy)
-
-    x = z_real
-    y = z_imag
-
-    x_isinf = math_dialect.isinf(x)
-    y_isinf = math_dialect.isinf(y)
-    x_isnan = math_dialect.isnan(x)
-    y_isnan = math_dialect.isnan(y)
-    x_is_neg = arith.cmpf(arith.CmpFPredicate.OLT, x, c0)
-    y_is_zero = arith.cmpf(arith.CmpFPredicate.OEQ, y, c0)
-    x_is_one = arith.cmpf(arith.CmpFPredicate.OEQ, x, c1)
-
-    one_with_zero = arith.andi(x_is_one, y_is_zero)
-    with if_(one_with_zero, results=[FTy, FTy]) as result:
-        scf.yield_(c0, y)
-    with else_(result):
-        with if_(y_isinf, results=[FTy, FTy]) as result_yinf:
-            imag_res = math_dialect.copysign(pi_over_2, y)
-            scf.yield_(inf, imag_res)
-        with else_(result_yinf):
-            with if_(x_isinf, results=[FTy, FTy]) as result_xinf:
-                with if_(y_isnan, results=[FTy, FTy]) as result_ynan:
-                    scf.yield_(inf, nan)
-                with else_(result_ynan):
-                    imag_pos = math_dialect.copysign(c0, y)
-                    imag_neg = math_dialect.copysign(pi, y)
-                    imag_res = arith.select(x_is_neg, imag_neg, imag_pos)
-                    scf.yield_(inf, imag_res)
-                scf.yield_(result_ynan.results)
-            with else_(result_xinf):
-                with if_(x_isnan, results=[FTy, FTy]) as result_xnan:
-                    scf.yield_(nan, nan)
-                with else_(result_xnan):
-                    with if_(y_isnan, results=[FTy, FTy]) as result_ynan2:
-                        scf.yield_(nan, nan)
-                    with else_(result_ynan2):
-                        x2 = arith.mulf(x, x)
-                        y2 = arith.mulf(y, y)
-                        two_xy = arith.mulf(arith.constant(2.0, FTy), arith.mulf(x, y))
-                        z2_minus_1_real = arith.subf(arith.subf(x2, y2), c1)
-                        z2_minus_1_imag = two_xy
-                        mod_sq = arith.addf(
-                            arith.mulf(z2_minus_1_real, z2_minus_1_real),
-                            arith.mulf(z2_minus_1_imag, z2_minus_1_imag),
-                        )
-                        mod = math_dialect.sqrt(mod_sq)
-                        phase = math_dialect.atan2(z2_minus_1_imag, z2_minus_1_real)
-                        sqrt_mod = math_dialect.sqrt(mod)
-                        half_phase = arith.mulf(arith.constant(0.5, FTy), phase)
-                        sqrt_real = arith.mulf(sqrt_mod, math_dialect.cos(half_phase))
-                        sqrt_imag = arith.mulf(sqrt_mod, math_dialect.sin(half_phase))
-                        sum_real = arith.addf(x, sqrt_real)
-                        sum_imag = arith.addf(y, sqrt_imag)
-                        log_mod = math_dialect.log(
-                            math_dialect.sqrt(
-                                arith.addf(
-                                    arith.mulf(sum_real, sum_real),
-                                    arith.mulf(sum_imag, sum_imag),
-                                )
-                            )
-                        )
-                        log_phase = math_dialect.atan2(sum_imag, sum_real)
-                        abs_log_mod = math_dialect.absf(log_mod)
-                        abs_log_phase = math_dialect.absf(log_phase)
-                        final_imag = math_dialect.copysign(abs_log_phase, y)
-                        scf.yield_(abs_log_mod, final_imag)
-                    scf.yield_(result_ynan2.results)
-                scf.yield_(result_xnan.results)
-            scf.yield_(result_xinf.results)
-        scf.yield_(result_yinf.results)
-    return result.results[0], result.results[1]
-
-
-@func.func(sym_visibility="private", generics=[FTy])
 def cmath_atan(z_real: FTy, z_imag: FTy):
     c0 = _zero(FTy)
     c1 = arith.constant(1.0, FTy)
@@ -733,180 +696,20 @@ def cmath_atan(z_real: FTy, z_imag: FTy):
 
 @func.func(sym_visibility="private", generics=[FTy])
 def cmath_asin(z_real: FTy, z_imag: FTy):
-    """asin(z) using Kahan's algorithm with real arithmetic (matches CPython).
+    """asin(z) = -i * asinh(i z), the identity CPython uses.
 
-    Uses: s = hypot(1+|x|, |y|), t = hypot(1-|x|, |y|), a = (s+t)/2
-    real = copysign(asin(|x|/a), x)
-    imag = copysign(log(a + sqrt(a^2-1)), y)
+    Deriving it this way rather than repeating the algorithm gives asin the
+    whole of asinh's special-value table rotated, which is where the table
+    comes from in the first place.
     """
-    c0 = _zero(FTy)
-    c1 = arith.constant(1.0, FTy)
-    nan = _nan(FTy)
-    inf = _inf(FTy)
-    pi_over_2 = arith.constant(1.5707963267948966, FTy)
-
-    x = z_real
-    y = z_imag
-
-    x_isnan = math_dialect.isnan(x)
-    y_isnan = math_dialect.isnan(y)
-    x_isinf = math_dialect.isinf(x)
-    y_isinf = math_dialect.isinf(y)
-    y_is_zero = arith.cmpf(arith.CmpFPredicate.OEQ, y, c0)
-
-    with if_(y_isinf, results=[FTy, FTy]) as result:
-        with if_(x_isnan, results=[FTy, FTy]) as result_xnan:
-            scf.yield_(x, y)
-        with else_(result_xnan):
-            real_res = math_dialect.copysign(pi_over_2, x)
-            scf.yield_(real_res, y)
-        scf.yield_(result_xnan.results)
-    with else_(result):
-        with if_(x_isnan, results=[FTy, FTy]) as result_xnan2:
-            with if_(y_is_zero, results=[FTy, FTy]) as result_yz:
-                scf.yield_(nan, y)
-            with else_(result_yz):
-                scf.yield_(nan, nan)
-            scf.yield_(result_yz.results)
-        with else_(result_xnan2):
-            with if_(y_isnan, results=[FTy, FTy]) as result_ynan:
-                with if_(x_isinf, results=[FTy, FTy]) as result_xi:
-                    scf.yield_(nan, x)
-                with else_(result_xi):
-                    scf.yield_(nan, nan)
-                scf.yield_(result_xi.results)
-            with else_(result_ynan):
-                with if_(x_isinf, results=[FTy, FTy]) as result_xinf:
-                    real_res = math_dialect.copysign(pi_over_2, x)
-                    imag_res = math_dialect.copysign(inf, y)
-                    scf.yield_(real_res, imag_res)
-                with else_(result_xinf):
-                    # Kahan's algorithm using only real arithmetic
-                    ax = math_dialect.absf(x)
-                    ay = math_dialect.absf(y)
-
-                    # s = hypot(1+ax, ay), t = hypot(1-ax, ay)
-                    opax = arith.addf(c1, ax)
-                    omax = arith.subf(c1, ax)
-                    ay2 = arith.mulf(ay, ay)
-                    s = math_dialect.sqrt(arith.addf(arith.mulf(opax, opax), ay2))
-                    t = math_dialect.sqrt(arith.addf(arith.mulf(omax, omax), ay2))
-
-                    # a = (s+t)/2, b = ax/a
-                    half = arith.constant(0.5, FTy)
-                    a = arith.mulf(half, arith.addf(s, t))
-                    b = arith.divf(ax, a)
-
-                    # real part = asin(b), clamped to [0, pi/2] via min(b, 1)
-                    b_clamped = arith.minimumf(b, c1)
-                    real_abs = math_dialect.asin(b_clamped)
-                    final_real = math_dialect.copysign(real_abs, x)
-
-                    # imag part = log(a + sqrt(a^2-1))
-                    a2m1 = arith.subf(arith.mulf(a, a), c1)
-                    # Ensure non-negative (numerical noise near a=1)
-                    a2m1_safe = arith.maximumf(a2m1, c0)
-                    imag_abs = math_dialect.log(arith.addf(a, math_dialect.sqrt(a2m1_safe)))
-                    final_imag = math_dialect.copysign(imag_abs, y)
-
-                    scf.yield_(final_real, final_imag)
-                scf.yield_(result_xinf.results)
-            scf.yield_(result_ynan.results)
-        scf.yield_(result_xnan2.results)
-    return result.results[0], result.results[1]
+    real_res, imag_res = _asinh_pair(arith.negf(z_imag), z_real, FTy)
+    return imag_res, arith.negf(real_res)
 
 
 @func.func(sym_visibility="private", generics=[FTy])
 def cmath_asinh(z_real: FTy, z_imag: FTy):
-    """asinh(z) using Kahan's algorithm: asinh(x+iy) via asin(-y+ix) rotated.
-
-    Uses same real-arithmetic Kahan formula as asin, applied to iz=(-y,x),
-    then rotates result: asinh(z) = (asin_imag, -asin_real).
-    """
-    c0 = _zero(FTy)
-    c1 = arith.constant(1.0, FTy)
-    nan = _nan(FTy)
-    inf = _inf(FTy)
-    pi_over_2 = arith.constant(1.5707963267948966, FTy)
-    pi_over_4 = arith.constant(0.7853981633974483, FTy)
-
-    x = z_real
-    y = z_imag
-
-    x_isnan = math_dialect.isnan(x)
-    y_isnan = math_dialect.isnan(y)
-    x_isinf = math_dialect.isinf(x)
-    y_isinf = math_dialect.isinf(y)
-
-    with if_(x_isinf, results=[FTy, FTy]) as result:
-        with if_(y_isnan, results=[FTy, FTy]) as result_ynan:
-            scf.yield_(x, nan)
-        with else_(result_ynan):
-            with if_(y_isinf, results=[FTy, FTy]) as result_yinf:
-                real_res = math_dialect.copysign(inf, x)
-                imag_res = math_dialect.copysign(pi_over_4, y)
-                scf.yield_(real_res, imag_res)
-            with else_(result_yinf):
-                real_res = math_dialect.copysign(inf, x)
-                imag_res = math_dialect.copysign(c0, y)
-                scf.yield_(real_res, imag_res)
-            scf.yield_(result_yinf.results)
-        scf.yield_(result_ynan.results)
-    with else_(result):
-        with if_(y_isinf, results=[FTy, FTy]) as result_yinf2:
-            with if_(x_isnan, results=[FTy, FTy]) as result_xnan:
-                scf.yield_(nan, y)
-            with else_(result_xnan):
-                real_res = math_dialect.copysign(inf, x)
-                imag_res = math_dialect.copysign(pi_over_2, y)
-                scf.yield_(real_res, imag_res)
-            scf.yield_(result_xnan.results)
-        with else_(result_yinf2):
-            with if_(x_isnan, results=[FTy, FTy]) as result_xnan2:
-                y_is_zero = arith.cmpf(arith.CmpFPredicate.OEQ, y, c0)
-                with if_(y_is_zero, results=[FTy, FTy]) as result_yz:
-                    scf.yield_(x, y)
-                with else_(result_yz):
-                    scf.yield_(nan, nan)
-                scf.yield_(result_yz.results)
-            with else_(result_xnan2):
-                with if_(y_isnan, results=[FTy, FTy]) as result_ynan2:
-                    scf.yield_(nan, nan)
-                with else_(result_ynan2):
-                    # Kahan for asin(iz) where iz=(-y, x), then rotate
-                    # asin input: real=-y, imag=x
-                    ay_asin = math_dialect.absf(y)  # |re(iz)| = |-y| = |y|
-                    ax_asin = math_dialect.absf(x)  # |im(iz)| = |x|
-
-                    opay = arith.addf(c1, ay_asin)
-                    omay = arith.subf(c1, ay_asin)
-                    ax2 = arith.mulf(ax_asin, ax_asin)
-                    half = arith.constant(0.5, FTy)
-                    s = math_dialect.sqrt(arith.addf(arith.mulf(opay, opay), ax2))
-                    t = math_dialect.sqrt(arith.addf(arith.mulf(omay, omay), ax2))
-                    a = arith.mulf(half, arith.addf(s, t))
-                    b = arith.divf(ay_asin, a)
-
-                    b_clamped = arith.minimumf(b, c1)
-                    asin_real_abs = math_dialect.asin(b_clamped)
-                    # asin(iz).real has sign of re(iz) = -y
-                    neg_y = arith.negf(y)
-                    asin_real = math_dialect.copysign(asin_real_abs, neg_y)
-
-                    a2m1 = arith.subf(arith.mulf(a, a), c1)
-                    a2m1_safe = arith.maximumf(a2m1, c0)
-                    asin_imag_abs = math_dialect.log(arith.addf(a, math_dialect.sqrt(a2m1_safe)))
-                    # asin(iz).imag has sign of im(iz) = x
-                    asin_imag = math_dialect.copysign(asin_imag_abs, x)
-
-                    # asinh(z) = -i * asin(iz) = (asin_imag, -asin_real)
-                    final_real = asin_imag
-                    final_imag = arith.negf(asin_real)
-                    scf.yield_(final_real, final_imag)
-                scf.yield_(result_ynan2.results)
-            scf.yield_(result_xnan2.results)
-        scf.yield_(result_yinf2.results)
-    return result.results[0], result.results[1]
+    """asinh(z), CPython's c_asinh including its special values."""
+    return _asinh_pair(z_real, z_imag, FTy)
 
 
 def get_cmath_intrinsics_module():
@@ -920,8 +723,6 @@ def get_cmath_intrinsics_module():
                 cmath_cos,
                 cmath_rect,
                 cmath_sqrt,
-                cmath_acos,
-                cmath_acosh,
                 cmath_atan,
                 cmath_asin,
                 cmath_asinh,

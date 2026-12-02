@@ -461,3 +461,164 @@ def f(x, y, out):
             sys.path.remove(str(tmp_path))
             if "recompile_module" in sys.modules:
                 del sys.modules["recompile_module"]
+
+
+def _option_key(targetoptions):
+    """Return the target-option part of the cache key for *targetoptions*."""
+
+    def kernel(x):
+        x[0] = 1
+
+    cache = MLIRCache(kernel, dict(targetoptions))
+    return cache._option_key()
+
+
+class TestCacheKeyTargetOptions:
+    """Test that the cache key covers every option that changes the binary."""
+
+    def test_link_options_change_key(self):
+        """Options forwarded to the linker must produce distinct keys."""
+        base = _option_key({})
+        for options in (
+            {"max_registers": 24},
+            {"ptxas_options": "-O3"},
+            {"lto": True},
+            {"launch_bounds": (128, 2)},
+        ):
+            assert _option_key(options) != base, options
+
+    def test_codegen_options_change_key(self):
+        """Options that change the MLIR/NVVM pipeline must change the key."""
+        base = _option_key({})
+        for options in (
+            {"opt_level": 0},
+            {"fastmath": True},
+            {"debug": True},
+            {"lineinfo": True},
+            {"features": "+ptx80"},
+            {"capi": True},
+            {"inline": "never"},
+        ):
+            assert _option_key(options) != base, options
+
+    def test_diagnostic_options_keep_key(self):
+        """Dump and signature options cannot change the binary."""
+        base = _option_key({})
+        for options in (
+            {"dump": True},
+            {"dump_mlir": True},
+            {"dump_ptx": True},
+            {"print_before_all": True},
+        ):
+            assert _option_key(options) == base, options
+
+    def test_key_is_hashable(self):
+        """The key is stored in a pickled index, so it must be hashable."""
+        key = _option_key(
+            {
+                "max_registers": 24,
+                "ptxas_options": "-O3",
+                "inline": "never",
+                "launch_bounds": [128, 2],
+            }
+        )
+        assert isinstance(hash(key), int)
+
+
+class TestCacheKeyMaxRegisters:
+    """Regression tests for a build compiled with a different register cap."""
+
+    def test_capped_build_not_reused_without_cap(self, tmp_path):
+        """A capped build must not be served to a dispatcher without the cap.
+
+        See https://github.com/NVIDIA/numba-cuda-mlir/issues/493
+        """
+        import os
+        import subprocess
+        import sys
+        import textwrap
+
+        module = tmp_path / "cache_max_registers.py"
+        module.write_text(
+            textwrap.dedent(
+                """
+                import sys
+
+                from numba_cuda_mlir import cuda, types
+
+
+                def body(x, out):
+                    i = cuda.grid(1)
+                    if i < out.size:
+                        a = x[i]
+                        b = a * 1.5
+                        c = a + 2.0
+                        d = a * a
+                        e = abs(a) + 1.0
+                        acc = 0.0
+                        for _ in range(64):
+                            a = a * b + c
+                            b = b * c - d
+                            c = c * d + e
+                            d = d * e + a
+                            e = e * a + b
+                            acc += a + b + c + d + e
+                        out[i] = acc
+
+
+                sig = (types.float64[::1], types.float64[::1])
+                opts = {"max_registers": 24} if sys.argv[1] == "capped" else {}
+                k = cuda.jit(cache=True, **opts)(body)
+                k.compile(sig)
+                print(
+                    "regs=%d hits=%d misses=%d"
+                    % (
+                        k.get_regs_per_thread(sig),
+                        sum(k.stats.cache_hits.values()),
+                        sum(k.stats.cache_misses.values()),
+                    )
+                )
+                """
+            )
+        )
+
+        def run(phase, cache_dir):
+            env = dict(os.environ, NUMBA_CACHE_DIR=str(cache_dir))
+            result = subprocess.run(
+                [sys.executable, str(module), phase],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                env=env,
+            )
+            assert result.returncode == 0, result.stdout + result.stderr
+            values = dict(
+                (name, int(value))
+                for name, value in (item.split("=") for item in result.stdout.split())
+            )
+            return values
+
+        # Reference build: an uncapped kernel compiled from scratch.
+        reference = run("uncapped", tmp_path / "ref")
+        assert reference["misses"] == 1
+
+        # A capped build lands in its own cache directory.
+        capped = run("capped", tmp_path / "mixed")
+        assert capped["misses"] == 1
+        assert capped["regs"] <= 24
+
+        # The capped build is reusable as long as the cap is requested.
+        reused = run("capped", tmp_path / "mixed")
+        assert reused["hits"] == 1
+        assert reused["regs"] == capped["regs"]
+
+        # Without the cap the cached capped build must not be reused.
+        uncapped = run("uncapped", tmp_path / "mixed")
+        assert uncapped["hits"] == 0
+        assert uncapped["misses"] == 1
+        assert uncapped["regs"] == reference["regs"]
+
+        # ... and the new entry is reused from then on.
+        again = run("uncapped", tmp_path / "mixed")
+        assert again["hits"] == 1
+        assert again["regs"] == reference["regs"]

@@ -220,13 +220,13 @@ def _operator_mapping() -> dict:
             _make_fcmp(arith.CmpFPredicate.OEQ),
             _make_icmp(arith.CmpIPredicate.eq),
             _make_icmp(arith.CmpIPredicate.eq),
-            None,
+            complex_dialect.eq,
         ),
         operator.ne: OpForType(
             _make_fcmp(arith.CmpFPredicate.UNE),
             _make_icmp(arith.CmpIPredicate.ne),
             _make_icmp(arith.CmpIPredicate.ne),
-            None,
+            complex_dialect.neq,
         ),
         operator.rshift: OpForType(
             None,
@@ -414,8 +414,10 @@ def _bin_op_cg(op, builder, target, args, kwargs):
 
     trace("op: %s, target_mlir_type: %s", op, target_mlir_type)
     if found_op := _get_operation_for_op_and_type(op, unified_type, is_unsigned):
-        info, op = found_op
-        assert op is not None, "Expected operation"
+        info, operation = found_op
+        if operation is None:
+            raise ValueError(f"No operation found for {op=} and {unified_type=}")
+        op = operation
         if info.cast_to_return_type:
             lhs = _convert_operand(lhs, lhs_type, target_type, target_mlir_type)
             rhs = _convert_operand(rhs, rhs_type, target_type, target_mlir_type)

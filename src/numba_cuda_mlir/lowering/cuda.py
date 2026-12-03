@@ -1169,7 +1169,7 @@ def inline_ptx_intrinsic(typingctx, ptx_code, *args, **kwargs):
             return types.Tuple(result_types)(ptx_code, *args), _cg_inline_ptx
 
 
-def atomic_binop_for_operator(oper, element_type: ir.Type):
+def atomic_binop_for_operator(oper, element_type: ir.Type, signed: bool):
     match oper:
         case cuda.atomic.add | cuda.atomic.sub:
             match element_type:
@@ -1192,25 +1192,25 @@ def atomic_binop_for_operator(oper, element_type: ir.Type):
         case cuda.atomic.min:
             match element_type:
                 case ir.IntegerType():
-                    return llvm.AtomicBinOp.min
+                    return llvm.AtomicBinOp.min if signed else llvm.AtomicBinOp.umin
                 case ir.FloatType():
                     return llvm.AtomicBinOp.fminimum
         case cuda.atomic.max:
             match element_type:
                 case ir.IntegerType():
-                    return llvm.AtomicBinOp.max
+                    return llvm.AtomicBinOp.max if signed else llvm.AtomicBinOp.umax
                 case ir.FloatType():
                     return llvm.AtomicBinOp.fmaximum
         case cuda.atomic.nanmin:
             match element_type:
                 case ir.IntegerType():
-                    return llvm.AtomicBinOp.min
+                    return llvm.AtomicBinOp.min if signed else llvm.AtomicBinOp.umin
                 case ir.FloatType():
                     return llvm.AtomicBinOp.fmin
         case cuda.atomic.nanmax:
             match element_type:
                 case ir.IntegerType():
-                    return llvm.AtomicBinOp.max
+                    return llvm.AtomicBinOp.max if signed else llvm.AtomicBinOp.umax
                 case ir.FloatType():
                     return llvm.AtomicBinOp.fmax
     raise NotImplementedError(f"AtomicRMW {oper=} not implemented for {element_type}")
@@ -1225,10 +1225,14 @@ generic_rmw = region_op(
 def cuda_atomic_inc_body_builder(value_at_index, argument_value):
     """
     Perform array[idx] = (0 if array[idx] >= value else array[idx] + 1).
+
+    cuda.atomic.inc is typed over unsigned integers only, so the comparison
+    is always unsigned. The comparison dunders on an MLIR value would emit a
+    signed predicate.
     """
     value_type = value_at_index.type
     result = arith.select(
-        value_at_index >= argument_value,
+        arith.cmpi(arith.CmpIPredicate.uge, value_at_index, argument_value),
         int_of(0, value_type),
         value_at_index + 1,
     )
@@ -1238,9 +1242,13 @@ def cuda_atomic_inc_body_builder(value_at_index, argument_value):
 def cuda_atomic_dec_body_builder(value_at_index, argument_value):
     """
     Perform array[idx] = (value if (array[idx] == 0) or (array[idx] > value) else array[idx] - 1).
+
+    cuda.atomic.dec is typed over unsigned integers only, so the comparison
+    is always unsigned. The comparison dunders on an MLIR value would emit a
+    signed predicate.
     """
     result = arith.select(
-        (value_at_index == 0) | (value_at_index > argument_value),
+        (value_at_index == 0) | arith.cmpi(arith.CmpIPredicate.ugt, value_at_index, argument_value),
         argument_value,
         value_at_index - 1,
     )
@@ -1252,6 +1260,17 @@ def _require_aligned_array(builder, array_var):
         from numba_cuda_mlir.numba_cuda.core.errors import TypingError
 
         raise TypingError("Atomic operations require an aligned array")
+
+
+def _array_dtype_signed(builder, array_var):
+    """
+    Whether the array's element dtype is a signed integer.
+
+    MLIR integer types are signless, so the memref element type cannot say
+    which ordering an atomic min/max must use. Only the Numba dtype can.
+    """
+    dtype = builder.get_numba_type(array_var.name).dtype
+    return isinstance(dtype, types.Integer) and dtype.signed
 
 
 def cuda_generic_atomic_cg(builder, target, mr, indices, value, body_builder):
@@ -1266,9 +1285,9 @@ def cuda_generic_atomic_cg(builder, target, mr, indices, value, body_builder):
     builder.store_var(target, ir.Value(rmw))
 
 
-def cuda_atomic_cg(oper, builder, target, mr, indices, value):
+def cuda_atomic_cg(oper, builder, target, mr, indices, value, signed):
     value_type = mr.type.element_type
-    binop = atomic_binop_for_operator(oper, value_type)
+    binop = atomic_binop_for_operator(oper, value_type, signed)
     value = convert(value, value_type)
     if oper == cuda.atomic.sub:
         value = 0 - value
@@ -1282,15 +1301,17 @@ def _register_cuda_atomic_lowerings(intrin):
     @lower(intrin, types.Array, types.Number, types.Number)
     def _atomic_1d(builder, target, args, kwargs, intrin=intrin):
         _require_aligned_array(builder, args[0])
+        signed = _array_dtype_signed(builder, args[0])
         mr, index, value = builder.load_vars(args)
-        cuda_atomic_cg(intrin, builder, target, mr, [index], value)
+        cuda_atomic_cg(intrin, builder, target, mr, [index], value, signed)
 
     @lower(intrin, types.Array, types.UniTuple, types.Number)
     @lower(intrin, types.Array, types.Tuple, types.Number)
     def _atomic_nd(builder, target, args, kwargs, intrin=intrin):
         _require_aligned_array(builder, args[0])
+        signed = _array_dtype_signed(builder, args[0])
         mr, indices, value = builder.load_vars(args)
-        cuda_atomic_cg(intrin, builder, target, mr, tuple(indices), value)
+        cuda_atomic_cg(intrin, builder, target, mr, tuple(indices), value, signed)
 
 
 for intrin in (

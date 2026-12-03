@@ -1645,7 +1645,6 @@ struct KernelDispatcher {
             HashVector<ParameterKind>>;
 
     PyPtr compile_func;
-    PyPtr ensure_context_func;
     std::vector<bool> constant_arg_flags;
     std::vector<bool> literal_arg_flags;
     ProfileMap arg_profiles;
@@ -1727,16 +1726,6 @@ Result<CudaKernelHandle> compile(PyObject* compile_func,
     if (tuple_size == 6)
         handle.has_runtime_sized_shared_memory = PyTuple_GET_ITEM(compile_result.get(), 5) == Py_True;
     return handle;
-}
-
-Status ensure_numba_context(PyObject* ensure_context_func) {
-    if (!ensure_context_func || ensure_context_func == Py_None)
-        return OK;
-
-    PyPtr ctx = steal(PyObject_CallNoArgs(ensure_context_func));
-    if (!ctx) return ErrorRaised;
-
-    return OK;
 }
 
 inline bool has_torch_tensor_input(const std::vector<PyTypeObject*>& pyarg_types) {
@@ -2044,9 +2033,6 @@ Status launch(KernelDispatcher& dispatcher, Grid grid, Grid block, std::optional
         helper->constants.emplace_back(dispatch_token);
         helper->cuda_context = nullptr;
 
-        if (!ensure_numba_context(dispatcher.ensure_context_func.get()))
-            return ErrorRaised;
-
         KernelFamily::KernelMap& kernel_map = profile->family->kernels_by_constants;
         kernel_iter = kernel_map.find(helper->constants);
         if (kernel_iter == kernel_map.end()) {
@@ -2079,9 +2065,6 @@ Status launch(KernelDispatcher& dispatcher, Grid grid, Grid block, std::optional
 
         if (helper->cuda_context) {
             if (!maybe_switch_context(helper->cuda_context, ctx_guard))
-                return ErrorRaised;
-        } else {
-            if (!ensure_numba_context(dispatcher.ensure_context_func.get()))
                 return ErrorRaised;
         }
 
@@ -2383,15 +2366,14 @@ Result<std::vector<bool>> parse_constant_arg_flags(PyObject* tuple) {
 }
 
 int KernelDispatcher_init(PyObject* self, PyObject* args, PyObject* kwargs) {
-    const char* keywords[] = {"", "", "", "debug", "literal_arg_flags", nullptr};
+    const char* keywords[] = {"", "", "debug", "literal_arg_flags", nullptr};
     PyObject* compile_func = nullptr;
     PyObject* py_constant_arg_flags = nullptr;
-    PyObject* ensure_context_func = Py_None;
     PyObject* py_literal_arg_flags = Py_None;
     int debug = 0;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OO|OpO", const_cast<char**>(keywords),
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OO|pO", const_cast<char**>(keywords),
                                      &compile_func, &py_constant_arg_flags,
-                                     &ensure_context_func, &debug, &py_literal_arg_flags))
+                                     &debug, &py_literal_arg_flags))
         return -1;
 
     Result<std::vector<bool>> constant_arg_flags = parse_constant_arg_flags(py_constant_arg_flags);
@@ -2411,7 +2393,6 @@ int KernelDispatcher_init(PyObject* self, PyObject* args, PyObject* kwargs) {
 
     KernelDispatcher& dispatcher = py_unwrap<KernelDispatcher>(self);
     dispatcher.compile_func = newref(compile_func);
-    dispatcher.ensure_context_func = newref(ensure_context_func);
     dispatcher.constant_arg_flags = std::move(*constant_arg_flags);
     dispatcher.literal_arg_flags = std::move(literal_arg_flags);
     dispatcher.debug = (debug != 0);

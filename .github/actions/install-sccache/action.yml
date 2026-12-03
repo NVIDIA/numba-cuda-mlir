@@ -83,7 +83,13 @@ runs:
         tmp_dir="$(mktemp -d)"
         trap 'rm -rf "${tmp_dir}"' EXIT
 
-        curl -fsSL -o "${tmp_dir}/${tarball}" "${url}"
+        # Release downloads fail transiently (e.g. HTTP 618, which `curl --retry` skips);
+        # manylinux_2_28's curl 7.61 lacks --retry-all-errors, so retry in the shell.
+        for attempt in 1 2 3 4 5; do
+          curl -fsSL -o "${tmp_dir}/${tarball}" "${url}" && break
+          [[ "${attempt}" -lt 5 ]] || exit 1
+          sleep 10
+        done
         (
           cd "${tmp_dir}"
           echo "${expected_sha256}  ${tarball}" | sha256sum --check --strict -

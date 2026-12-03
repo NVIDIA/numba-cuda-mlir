@@ -137,9 +137,7 @@ def test_float_arguments_are_unchanged(run_unary, dtype):
 
 # floor/ceil/trunc of an integer are documented to return that integer, and
 # the declared return type already says so.
-@pytest.mark.parametrize(
-    "func", [math.floor, math.ceil, math.trunc], ids=lambda f: f.__name__
-)
+@pytest.mark.parametrize("func", [math.floor, math.ceil, math.trunc], ids=lambda f: f.__name__)
 @pytest.mark.parametrize("dtype", [np.int32, np.int64, np.uint32], ids=lambda d: np.dtype(d).name)
 def test_floor_ceil_trunc_of_an_integer_keep_the_value(func, dtype):
     @cuda.jit

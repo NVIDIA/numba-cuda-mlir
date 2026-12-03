@@ -17,6 +17,16 @@ registry = Registry()
 _math_functions = {}
 
 
+def _real_result_type(arg_type):
+    """The type a math function returns for this argument.
+
+    An integer argument gives a float64 result, matching CPython and stock
+    numba-cuda. Declaring the result to be the integer that was passed in
+    truncates the value as soon as it is used in another expression.
+    """
+    return types.float64 if isinstance(arg_type, types.Integer) else arg_type
+
+
 def _make_unary_math_template(key, return_type_fn=None):
     """
     Create a typing template for unary math functions.
@@ -32,7 +42,9 @@ def _make_unary_math_template(key, return_type_fn=None):
     class UnaryMathTemplate(AbstractTemplate):
         def generic(self, args, kws):
             if len(args) == 1 and isinstance(args[0], acceptable):
-                return_type = return_type_fn(args[0]) if return_type_fn else args[0]
+                return_type = (
+                    return_type_fn(args[0]) if return_type_fn else _real_result_type(args[0])
+                )
                 return signature(return_type, args[0])
 
     UnaryMathTemplate.key = key
@@ -113,7 +125,11 @@ def _make_binary_math_template(key, return_type_fn=None):
                 and isinstance(args[0], types.Number)
                 and isinstance(args[1], types.Number)
             ):
-                return_type = return_type_fn(args[0], args[1]) if return_type_fn else args[0]
+                if return_type_fn:
+                    return_type = return_type_fn(args[0], args[1])
+                else:
+                    lhs, rhs = _real_result_type(args[0]), _real_result_type(args[1])
+                    return_type = lhs if lhs == rhs else types.float64
                 return signature(return_type, args[0], args[1])
 
     BinaryMathTemplate.key = key

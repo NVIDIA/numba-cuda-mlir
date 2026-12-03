@@ -3067,16 +3067,25 @@ def np_divide_scalar_lower(builder, target, args, kwargs):
 
     lhs = builder.load_var(args[0])
     rhs = builder.load_var(args[1])
+    lhs_type = builder.get_numba_type(args[0].name)
+    rhs_type = builder.get_numba_type(args[1].name)
     target_type = builder.get_numba_type(target.name)
 
     if isinstance(target_type, types.Float):
         # Convert operands to the target type so mixed-type calls like
         # ``np.divide(float64, int64)`` provide float operands as required by
-        # ``arith.divf``.
+        # ``arith.divf``. MLIR integers are signless, so the conversion has to
+        # be told which it is; its default is sign extension.
         target_mlir_type = builder.get_mlir_type(target_type)
-        lhs = convert(lhs, target_mlir_type)
-        rhs = convert(rhs, target_mlir_type)
+        lhs = convert(
+            lhs, target_mlir_type, signed=get_conversion_signedness(lhs_type, target_type)
+        )
+        rhs = convert(
+            rhs, target_mlir_type, signed=get_conversion_signedness(rhs_type, target_type)
+        )
         result = arith.divf(lhs, rhs)
+    elif isinstance(target_type, types.Integer) and not target_type.signed:
+        result = arith.divui(lhs, rhs)
     else:
         result = arith.divsi(lhs, rhs)
 
@@ -3104,11 +3113,15 @@ def np_absolute_scalar_lower(builder, target, args, kwargs):
     """Lower np.absolute for scalars"""
     assert len(args) == 1, "np.absolute expects 1 argument"
     value = builder.load_var(args[0])
-    result = (
-        math_dialect.absf(value)
-        if isinstance(builder.get_numba_type(args[0].name), types.Float)
-        else math_dialect.absi(value)
-    )
+    value_type = builder.get_numba_type(args[0].name)
+    if isinstance(value_type, types.Float):
+        result = math_dialect.absf(value)
+    elif isinstance(value_type, types.Integer) and not value_type.signed:
+        # Already non-negative. math.absi would read the operand as signed and
+        # negate everything above the sign boundary.
+        result = value
+    else:
+        result = math_dialect.absi(value)
     builder.store_var(target, result)
 
 

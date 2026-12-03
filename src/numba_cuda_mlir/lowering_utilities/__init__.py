@@ -231,6 +231,62 @@ def byte_array_view(array_type, backing, shape):
     )
 
 
+def strided_view(array, offsets, sizes, strides, dropped_dims=None):
+    """Return a view of a ranked memref that shares its storage.
+
+    Parameters
+    ----------
+    array : ir.Value
+        The memref to view.
+    offsets, sizes, strides : list of ir.Value or int
+        Give the first index, the length and the step of the view in each
+        dimension of ``array``.
+    dropped_dims : list of bool, optional
+        Pass True for each dimension to leave out of the result, such as a
+        dimension indexed by an integer.
+
+    Returns
+    -------
+    ir.Value
+        The view, with dynamic sizes, strides and offset, in the memory space
+        of ``array``.
+    """
+    rank = array.type.rank
+    if dropped_dims is None:
+        dropped_dims = [False] * rank
+    metadata = memref.extract_strided_metadata(array)
+    source_strides = metadata[2 + rank : 2 + 2 * rank]
+    view_offset = metadata[1]
+    view_sizes, view_strides = [], []
+    for offset, size, stride, source_stride, dropped in zip(
+        offsets, sizes, strides, source_strides, dropped_dims
+    ):
+        view_offset = arith.addi(view_offset, arith.muli(index_of(offset), source_stride))
+        if not dropped:
+            view_sizes.append(index_of(size))
+            view_strides.append(arith.muli(source_stride, index_of(stride)))
+
+    dyn_size = ir.ShapedType.get_dynamic_size()
+    dyn_stride = ir.ShapedType.get_dynamic_stride_or_offset()
+    view_rank = len(view_sizes)
+    view_type = ir.MemRefType.get(
+        [dyn_size] * view_rank,
+        array.type.element_type,
+        layout=ir.StridedLayoutAttr.get(dyn_stride, [dyn_stride] * view_rank),
+        memory_space=array.type.memory_space,
+    )
+    return memref.reinterpret_cast(
+        view_type,
+        array,
+        offsets=[view_offset],
+        sizes=view_sizes,
+        strides=view_strides,
+        static_offsets=[dyn_stride],
+        static_sizes=[dyn_size] * view_rank,
+        static_strides=[dyn_stride] * view_rank,
+    )
+
+
 def array_alloca(array_type, shape, *, memory_space=None, alignment=None):
     """Allocate logical elements, then expose the descriptor chosen by policy."""
     from numba_cuda_mlir.array_storage import ArrayStorageLayout
@@ -1800,29 +1856,12 @@ class ArrayIterObject:
 
 
 def _make_zero_d_subview(array_mr: ir.Value, multi_idx: list[ir.Value]) -> ir.Value:
-    """Build a rank-0 memref view at `multi_idx` of `array_mr`.
+    """Return a rank-0 view of the element of ``array_mr`` at ``multi_idx``.
 
-    All elements of multi_idx must be IndexType values; their count must equal
-    the rank of array_mr.  The sizes and strides are passed as the integer 1
-    (not as SSA values) so MLIR sees them as static and can rank-reduce the
-    result to rank 0.
+    Pass one index value for each dimension of ``array_mr``.
     """
-    source_type: ir.MemRefType = array_mr.type
-    dyn_stride = ir.ShapedType.get_dynamic_stride_or_offset()
-    result_type = ir.MemRefType.get(
-        shape=[],
-        element_type=source_type.element_type,
-        layout=ir.StridedLayoutAttr.get(dyn_stride, []),
-        memory_space=source_type.memory_space,
-    )
-    rank = source_type.rank
-    return memref.subview(
-        array_mr,
-        offsets=multi_idx,
-        sizes=[1] * rank,
-        strides=[1] * rank,
-        result_type=result_type,
-    )
+    rank = array_mr.type.rank
+    return strided_view(array_mr, multi_idx, [1] * rank, [1] * rank, [True] * rank)
 
 
 @dataclass

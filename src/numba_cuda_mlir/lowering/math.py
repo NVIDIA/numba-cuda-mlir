@@ -314,7 +314,9 @@ def pow_cg(builder, target, args, kwargs):
         case (ir.IntegerType(), ir.IntegerType()):
             lhs = _convert_operand(lhs, lhs_numba_type, target_type, target_mlir_type)
             rhs = _convert_operand(rhs, rhs_numba_type, target_type, target_mlir_type)
-            op = ipowi
+            # Both operands are now at target_type, so that is the exponent's
+            # signedness.
+            op = functools.partial(ipowi, signed=target_type.signed)
         case (ir.ComplexType(), ir.ComplexType()) | (ir.ComplexType(), ir.FloatType()):
             lhs = builder.mlir_convert(lhs, target_mlir_type)
             rhs = builder.mlir_convert(rhs, target_mlir_type)

@@ -1325,23 +1325,59 @@ def test_unsigned_base_with_float_exponent_preserves_signedness():
 # int8 ** float32 resolves to float32, but int32 cannot convert to float32
 # safely, so int32 ** float32 resolves to float64. The arm has to follow the
 # resolved type rather than assume double precision.
+#
+# 4 ** 0.5 cannot show the difference -- it is exactly 2.0 at either width -- so
+# the int32 case raises 2**24 + 1 to the power 1. That value is exact in float64
+# and rounds to 16777216.0 in float32, which is what computing at the operand's
+# width and widening afterwards would produce.
 @pytest.mark.parametrize(
-    "base_dtype,result_dtype",
-    [(np.int8, np.float32), (np.int32, np.float64)],
+    "base_dtype,base,exponent,result_dtype,expected,rtol",
+    [
+        (np.int8, 4, 0.5, np.float32, 2.0, 1e-6),
+        (np.int32, 16777217, 1.0, np.float64, 16777217.0, 1e-12),
+    ],
     ids=["int8-float32-exponent", "int32-float32-exponent"],
 )
-def test_integer_base_follows_the_resolved_float_width(base_dtype, result_dtype):
+def test_integer_base_follows_the_resolved_float_width(
+    base_dtype, base, exponent, result_dtype, expected, rtol
+):
     @cuda.jit
     def kernel(base, exponent, out):
         out[0] = base[0] ** exponent[0]
 
     out = cuda.device_array(1, dtype=result_dtype)
     kernel[1, 1](
-        cuda.to_device(np.array([4], dtype=base_dtype)),
-        cuda.to_device(np.array([0.5], dtype=np.float32)),
+        cuda.to_device(np.array([base], dtype=base_dtype)),
+        cuda.to_device(np.array([exponent], dtype=np.float32)),
         out,
     )
-    np.testing.assert_allclose(out.copy_to_host()[0], 2.0, rtol=1e-6)
+    np.testing.assert_allclose(out.copy_to_host()[0], expected, rtol=rtol, atol=0)
+
+
+# An unsigned exponent with its top bit set is indistinguishable from a
+# negative one once it is an MLIR i64, so ipowi's signed guard rejected it and
+# aborted the kernel. Narrowing the exponent to the base's width used to hide
+# this by truncating 2**63 to zero.
+@pytest.mark.parametrize(
+    "base_dtype",
+    [np.uint8, np.uint16, np.uint32, np.uint64],
+    ids=["uint8", "uint16", "uint32", "uint64"],
+)
+@pytest.mark.parametrize("exponent", [2**63, 2**64 - 1], ids=["sign-boundary", "maximum"])
+def test_unsigned_exponent_above_the_sign_boundary(base_dtype, exponent):
+    """One raised to any power is one, so the result does not depend on width."""
+
+    @cuda.jit
+    def kernel(base, exponent, out):
+        out[0] = base[0] ** exponent[0]
+
+    out = cuda.device_array(1, dtype=np.uint64)
+    kernel[1, 1](
+        cuda.to_device(np.array([1], dtype=base_dtype)),
+        cuda.to_device(np.array([exponent], dtype=np.uint64)),
+        out,
+    )
+    assert int(out.copy_to_host()[0]) == 1
 
 
 def test_integer_base_with_float_exponent_spellings():

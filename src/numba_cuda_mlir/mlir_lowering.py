@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import nullcontext
 from numba_cuda_mlir.descriptor import MLIRDispatcherType, is_vendored_codegen
 from io import StringIO
 import logging
@@ -20,6 +21,7 @@ from numba_cuda_mlir import types
 from numba_cuda_mlir.numba_cuda.datamodel.models import ArrayModel
 from numba_cuda_mlir.annotations import Builder, AnyCallable, PS
 from numba_cuda_mlir.errors import InternalCompilerError, ensure_verifies
+from numba_cuda_mlir.runtime_errors import ErrorCode
 from numba_cuda_mlir.lowering_utilities.type_conversions import (
     to_mlir_type,
     to_numba_type,
@@ -45,6 +47,7 @@ from numba_cuda_mlir.lowering_utilities import (
     lookup_callee_in_module,
     get_func_type,
     get_type_size_bytes,
+    get_type_storage_layout,
     get_conversion_signedness,
     llvm_ptr_add_bytes,
     memref_data_pointer,
@@ -90,11 +93,11 @@ from numba_cuda_mlir.types import Record
 
 ERROR_CODE_GLOBAL_NAME = "__numba_cuda_mlir_error_code"
 KERNEL_ERROR_CODES = {
-    AssertionError: 1,
-    IndexError: 2,
-    ValueError: 3,
-    RuntimeError: 4,
-    ZeroDivisionError: 5,
+    AssertionError: ErrorCode.ASSERTION,
+    IndexError: ErrorCode.INDEX,
+    ValueError: ErrorCode.VALUE,
+    RuntimeError: ErrorCode.RUNTIME,
+    ZeroDivisionError: ErrorCode.ZERO_DIVISION,
 }
 # MLIR LLVM dialect dynamic GEP sentinel, LLVM::GEPOp::kDynamicIndex / INT32_MIN.
 _GEP_DYNAMIC_INDEX = -2147483648
@@ -144,30 +147,10 @@ class MLIRLower(object):
         self.metadata = metadata
         self.flags = targetconfig.ConfigStack.top_or_none()
         self.targetoptions = self.metadata["targetoptions"]
-        gpu_target = self.metadata.get("gpu_target") or resolve_gpu_target(self.targetoptions)
-        self.metadata["gpu_target"] = gpu_target
-        self.targetoptions["chip"] = gpu_target["chip"]
-        cc = gpu_target["cc"]
-        assert isinstance(cc, tuple)
-
-        linker_cc = gpu_target["linker_cc"]
-        linker_arch = gpu_target["linker_arch"]
-
-        link_files = list(self.targetoptions.get("link", []))
-
         self._debug_full = self.targetoptions.get("debug", False)
         self._line_only = self.targetoptions.get("lineinfo", False)
+        link_files = self._initialize_target_and_linker()
 
-        self._linker_config = dict(
-            cc=linker_cc,
-            arch=linker_arch,
-            verbose=self.targetoptions.get("dump", False),
-            optimization_level=int(self.targetoptions.get("opt_level", 3)),
-            debug=self._debug_full,
-            lineinfo=self._line_only,
-            ptxas_options=self.targetoptions.get("ptxas_options", None),
-            max_registers=self.targetoptions.get("max_registers", None),
-        )
         self._seen_mlir_libraries = set()
         self._cloned_device_funcs: set[str] = set()
         self._constant_array_globals = {}
@@ -235,6 +218,7 @@ class MLIRLower(object):
         self._mlir_module: ir.Module | None = None
         self._mlir_gpu_module: gpu.GPUModuleOp | None = None
         self._shared_memory_base: ir.Value | None = None
+        self._shared_memory_global: llvm.GlobalOp | None = None
         self._total_shared_memory_bytes: ir.Value | None = None
         self._dynamic_shared_memory_values: list[ir.Value] = []
         self._deferred_dbg_declare_vars: set[str] = set()
@@ -248,6 +232,10 @@ class MLIRLower(object):
         # This adds:
         #  - environment: the python execution environment
         self.context = context.subtarget(environment=self.env, fndesc=self.fndesc)
+
+    def _initialize_target_and_linker(self):
+        """Default to no target-specific initialization or link inputs."""
+        return ()
 
     def _create_linker(self, link_plan):
         return Linker(
@@ -372,7 +360,8 @@ class MLIRLower(object):
                 assert self.metadata
                 self.metadata["mlir_module"] = self.mlir_module
                 self.metadata["_mlir_has_debug_info"] = self._di_subprogram is not None
-                self.metadata["linker"] = self._create_resolved_linker()
+                if self._mlir_gpu_module is not None:
+                    self.metadata["linker"] = self._create_resolved_linker()
                 self.metadata["needs_nrt"] = needs_nrt
                 self.metadata["nrt_inline"] = needs_nrt
                 if self._setup_callbacks or self._teardown_callbacks:
@@ -430,6 +419,32 @@ class MLIRLower(object):
         """Get/create the error code global. Returns LLVM pointer to error code."""
         self._ensure_error_global()
         return llvm.mlir_addressof(llvm.PointerType.get(), ERROR_CODE_GLOBAL_NAME)
+
+    def checked_range_step_context(self, step):
+        """Validate the range step and return the continuation insertion context."""
+        from numba_cuda_mlir.mlir.dialect_exts.scf import if_ctx_manager
+
+        with if_ctx_manager(arith.cmpi(arith.CmpIPredicate.eq, step, arith.constant(step.type, 0))):
+            self.set_error_code(KERNEL_ERROR_CODES[ZeroDivisionError])
+            scf.yield_([])
+        return nullcontext()
+
+    def scalar_conversion_context(self):
+        """Continue consuming a cast after target-specific checks split a block."""
+        return nullcontext()
+
+    def checked_division_context(self, operation, typ, left, right):
+        """Device division retains its existing unchecked arithmetic policy."""
+        return nullcontext()
+
+    def lower_float_remainder(self, x: ir.Value, y: ir.Value) -> ir.Value:
+        """Emit the device's exact floating-point remainder."""
+        from numba_cuda_mlir.lowering.math import _call_libdevice_binary
+
+        return convert(
+            _call_libdevice_binary(self, x, y, "__nv_fmod", "__nv_fmodf"),
+            x.type,
+        )
 
     def set_error_code(self, error_code: int | ir.Value):
         """Atomically set the error code global (first error wins).
@@ -686,7 +701,8 @@ extern "C" __global__ void
         trace()
         assert self.mlir_funcOp is not None
 
-        self._ensure_error_global()
+        if self._mlir_gpu_module is not None:
+            self._ensure_error_global()
 
         # Create a one-on-one mapping from numba block to mlir block
         for offset in self.blocks:
@@ -943,7 +959,7 @@ extern "C" __global__ void
         trace(static_raise_inst)
 
         exc_class = static_raise_inst.exc_class
-        error_code = KERNEL_ERROR_CODES.get(exc_class, 4)  # Default to RuntimeError
+        error_code = KERNEL_ERROR_CODES.get(exc_class, ErrorCode.RUNTIME)
         self.set_error_code(error_code)
 
         # Return here rather than branch to a Return block: that block can hold
@@ -1211,6 +1227,9 @@ extern "C" __global__ void
             self._store_complex_constant(target, glob.value)
         elif isinstance(glob.value, (bool, int, float, np.number, np.bool_)):
             mlir_type = self.get_mlir_type(target_type)
+            if isinstance(target_type, types.Integer):
+                self.lower_const_assign(target, numba_ir.Const(glob.value, glob.loc))
+                return
             # Check if the MLIR type supports constants
             if not isinstance(
                 mlir_type,
@@ -1280,8 +1299,9 @@ extern "C" __global__ void
                         self.store_var(target, var_value)
                 else:
                     value_op = self.lower_cast(source_type, target_type, var_value)
-                    self.incref(target_type, value_op)
-                    self.store_var(target, value_op)
+                    with self.scalar_conversion_context():
+                        self.incref(target_type, value_op)
+                        self.store_var(target, value_op)
 
     def lower_array_literal(self, value: np.ndarray, numba_type) -> ir.Value:
         global constant_array_id
@@ -1530,7 +1550,7 @@ extern "C" __global__ void
             ro = self.load_var(value)
             if not isinstance(ro, RangeObject):
                 raise InternalCompilerError(f"Range object not found for value {value.name}")
-            self.store_var(target, ro)
+            self.store_var(target, ro.get_iterator(self))
         elif isinstance(value_type, (types.NumpyNdIterType, numba_types.NumpyFlatType)):
             iter_obj = self.load_var(value)
             if not isinstance(iter_obj, NdIterIterObject):
@@ -1624,8 +1644,9 @@ extern "C" __global__ void
         mlir_value = self.load_var(value)
         if target_type != value_type:
             mlir_value = self.lower_cast(value_type, target_type, mlir_value)
-        self.incref(target_type, mlir_value)
-        self.store_var(target, mlir_value)
+        with self.scalar_conversion_context():
+            self.incref(target_type, mlir_value)
+            self.store_var(target, mlir_value)
 
     def lower_getitem_expr_assign(self, target, value, index):
         """
@@ -1756,6 +1777,8 @@ extern "C" __global__ void
         folded_argtypes, call_vars, call_argtypes = self._fold_dispatcher_call_args(fn, args, kws)
         func_name = generate_mangled_name(f"{fn.py_func.__qualname__}_{id(fn)}", call_argtypes)
         cres = fn._compile_as_device_callee(folded_argtypes, abi_name=func_name)
+        if cres.metadata.get("has_runtime_sized_shared_memory", False):
+            self.metadata["has_runtime_sized_shared_memory"] = True
 
         if callee_linker := cres.metadata.get("linker"):
             self._record_ltoirs_from_linker(callee_linker)
@@ -1965,6 +1988,8 @@ extern "C" __global__ void
         unique_qualname = f"{py_func.__qualname__}_{id(overload_disp)}"
         func_name = generate_mangled_name(unique_qualname, call_argtypes)
         cres = cuda_func.compile(folded_argtypes, abi_info={"abi_name": func_name})
+        if cres.metadata.get("has_runtime_sized_shared_memory", False):
+            self.metadata["has_runtime_sized_shared_memory"] = True
 
         if callee_linker := cres.metadata.get("linker"):
             self._record_ltoirs_from_linker(callee_linker)
@@ -2420,7 +2445,9 @@ extern "C" __global__ void
     def _get_shared_address_space(self):
         return ir.Attribute.parse("#gpu.address_space<workgroup>")
 
-    def _get_shared_memory_base(self):
+    def _get_shared_memory_base(self, alignment=8):
+        # Keep the base aligned even when individual byte arrays pack tightly.
+        alignment = max(8, alignment)
         if self._shared_memory_base is None:
             mr_type = memref.MemRefType.get(
                 shape=[ir.ShapedType.get_dynamic_size()],
@@ -2428,8 +2455,40 @@ extern "C" __global__ void
                 memory_space=self._get_shared_address_space(),
             )
             assert self.mlir_funcOp
+            func_name = self.mlir_funcOp.operation.attributes["sym_name"].value
+            name = f"__numba_cuda_mlir_dynamic_shared_{func_name}"
+            with ir.InsertionPoint.at_block_begin(self.mlir_gpu_module.bodyRegion.blocks[0]):
+                self._shared_memory_global = llvm.GlobalOp(
+                    ir.Type.parse("!llvm.array<0 x i8>"),
+                    name,
+                    ir.Attribute.parse("#llvm.linkage<external>"),
+                    addr_space=3,
+                    alignment=alignment,
+                )
             with ir.InsertionPoint.at_block_begin(self.mlir_funcOp.entry_block):
-                self._shared_memory_base = gpu.dynamic_shared_memory(mr_type)
+                ptr = llvm.mlir_addressof(llvm.PointerType.get(3), name)
+                # Use inline PTX for both NVVM translation paths: the LLVM 7
+                # bridge does not support the NVVM dynamic-smem-size op.
+                size = llvm.inline_asm(
+                    T.i32(), [], "mov.u32 $0, %dynamic_smem_size;", "=r", has_side_effects=True
+                )
+                size = arith.extui(T.i64(), size)
+                desc = llvm.UndefOp(
+                    ir.Type.parse(
+                        "!llvm.struct<(ptr<3>, ptr<3>, i64, array<1 x i64>, array<1 x i64>)>"
+                    )
+                ).result
+                for position, value in (
+                    ([0], ptr),
+                    ([1], ptr),
+                    ([2], arith.constant(T.i64(), 0)),
+                    ([3, 0], size),
+                    ([4, 0], arith.constant(T.i64(), 1)),
+                ):
+                    desc = llvm.insertvalue(desc, value, position)
+                self._shared_memory_base = builtin.unrealized_conversion_cast([mr_type], [desc])
+        elif alignment > self._shared_memory_global.alignment.value:
+            self._shared_memory_global.alignment = ir.IntegerAttr.get(T.i64(), alignment)
         return self._shared_memory_base
 
     def _load_total_shared_memory_bytes(self):
@@ -2457,19 +2516,27 @@ extern "C" __global__ void
             indices=[index_of(0)],
         )
 
-    def _request_dynamic_shared_memory(self, mr_type: ir.MemRefType):
-        bytes = get_type_size_bytes(mr_type.element_type)
+    def _aligned_shared_memory_offset(self, alignment):
+        offset = self._load_total_shared_memory_bytes()
+        alignment = index_of(alignment)
+        return arith.muli(arith.ceildivui(offset, alignment), alignment)
+
+    def _request_dynamic_shared_memory(self, mr_type: ir.MemRefType, alignment):
+        bytes, element_alignment = get_type_storage_layout(mr_type.element_type)
         assert self.mlir_funcOp
         # Emit at the current insertion point: the entry block may
         # already have a terminator once the request appears after
         # control flow. The shared-memory base itself is still created
         # at the entry block's start by _get_shared_memory_base.
         bytes_op = arith.constant(result=T.index(), value=bytes)
-        shm_base = self._get_shared_memory_base()
-        total_shared_memory_bytes = self._load_total_shared_memory_bytes()
-        # The base descriptor has a zero-size sentinel, not the launch allocation.
-        dynamic_shared_bytes = convert(nvvm.read_ptx_sreg_dynamic_smem_size(), T.index())
-        remaining_bytes = arith.subi(lhs=dynamic_shared_bytes, rhs=total_shared_memory_bytes)
+        alignment = max(alignment, element_alignment)
+        shm_base = self._get_shared_memory_base(alignment)
+        total_shared_memory_bytes = self._aligned_shared_memory_offset(alignment)
+        dynamic_shared_bytes = memref.dim(shm_base, index_of(0))
+        # A preceding runtime allocation may exhaust the launch's window.
+        # Clamp before subtracting so the unsigned extent cannot wrap.
+        used_bytes = arith.minui(total_shared_memory_bytes, dynamic_shared_bytes)
+        remaining_bytes = arith.subi(lhs=dynamic_shared_bytes, rhs=used_bytes)
         size = arith.divui(lhs=remaining_bytes, rhs=bytes_op)
         view = memref.view(
             result=mr_type,
@@ -2477,32 +2544,60 @@ extern "C" __global__ void
             byte_shift=total_shared_memory_bytes,
             sizes=[size],
         )
+        # A zero-sized declaration views the remaining region without reserving
+        # it. Repeated views alias; only runtime-sized allocations move the cursor.
         self._dynamic_shared_memory_values.append(view)
         return view
 
     def _is_dynamic_shared_memory(self, value: ir.Value) -> bool:
         return any(value == dynamic for dynamic in self._dynamic_shared_memory_values)
 
-    def _request_shared_memory(self, sizes: tuple[ir.Value, ...], mr_type: ir.MemRefType):
-        bytes = get_type_size_bytes(mr_type.element_type)
-        assert self.mlir_funcOp
-        # Emit at the current insertion point: the size operands are
-        # computed here, and the entry block may already have a
-        # terminator once the request appears after control flow.
-        bytes_op = arith.constant(result=T.index(), value=bytes)
-        for size in sizes:
-            size = self.mlir_convert(size, T.index())
-            bytes_op = arith.muli(lhs=bytes_op, rhs=size)
-        shm_base = self._get_shared_memory_base()
-        total_shared_memory_bytes = self._load_total_shared_memory_bytes()
+    def _request_runtime_sized_shared_memory(
+        self, sizes: tuple[ir.Value, ...], mr_type: ir.MemRefType, alignment, *, byte_itemsize=None
+    ):
+        self.metadata["has_runtime_sized_shared_memory"] = True
+        itemsize, element_alignment = get_type_storage_layout(mr_type.element_type)
+        if byte_itemsize is not None:
+            itemsize = byte_itemsize
+        alignment = max(alignment, element_alignment)
+        shm_base = self._get_shared_memory_base(alignment)
+        start = self._aligned_shared_memory_offset(alignment)
+        budget = memref.dim(shm_base, index_of(0))
+        smallest_dim = sizes[0]
+        for dim in sizes[1:]:
+            smallest_dim = arith.minsi(smallest_dim, dim)
+        negative = arith.cmpi(arith.CmpIPredicate.slt, smallest_dim, index_of(0))
+
+        if itemsize == 0:
+            # Zero-width strings retain their logical shape and consume no payload.
+            too_large = negative
+        else:
+            # Divide capacity by each dimension before comparing. Multiplying
+            # the device-provided dimensions first can wrap an index.
+            remaining = arith.subi(budget, start)
+            capacity = arith.divui(remaining, index_of(itemsize))
+            for dim in sizes[1:]:
+                capacity = arith.divui(capacity, arith.maxui(dim, index_of(1)))
+            too_large = arith.cmpi(arith.CmpIPredicate.ugt, sizes[0], capacity)
+            if len(sizes) > 1:
+                nonempty = arith.cmpi(arith.CmpIPredicate.ne, smallest_dim, index_of(0))
+                too_large = arith.ori(negative, arith.andi(nonempty, too_large))
+        past_end = arith.cmpi(arith.CmpIPredicate.ugt, start, budget)
+        on_failure = scf.IfOp(arith.ori(past_end, too_large))
+        with ir.InsertionPoint(on_failure.then_block):
+            llvm.inline_asm(None, [], "trap;", "~{memory}", has_side_effects=True)
+            scf.yield_([])
+
+        nbytes = index_of(itemsize)
+        for dim in sizes:
+            nbytes = arith.muli(nbytes, dim)
         view = memref.view(
             result=mr_type,
             source=shm_base,
-            byte_shift=total_shared_memory_bytes,
-            sizes=sizes,
+            byte_shift=start,
+            sizes=[nbytes] if byte_itemsize is not None else sizes,
         )
-        total_shared_memory_bytes = arith.addi(lhs=total_shared_memory_bytes, rhs=bytes_op)
-        self._store_total_shared_memory_bytes(total_shared_memory_bytes)
+        self._store_total_shared_memory_bytes(arith.addi(start, nbytes))
         return view
 
     def _get_tuple_element_type(self, target_type):
@@ -2591,7 +2686,7 @@ extern "C" __global__ void
         if isinstance(source_type, types.Array) and isinstance(target_type, types.Array):
             from numba_cuda_mlir.lowering_utilities import convert_array_storage
 
-            return convert_array_storage(value, self.get_mlir_type(target_type))
+            return convert_array_storage(value, self.get_mlir_type(target_type), target_type.dtype)
         signed = get_conversion_signedness(source_type, target_type)
         return convert(value, self.get_mlir_type(target_type), signed=signed)
 
@@ -3603,7 +3698,11 @@ extern "C" __global__ void
                 old = self.from_storage(var_type, old_stored)
             self.decref(var_type, old)
 
-        stored_value = self.as_storage(var_type, value) if isinstance(value, ir.Value) else value
+        stored_value = (
+            self.as_storage(var_type, value)
+            if isinstance(value, (ir.Value, RangeObject))
+            else value
+        )
         if isinstance(slot.type, MemRefType):
             memref.store(value=stored_value, memref=slot, indices=[index_of(0)])
         else:
@@ -3666,13 +3765,13 @@ extern "C" __global__ void
 
     def incref(self, typ, value):
         """Emit NRT_incref for *value* if its type carries a MemInfo."""
-        if not isinstance(value, ir.Value):
+        if not isinstance(value, ir.Value) or not self.nrt.type_has_nrt_meminfo(typ):
             return
         self.nrt.incref(self.mlir_gpu_module, typ, value)
 
     def decref(self, typ, value):
         """Emit NRT_decref for *value* if its type carries a MemInfo."""
-        if not isinstance(value, ir.Value):
+        if not isinstance(value, ir.Value) or not self.nrt.type_has_nrt_meminfo(typ):
             return
         self.nrt.decref(self.mlir_gpu_module, typ, value)
 
@@ -3792,7 +3891,9 @@ extern "C" __global__ void
             if isinstance(numba_type, types.Array):
                 from numba_cuda_mlir.lowering_utilities import convert_array_storage
 
-                return convert_array_storage(value, self.get_value_type(numba_type))
+                return convert_array_storage(
+                    value, self.get_value_type(numba_type), numba_type.dtype
+                )
             return self.mlir_convert(value, self.get_value_type(numba_type))
         return value
 
@@ -3916,3 +4017,26 @@ extern "C" __global__ void
         except Exception as e:
             print(self.mlir_module.operation.get_asm())
             raise InternalCompilerError(f"Invalid MLIR module: {e}") from e
+
+
+class GPULower(MLIRLower):
+    """Lower Numba IR with GPU target and linker configuration."""
+
+    def _initialize_target_and_linker(self):
+        """Resolve the GPU target, configure its deferred linker, and return link inputs."""
+        gpu_target = self.metadata.get("gpu_target") or resolve_gpu_target(self.targetoptions)
+        self.metadata["gpu_target"] = gpu_target
+        self.targetoptions["chip"] = gpu_target["chip"]
+        cc = gpu_target["cc"]
+        assert isinstance(cc, tuple)
+        self._linker_config = dict(
+            cc=gpu_target["linker_cc"],
+            arch=gpu_target["linker_arch"],
+            verbose=self.targetoptions.get("dump", False),
+            optimization_level=int(self.targetoptions.get("opt_level", 3)),
+            debug=self._debug_full,
+            lineinfo=self._line_only,
+            ptxas_options=self.targetoptions.get("ptxas_options", None),
+            max_registers=self.targetoptions.get("max_registers", None),
+        )
+        return list(self.targetoptions.get("link", []))

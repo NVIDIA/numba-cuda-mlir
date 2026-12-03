@@ -607,91 +607,13 @@ def cmath_asinh_cg(mlir_lower, target, args, kwargs):
 
 @lower(cmath.atanh, types.Complex)
 def cmath_atanh_cg(mlir_lower, target, args, kwargs):
-    """Code generator for cmath.atanh using atanh(z) = 0.5 * log((1+z)/(1-z)).
-
-    Special cases:
-    - atanh(x ± inf*j) = copysign(0, x) ± pi/2*j for any x
-    - For real z with |z| > 1: atanh(z) = atanh(1/z) + copysign(pi/2, imag(z))*j
-    """
+    """Code generator for cmath.atanh."""
     assert not kwargs, "atanh does not accept any keyword arguments"
     assert len(args) == 1, "atanh expects exactly 1 argument"
     z = mlir_lower.load_var(args[0])
 
     target_type = mlir_lower.get_numba_type(target.name)
     target_mlir_type = mlir_lower.get_mlir_type(target_type)
-    element_type = target_mlir_type.element_type
 
-    one = arith.constant(result=element_type, value=1.0)
-    half = arith.constant(result=element_type, value=0.5)
-    zero = arith.constant(result=element_type, value=0.0)
-    pi_over_2 = arith.constant(result=element_type, value=1.5707963267948966)
-    one_complex = complex_dialect.create_(target_mlir_type, one, zero)
-    half_complex = complex_dialect.create_(target_mlir_type, half, zero)
-
-    x = complex_dialect.re(z)
-    y = complex_dialect.im(z)
-
-    # Special cases:
-    # - imag is infinite: atanh(x ± inf*j) = copysign(0, x) ± pi/2*j
-    # - real is infinite: atanh(±inf + y*j) = copysign(0, x) + copysign(pi/2, y)*j
-    # - y is nan with x infinite: result = copysign(0, x) + nan*j
-    y_is_inf = math_dialect.isinf(y)
-    x_is_inf = math_dialect.isinf(x)
-    y_is_nan = math_dialect.isnan(y)
-
-    # Check if z is effectively real (y == 0) and |x| > 1 (branch cut case)
-    y_is_zero = arith.cmpf(arith.CmpFPredicate.OEQ, y, zero)
-    abs_x = math_dialect.absf(x)
-    abs_x_gt_1 = arith.cmpf(arith.CmpFPredicate.OGT, abs_x, one)
-    is_branch_cut = arith.andi(y_is_zero, abs_x_gt_1)
-
-    # 1 + z
-    one_plus_z = complex_dialect.add(one_complex, z)
-
-    # 1 - z
-    one_minus_z = complex_dialect.sub(one_complex, z)
-
-    # (1+z)/(1-z)
-    ratio = complex_dialect.div(one_plus_z, one_minus_z)
-
-    # log((1+z)/(1-z))
-    log_term = complex_dialect.log(ratio)
-
-    # 0.5 * log(...)
-    formula_result = complex_dialect.mul(half_complex, log_term)
-
-    formula_real = complex_dialect.re(formula_result)
-    formula_imag = complex_dialect.im(formula_result)
-
-    # For branch cut case: correct the imaginary part sign based on sign of y (even if ±0)
-    # The imaginary part should be copysign(pi/2, y) when |x| > 1 and y == ±0
-    branch_cut_imag = math_dialect.copysign(pi_over_2, y)
-    corrected_formula_imag = arith.select(is_branch_cut, branch_cut_imag, formula_imag)
-
-    # Special case results
-    # For y_is_inf: atanh(x ± inf*j) = copysign(0, x) ± pi/2*j
-    # For x_is_inf: atanh(±inf + y*j) = copysign(0, x) + copysign(pi/2, y)*j
-    # For y_is_nan with x_is_inf: atanh(±inf + nan*j) = copysign(0, x) + nan*j
-    signed_zero = math_dialect.copysign(zero, x)
-    imag_sign = math_dialect.copysign(pi_over_2, y)
-    nan_val = arith.constant(result=element_type, value=float("nan"))
-
-    # When y is nan with infinite x, imag should be nan
-    y_nan_with_inf_x = arith.andi(y_is_nan, x_is_inf)
-
-    # Priority: y_is_inf > (y_nan_with_inf_x for imag) > x_is_inf > branch_cut > formula
-    final_real = arith.select(
-        y_is_inf, signed_zero, arith.select(x_is_inf, signed_zero, formula_real)
-    )
-    final_imag = arith.select(
-        y_is_inf,
-        imag_sign,
-        arith.select(
-            y_nan_with_inf_x,
-            nan_val,
-            arith.select(x_is_inf, imag_sign, corrected_formula_imag),
-        ),
-    )
-    result = complex_dialect.create_(target_mlir_type, final_real, final_imag)
-
+    result = _call_cmath_intrinsic(mlir_lower, "cmath_atanh", z, target_mlir_type)
     mlir_lower.store_var(target, result)

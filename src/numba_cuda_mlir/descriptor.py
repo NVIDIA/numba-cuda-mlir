@@ -227,20 +227,18 @@ def _sync_cuda_array_interface_stream(arg):
     devices.get_context().create_external_stream(stream_ptr).synchronize()
 
 
-def _array_shape(arg):
+def _array_shape(arg, cai):
     shape = getattr(arg, "shape", None)
     if shape is not None:
         return tuple(shape)
 
-    cai = _cuda_array_interface(arg)
     if cai is not None:
         return tuple(cai["shape"])
 
     return None
 
 
-def _array_dtype(arg, ty=None):
-    cai = _cuda_array_interface(arg)
+def _array_dtype(arg, cai, ty=None):
     dtype = getattr(arg, "dtype", None)
     if cai is not None:
         return resolve_cuda_array_interface_dtype(cai["typestr"], dtype)
@@ -257,12 +255,11 @@ def _array_dtype(arg, ty=None):
     raise AttributeError(f"{type(arg).__name__!r} object has no dtype metadata")
 
 
-def _array_strides(arg):
+def _array_strides(arg, cai):
     strides = getattr(arg, "strides", None)
     if strides is not None:
         return tuple(strides)
 
-    cai = _cuda_array_interface(arg)
     if cai is not None:
         strides = cai.get("strides")
         if strides is not None:
@@ -271,11 +268,11 @@ def _array_strides(arg):
     return None
 
 
-def _array_layout(arg, ty=None):
+def _array_layout(arg, cai, ty=None):
     """Return the Numba array layout key for array-like runtime arguments."""
     ndim = getattr(arg, "ndim", None)
     if ndim is None:
-        shape = _array_shape(arg)
+        shape = _array_shape(arg, cai)
         if shape is None:
             if isinstance(ty, types.Array):
                 return ty.layout
@@ -284,12 +281,12 @@ def _array_layout(arg, ty=None):
     if ndim == 0:
         return "C"
 
-    strides = _array_strides(arg)
+    strides = _array_strides(arg, cai)
     if strides is None:
         return "C"
 
-    shape = _array_shape(arg)
-    itemsize = _array_dtype(arg, ty).itemsize
+    shape = _array_shape(arg, cai)
+    itemsize = _array_dtype(arg, cai, ty).itemsize
 
     c_stride = itemsize
     c_strides = []
@@ -311,8 +308,7 @@ def _array_layout(arg, ty=None):
     return "A"
 
 
-def _array_readonly(arg, ty=None):
-    cai = _cuda_array_interface(arg)
+def _array_readonly(arg, cai, ty=None):
     if cai is not None:
         _, readonly = cai["data"]
         return bool(readonly)
@@ -332,7 +328,11 @@ def _array_readonly(arg, ty=None):
 
 def _array_cache_key(arg, ty, *, runtime_type=None):
     """Return metadata that determines whether a cached array type is reusable."""
-    if _cuda_array_interface(arg) is None and hasattr(arg, "__dlpack__"):
+    # Fetched once and passed down. __cuda_array_interface__ is a property that
+    # rebuilds a dict on every read, and this runs per array argument per
+    # launch, so the helpers below take the interface rather than re-reading it.
+    cai = _cuda_array_interface(arg)
+    if cai is None and hasattr(arg, "__dlpack__"):
         # DLPack strides are element counts on the owner (e.g. torch), not
         # necessarily bytes. Re-read the capsule's effective pointer too.
         if runtime_type is None:
@@ -344,22 +344,21 @@ def _array_cache_key(arg, ty, *, runtime_type=None):
             not runtime_type.mutable,
             runtime_type.aligned,
         )
-    dtype = _array_dtype(arg, ty)
+    dtype = _array_dtype(arg, cai, ty)
     ndim = getattr(arg, "ndim", None)
     if ndim is None:
-        shape = _array_shape(arg)
+        shape = _array_shape(arg, cai)
         if shape is None:
             ndim = ty.ndim
         else:
             ndim = len(shape)
-    layout = _array_layout(arg, ty)
-    readonly = _array_readonly(arg, ty)
+    layout = _array_layout(arg, cai, ty)
+    readonly = _array_readonly(arg, cai, ty)
     from numba_cuda_mlir.array_storage import array_is_aligned
 
-    cai = _cuda_array_interface(arg)
     interface = cai if cai is not None else getattr(arg, "__array_interface__", None)
     aligned = (
-        array_is_aligned(dtype, interface["data"][0], _array_strides(arg))
+        array_is_aligned(dtype, interface["data"][0], _array_strides(arg, cai))
         if interface is not None
         else ty.aligned
     )

@@ -170,15 +170,11 @@ jobs:
             ACTIONS_RESULTS_URL=${{ env.ACTIONS_RESULTS_URL }}
             ACTIONS_CACHE_URL=${{ env.ACTIONS_CACHE_URL }}
             ACTIONS_CACHE_SERVICE_V2=${{ env.ACTIONS_CACHE_SERVICE_V2 }}
-          # Windows wheels use the static CRT and need no DLL repair.
-          CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: ""
-
-      # Linux dumps these from the repair command; Windows builds on the host.
-      - name: Dump sccache stats (Windows)
-        if: ${{ startsWith(inputs.host-platform, 'win') }}
-        run: |
-          sccache --show-adv-stats
-          sccache --show-stats --stats-format=json > sccache_NUMBA_CUDA_MLIR.json
+          # Windows wheels use the static CRT and need no DLL repair; runs in cmd.exe.
+          CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: >
+            copy {wheel} {dest_dir} &&
+            "${{ env.SCCACHE_PATH }}" --show-adv-stats &&
+            "${{ env.SCCACHE_PATH }}" --show-stats --stats-format=json > "${{ github.workspace }}\sccache_NUMBA_CUDA_MLIR.json"
 
       - name: Report sccache stats (numba-cuda-mlir)
         uses: ./.github/actions/sccache-summary

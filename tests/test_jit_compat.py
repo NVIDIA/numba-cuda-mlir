@@ -33,6 +33,7 @@ def _run_in_subprocess(code: str):
         {"launch_bounds": 128},
         {"launch_bounds": (256, 2)},
         {"launch_bounds": (256, 2, 1)},
+        {"launch_bounds": [256, 1]},
         {"inline": True},
         {"inline": False},
         {"inline": "never"},  # Use string instead of lambda for serialization

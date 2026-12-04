@@ -360,6 +360,10 @@ def rewrite_semantic_constants(func_ir, called_args):
                 func is not None
                 and isinstance(func, ir.Global)
                 and getattr(func, "value", None) is len
+                and len(val.args) == 1
+                and not val.kws
+                and val.vararg is None
+                and val.varkwarg is None
             ):
                 (arg,) = val.args
                 arg_def = guard(get_definition, func_ir, arg)

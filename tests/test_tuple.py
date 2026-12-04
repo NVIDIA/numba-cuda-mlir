@@ -426,6 +426,22 @@ def test_inlined_ndim_branch_pruned_for_kernel_argument():
     np.testing.assert_array_equal(out.copy_to_host(), [6])
 
 
+def test_inlined_len_called_with_star_args_is_not_folded():
+    """#109: ``len`` passed to an inlined function and called as ``function(*packed)`` compiles."""
+
+    @cuda.jit(device=True, forceinline=True)
+    def apply(function, packed):
+        return function(*packed)
+
+    @cuda.jit
+    def kernel(out):
+        out[0] = apply(len, ((2, 3),))
+
+    out = cuda.device_array((1,), dtype=np.int64)
+    kernel[1, 1](out)
+    np.testing.assert_array_equal(out.copy_to_host(), [2])
+
+
 def test_dynamic_index_tuple_of_tuples():
     """Runtime indexing into a tuple of tuples (e.g. coefficient rows)."""
     rows = ((1.0, 2.0), (3.0, 4.0), (5.0, 6.0))

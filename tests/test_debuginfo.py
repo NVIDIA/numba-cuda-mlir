@@ -894,7 +894,7 @@ def test_mlir_poly_scalar_var():
         CHECK-DAG: #[[INT_MEMBER:di_derived_type[0-9]*]] = #llvm.di_derived_type<tag = DW_TAG_member, name = "_int64"{{.*}}sizeInBits = 64{{.*}}extraData = 2 : i8
         CHECK-DAG: #[[UINT_MEMBER:di_derived_type[0-9]*]] = #llvm.di_derived_type<tag = DW_TAG_member, name = "_uint32"{{.*}}sizeInBits = 32{{.*}}extraData = 3 : i8
         CHECK-DAG: #[[VARIANT_PART:di_composite_type[0-9]*]] = #llvm.di_composite_type<tag = DW_TAG_variant_part, name = "variant_part"{{.*}}discriminator = #[[DISCRIM]]{{.*}}elements = #[[BOOL_MEMBER]], #[[FLOAT_MEMBER]], #[[INT_MEMBER]], #[[UINT_MEMBER]]
-        CHECK-DAG: #[[WRAPPER_TYPE:di_composite_type[0-9]*]] = #llvm.di_composite_type<tag = DW_TAG_structure_type, name = "variant_wrapper_struct"{{.*}}elements = #[[DISCRIM]], #[[VARIANT_PART]]
+        CHECK-DAG: #[[WRAPPER_TYPE:di_composite_type[0-9]*]] = #llvm.di_composite_type<tag = DW_TAG_structure_type, name = "variant_wrapper_struct"{{.*}}elements = #[[VARIANT_PART]]
         CHECK: di_local_variable<{{.*}}name = "x"
         CHECK-SAME: type = #[[WRAPPER_TYPE]]
         CHECK: %[[POLY_SLOT:[0-9]+]] = llvm.alloca

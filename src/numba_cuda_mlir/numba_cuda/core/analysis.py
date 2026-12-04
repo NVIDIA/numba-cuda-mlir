@@ -360,6 +360,10 @@ def rewrite_semantic_constants(func_ir, called_args):
                 func is not None
                 and isinstance(func, ir.Global)
                 and getattr(func, "value", None) is len
+                and len(val.args) == 1
+                and not val.kws
+                and val.vararg is None
+                and val.varkwarg is None
             ):
                 (arg,) = val.args
                 arg_def = guard(get_definition, func_ir, arg)
@@ -371,6 +375,10 @@ def rewrite_semantic_constants(func_ir, called_args):
                     argty = arg_def.dtype
                     if isinstance(argty, types.BaseTuple):
                         rewrite_statement(func_ir, stmt, argty.count)
+                elif isinstance(arg_def, ir.Expr) and arg_def.op == "build_tuple":
+                    # A tuple display has a fixed length, known before typing. An inlined
+                    # function's tuple parameter resolves to one (numba-cuda-mlir #109).
+                    rewrite_statement(func_ir, stmt, len(arg_def.items))
 
     from numba_cuda_mlir.numba_cuda.core.ir_utils import get_definition, guard
 

@@ -70,9 +70,7 @@ jobs:
         with:
           script: |
             core.exportVariable('ACTIONS_CACHE_SERVICE_V2', 'on');
-            core.exportVariable('ACTIONS_CACHE_URL', process.env['ACTIONS_CACHE_URL'] || '');
             core.exportVariable('ACTIONS_RESULTS_URL', process.env['ACTIONS_RESULTS_URL'] || '');
-            core.exportVariable('ACTIONS_RUNTIME_URL', process.env['ACTIONS_RUNTIME_URL'] || '');
             core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env['ACTIONS_RUNTIME_TOKEN'] || '');
 
       - name: Setup proxy cache
@@ -141,16 +139,19 @@ jobs:
           # images, which track the eMudhra-fixed CA bundle and pip 26.2.2+.
           # The previous CIBW_MANYLINUX_*_IMAGE overrides pointed at the
           # unpinned quay.io/pypa/manylinux_2_28_* tags and defeated that.
+          # sccache: skip the startup cache check and back off on repeated
+          # cache errors, as in build-llvm.yml (NVIDIA/cuda-python#3273).
           CIBW_ENVIRONMENT_LINUX: >
             MLIR_DIR=/host/${{ github.workspace }}/llvm-modern-install/lib/cmake/mlir
             LIBLLVM7=/host/${{ github.workspace }}/llvm7-install/lib/libLLVM-7.so
             CC="/host/${{ env.SCCACHE_PATH }} cc"
             CXX="/host/${{ env.SCCACHE_PATH }} c++"
             SCCACHE_GHA_ENABLED=true
+            SCCACHE_SKIP_CACHE_CHECK=true
+            SCCACHE_CACHE_RATE_LIMIT_ON_ERROR_COUNT=5
+            SCCACHE_CACHE_RATE_LIMIT_ON_ERROR_WINDOW_SIZE_SECS=5
             ACTIONS_RUNTIME_TOKEN=${{ env.ACTIONS_RUNTIME_TOKEN }}
-            ACTIONS_RUNTIME_URL=${{ env.ACTIONS_RUNTIME_URL }}
             ACTIONS_RESULTS_URL=${{ env.ACTIONS_RESULTS_URL }}
-            ACTIONS_CACHE_URL=${{ env.ACTIONS_CACHE_URL }}
             ACTIONS_CACHE_SERVICE_V2=${{ env.ACTIONS_CACHE_SERVICE_V2 }}
           CIBW_REPAIR_WHEEL_COMMAND_LINUX: >
             auditwheel -v repair {wheel} --wheel-dir {dest_dir}
@@ -165,10 +166,11 @@ jobs:
             CMAKE_C_COMPILER_LAUNCHER=sccache
             CMAKE_CXX_COMPILER_LAUNCHER=sccache
             SCCACHE_GHA_ENABLED=true
+            SCCACHE_SKIP_CACHE_CHECK=true
+            SCCACHE_CACHE_RATE_LIMIT_ON_ERROR_COUNT=5
+            SCCACHE_CACHE_RATE_LIMIT_ON_ERROR_WINDOW_SIZE_SECS=5
             ACTIONS_RUNTIME_TOKEN=${{ env.ACTIONS_RUNTIME_TOKEN }}
-            ACTIONS_RUNTIME_URL=${{ env.ACTIONS_RUNTIME_URL }}
             ACTIONS_RESULTS_URL=${{ env.ACTIONS_RESULTS_URL }}
-            ACTIONS_CACHE_URL=${{ env.ACTIONS_CACHE_URL }}
             ACTIONS_CACHE_SERVICE_V2=${{ env.ACTIONS_CACHE_SERVICE_V2 }}
           # Windows wheels use the static CRT and need no DLL repair; runs in cmd.exe.
           CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: >

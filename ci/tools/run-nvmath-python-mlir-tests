@@ -32,7 +32,7 @@ wheel="${wheels[0]}"
 python -m pip install --upgrade pip
 
 
-NVMATH_REF="${NVMATH_REF:-main}"
+NVMATH_REF="${NVMATH_REF:-release/v1.0.0}"
 
 echo "Cloning nvmath-python (${NVMATH_REF})"
 git clone --filter=blob:none "${NVMATH_REPO}" "${NVMATH_CHECKOUT}"

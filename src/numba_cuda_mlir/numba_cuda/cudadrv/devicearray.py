@@ -121,11 +121,26 @@ class DeviceNDArrayBase:
         else:
             ptr = 0
 
+        # shape, strides and dtype are set in __init__ and never reassigned,
+        # so the two derivations that read them are computed once per array:
+        # the contiguity test walks every dimension, and numpy's dtype.str
+        # is not a plain attribute. Together they were over half the cost of
+        # this property, which the launch path reads for every array argument
+        # of every launch. gpu_data and stream do change, so they stay live.
+        fixed = self.__dict__.get("_cai_fixed")
+        if fixed is None:
+            fixed = (
+                None if is_contiguous(self) else tuple(self.strides),
+                self.dtype.str,
+            )
+            self._cai_fixed = fixed
+        strides, typestr = fixed
+
         return {
             "shape": self.shape,
-            "strides": None if is_contiguous(self) else tuple(self.strides),
+            "strides": strides,
             "data": (ptr, False),
-            "typestr": self.dtype.str,
+            "typestr": typestr,
             "stream": int(stream) if (stream := self.stream) != 0 else None,
             "version": 3,
         }

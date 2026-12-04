@@ -769,12 +769,19 @@ extern "C" __global__ void
                 for elem_type in self._tuple_element_types(var_type)
             )
 
-        mlir_type = self.get_storage_type(var_type)
+        mlir_type = self.get_stack_slot_type(var_type)
         if not _is_valid_memref_element_type(mlir_type):
             return self.alloca(mlir_type, count=1)
 
         memref_type = ir.MemRefType.get(shape=[1], element_type=mlir_type)
         return memref.alloca(memref=memref_type, dynamic_sizes=[], symbol_operands=[])
+
+    def _allocate_stack_slot(self, var_type):
+        if isinstance(var_type, types.UniTuple):
+            elem_mlir_type = self.get_stack_slot_type(var_type.dtype)
+            memref_type = ir.MemRefType.get(shape=[var_type.count], element_type=elem_mlir_type)
+            return memref.alloca(memref=memref_type, dynamic_sizes=[], symbol_operands=[])
+        return self._allocate_stack_slot_for_type(var_type)
 
     def allocate_stack_space_for_vars_with_multiple_assigns(self, var_assign_count):
         trace()
@@ -783,32 +790,10 @@ extern "C" __global__ void
                 var_type = self.get_numba_type(var_name)
                 if isinstance(var_type, types.NoneType):
                     continue
-                if isinstance(var_type, types.UniTuple):
-                    elem_mlir_type = self.get_storage_type(var_type.dtype)
-                    memref_type = ir.MemRefType.get(
-                        shape=[var_type.count], element_type=elem_mlir_type
-                    )
-                    self.varmap[var_name] = memref.alloca(
-                        memref=memref_type, dynamic_sizes=[], symbol_operands=[]
-                    )
-                    continue
-                if isinstance(var_type, types.BaseTuple):
-                    self.varmap[var_name] = self._allocate_stack_slot_for_type(var_type)
-                    continue
-                mlir_type = self.get_storage_type(var_type)
-
-                if not _is_valid_memref_element_type(mlir_type):
-                    self.varmap[var_name] = self.alloca(mlir_type, count=1)
-                    trace(
-                        f"Allocated LLVM stack space for {type(var_type).__name__} "
-                        f"variable {var_name} (mlir type {mlir_type})"
-                    )
-                else:
-                    memref_type = ir.MemRefType.get(shape=[1], element_type=mlir_type)
-                    self.varmap[var_name] = memref.alloca(
-                        memref=memref_type, dynamic_sizes=[], symbol_operands=[]
-                    )
-                    self._tag_alloca_for_deferred_dbg_declare(var_name, self.varmap[var_name])
+                slot = self._allocate_stack_slot(var_type)
+                self.varmap[var_name] = slot
+                if not isinstance(slot, tuple) and isinstance(slot.type, MemRefType):
+                    self._tag_alloca_for_deferred_dbg_declare(var_name, slot)
         if self._debug_full and self._di_builder is not None and self._di_builder.valid:
             self._allocate_poly_dbg_slots()
 
@@ -3217,17 +3202,9 @@ extern "C" __global__ void
                     self._decref_stack_slot(elem_type, elem_slot)
             return
 
-        mlir_type = self.get_mlir_type(var_type)
-        if isinstance(slot.type, MemRefType):
-            old = memref.load(memref=slot, indices=[index_of(0)])
-        else:
-            old = llvm.load(res=mlir_type, addr=slot)
-        self.decref(var_type, old)
-        null = llvm.mlir_zero(res=mlir_type)
-        if isinstance(slot.type, MemRefType):
-            memref.store(value=null, memref=slot, indices=[index_of(0)])
-        else:
-            llvm.store(null, slot)
+        self.decref(var_type, self._load_stack_slot(var_type, slot))
+        null = llvm.mlir_zero(res=self.get_stack_slot_type(var_type))
+        self._write_stack_slot(slot, null)
 
     def _decref_if_assigned_once(self, name, var_type):
         """Decref a single-assign variable directly from the varmap value."""
@@ -3574,6 +3551,16 @@ extern "C" __global__ void
         return result
 
     def _load_stack_slot(self, var_type, slot):
+        # UniTuple multi-assign uses a packed memref; heterogeneous
+        # BaseTuple multi-assign uses per-element stack slots.
+        if isinstance(var_type, types.UniTuple) and not isinstance(slot, tuple):
+            return tuple(
+                self.from_stack_slot(
+                    var_type.dtype, memref.load(memref=slot, indices=[index_of(i)])
+                )
+                for i in range(var_type.count)
+            )
+
         if isinstance(var_type, types.BaseTuple):
             assert isinstance(slot, tuple)
             return tuple(
@@ -3587,11 +3574,11 @@ extern "C" __global__ void
             trace("index=%s", index)
             loadOp = memref.load(memref=slot, indices=[index])
             trace("loadOp=%s", loadOp)
-            return self.from_storage(var_type, loadOp)
+            return self.from_stack_slot(var_type, loadOp)
 
         trace("Loading %s from LLVM stack slot", type(var_type).__name__)
-        stored = llvm.load(res=self.get_storage_type(var_type), addr=slot)
-        return self.from_storage(var_type, stored)
+        stored = llvm.load(res=self.get_stack_slot_type(var_type), addr=slot)
+        return self.from_stack_slot(var_type, stored)
 
     def _load_var(self, var: numba_ir.Var) -> Any:
         """
@@ -3610,19 +3597,7 @@ extern "C" __global__ void
             # if variable is stack allocated (multiple assigned),
             # load the variable from stack
             var_type = self.get_numba_type(var.name)
-            slot = self.varmap[var.name]
-
-            # UniTuple multi-assign uses a packed memref; heterogeneous
-            # BaseTuple multi-assign uses per-element stack slots.
-            if isinstance(var_type, types.UniTuple) and not isinstance(slot, tuple):
-                return tuple(
-                    self.from_storage(
-                        var_type.dtype, memref.load(memref=slot, indices=[index_of(i)])
-                    )
-                    for i in range(var_type.count)
-                )
-
-            return self._load_stack_slot(var_type, slot)
+            return self._load_stack_slot(var_type, self.varmap[var.name])
         elif var.name in self._debug_forced_alloca:
             # variable forced to memref.alloca for debug info.
             return memref.load(memref=self.varmap[var.name], indices=[index_of(0)])
@@ -3678,6 +3653,15 @@ extern "C" __global__ void
         llvm.store(value=mlir_value, addr=self._poly_dbg_byte_ptr(slot, offset_bytes))
 
     def _store_stack_slot(self, var_type, slot, value):
+        # UniTuple multi-assign uses a packed memref; heterogeneous
+        # BaseTuple multi-assign uses per-element stack slots.
+        if isinstance(var_type, types.UniTuple) and not isinstance(slot, tuple):
+            assert isinstance(value, (tuple, list))
+            for i, elem in enumerate(value):
+                stored = self.as_stack_slot(var_type.dtype, elem)
+                memref.store(value=stored, memref=slot, indices=[index_of(i)])
+            return
+
         if isinstance(var_type, types.BaseTuple):
             assert isinstance(slot, tuple)
             assert isinstance(value, (tuple, list))
@@ -3691,22 +3675,20 @@ extern "C" __global__ void
             value = self._cast_to_optional(types.NoneType("none"), var_type, None)
 
         if self.nrt.type_has_nrt_meminfo(var_type) and isinstance(value, ir.Value):
-            if isinstance(slot.type, MemRefType):
-                old = self.from_storage(var_type, memref.load(memref=slot, indices=[index_of(0)]))
-            else:
-                old_stored = llvm.load(res=self.get_storage_type(var_type), addr=slot)
-                old = self.from_storage(var_type, old_stored)
-            self.decref(var_type, old)
+            self.decref(var_type, self._load_stack_slot(var_type, slot))
 
         stored_value = (
-            self.as_storage(var_type, value)
+            self.as_stack_slot(var_type, value)
             if isinstance(value, (ir.Value, RangeObject))
             else value
         )
+        self._write_stack_slot(slot, stored_value)
+
+    def _write_stack_slot(self, slot, stored_value):
         if isinstance(slot.type, MemRefType):
             memref.store(value=stored_value, memref=slot, indices=[index_of(0)])
         else:
-            trace("Storing %s to LLVM stack slot", type(var_type).__name__)
+            trace("Storing to LLVM stack slot")
             llvm.store(value=stored_value, addr=slot)
 
     def store_var(self, var, value):
@@ -3724,19 +3706,8 @@ extern "C" __global__ void
             # store the value to stack
             assert self.var_lowered(var), f"Stack allocated var {var.name} not found in varmap."
 
-            slot = self.varmap[var.name]
             var_type = self.get_numba_type(var.name)
-
-            # UniTuple multi-assign uses a packed memref; heterogeneous
-            # BaseTuple multi-assign uses per-element stack slots.
-            if isinstance(var_type, types.UniTuple) and not isinstance(slot, tuple):
-                assert isinstance(value, (tuple, list))
-                for i, elem in enumerate(value):
-                    stored = self.as_storage(var_type.dtype, elem)
-                    memref.store(value=stored, memref=slot, indices=[index_of(i)])
-                return
-
-            self._store_stack_slot(var_type, slot, value)
+            self._store_stack_slot(var_type, self.varmap[var.name], value)
         else:
             # the value can be safely stored in register,
             # register the value in varmap
@@ -3817,6 +3788,15 @@ extern "C" __global__ void
 
     def from_storage(self, ty, value):
         return self._lookup_model(ty).from_data(self, value)
+
+    def get_stack_slot_type(self, ty):
+        return self._lookup_model(ty).get_stack_slot_type()
+
+    def as_stack_slot(self, ty, value):
+        return self._lookup_model(ty).as_stack_slot(self, value)
+
+    def from_stack_slot(self, ty, value):
+        return self._lookup_model(ty).from_stack_slot(self, value)
 
     def as_argument(self, ty, value):
         return self._lookup_model(ty).as_argument(self, value)

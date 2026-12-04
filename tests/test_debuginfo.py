@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import sys
+
 import numpy as np
 from enum import IntEnum
 from types import SimpleNamespace
@@ -1058,7 +1060,26 @@ def test_llvm_ir_array_arg_is_parameter_of_descriptor_type():
     )
 
 
-@pytest.mark.parametrize("chip", ["sm_80", "sm_120"])
+# Variant parts need two C++ DIBuilder entry points the LLVM-C API does not
+# cover, which the LLVM70 bridge resolves by Itanium-mangled name. Only the ELF
+# build exports those (cext/mlir-llvm70/llvm7-exports-itanium.txt); MSVC mangles
+# differently, so on Windows the lookup misses and the bridge takes its
+# documented fallback of omitting the variant part. sm_120 is checked
+# everywhere because it does not go through the LLVM70 bridge.
+@pytest.mark.parametrize(
+    "chip",
+    [
+        pytest.param(
+            "sm_80",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32",
+                reason="LLVM-C.dll exports no mangled C++ DIBuilder symbols, "
+                "so variant parts degrade to the fallback there",
+            ),
+        ),
+        "sm_120",
+    ],
+)
 def test_llvm_ir_poly_scalar_var_variant_part(chip):
     """A polymorphic local keeps its whole variant part in the LLVM IR.
 

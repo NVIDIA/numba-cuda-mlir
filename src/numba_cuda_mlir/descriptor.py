@@ -2005,9 +2005,13 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
     def _ensure_dispatcher_state(self):
         # ReduceMixin restore paths may bypass __init__, so recreate the new
         # mutable caches lazily before paths that append or clear them.
-        if all(hasattr(self, name) for name in _DISPATCHER_STATE_ATTRS) and (
-            "configure" in self.__dict__
-        ):
+        #
+        # Gated on one flag rather than probing every attribute: this runs on
+        # each launch, and the full probe is sixteen hasattr calls through a
+        # generator to answer a question that only changes once. A restore path
+        # that bypasses __init__ does not set the flag either, so it still
+        # takes the slow path. Nothing ever deletes these attributes.
+        if self.__dict__.get("_dispatcher_state_ready"):
             return
 
         with _DISPATCHER_STATE_BOOTSTRAP_LOCK:
@@ -2042,6 +2046,9 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 self._configure_cache_inflight = {}
             if "configure" not in self.__dict__:
                 self.configure = _ConfigureProxy(self)
+            # Set last: everything above is in place, so later launches can
+            # skip the whole block on one dict lookup.
+            self._dispatcher_state_ready = True
 
     def _clear_configure_cache(self):
         self._ensure_dispatcher_state()

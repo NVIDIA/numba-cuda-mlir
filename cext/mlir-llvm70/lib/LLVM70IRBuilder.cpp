@@ -45,7 +45,8 @@ LLVM70IRBuilder::~LLVM70IRBuilder() {
 //===----------------------------------------------------------------------===//
 
 // The bundled LLVM 7 library exports only the functions listed in
-// ../llvm7-exports.txt; add new ones there too.
+// ../llvm7-exports.txt, and on Linux also those in
+// ../llvm7-exports-itanium.txt; add new ones there too.
 
 #define RESOLVE(FIELD, SYM)                                                    \
   do {                                                                         \

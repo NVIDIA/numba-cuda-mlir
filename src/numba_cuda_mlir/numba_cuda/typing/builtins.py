@@ -279,39 +279,50 @@ class PowerBuiltin(BinOpPower):
     pass
 
 
-class BitwiseShiftOperation(ConcreteTemplate):
-    # For bitshifts, only the first operand's signedness matters
-    # to choose the operation's signedness (the second operand
-    # should always be positive but will generally be considered
-    # signed anyway, since it's often a constant integer).
-    # (also, see issue #1995 for right-shifts)
+class BitwiseShiftOperation(AbstractTemplate):
+    """Typing for the shift operators, following NumPy's ufunc loop resolution.
 
-    # The RHS type is fixed to 64-bit signed/unsigned ints.
-    # The implementation will always cast the operands to the width of the
-    # result type, which is the widest between the LHS type and (u)intp.
-    cases = [
-        signature(max(op, types.intp), op, op2)
-        for op in sorted(types.signed_domain)
-        for op2 in [types.uint64, types.int64]
-    ]
-    cases += [
-        signature(max(op, types.uintp), op, op2)
-        for op in sorted(types.unsigned_domain)
-        for op2 in [types.uint64, types.int64]
-    ]
-    unsafe_casting = False
+    The result width used to be forced to the pointer width, so a 32-bit shift
+    became a 64-bit operation as soon as the shift count was not a constant
+    (see issue #488). NumPy keeps the operands' own width -- ``uint32 >> uint32``
+    is a 32-bit operation -- and the shift ufuncs are already typed through the
+    loop that NumPy selects, so the operators share that resolution instead of
+    carrying a separate set of cases.
+    """
+
+    # The ufunc that the operator maps to, set by the subclasses below.
+    ufunc = None
+
+    def generic(self, args, kws):
+        assert not kws
+        a, b = (types.unliteral(ty) for ty in args)
+        if not (isinstance(a, types.Integer) and isinstance(b, types.Integer)):
+            return None
+        # Imported here: numpy_support imports the typing templates module.
+        from numba_cuda_mlir.numba_cuda.np import numpy_support
+
+        loop = numpy_support.ufunc_find_matching_loop(self.ufunc, (a, b))
+        if loop is not None and isinstance(loop.outputs[0], types.Integer):
+            return signature(loop.outputs[0], args[0], args[1])
+        # NumPy has no integer loop for some operand combinations (uint64 with
+        # int64, for example, is only defined through float64) and the result
+        # must stay an integer, so widen to the pointer width as before.
+        result = max(a, types.intp if a.signed else types.uintp)
+        if not isinstance(result, types.Integer):
+            return None
+        return signature(result, args[0], args[1])
 
 
 @infer_global(operator.lshift)
 @infer_global(operator.ilshift)
 class BitwiseLeftShift(BitwiseShiftOperation):
-    pass
+    ufunc = np.left_shift
 
 
 @infer_global(operator.rshift)
 @infer_global(operator.irshift)
 class BitwiseRightShift(BitwiseShiftOperation):
-    pass
+    ufunc = np.right_shift
 
 
 class BitwiseLogicOperation(ConcreteTemplate):

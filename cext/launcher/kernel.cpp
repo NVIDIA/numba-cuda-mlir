@@ -6,6 +6,7 @@
 
 #include "check.h"
 #include "cuda_loader.h"
+#include "cuda_core.h"
 #include "cuda_helper.h"
 #include "ref_ptr.h"
 
@@ -1642,6 +1643,11 @@ Result<CudaKernelHandle> compile(PyObject* compile_func,
     PyObject* py_cooperative = PyTuple_GET_ITEM(compile_result.get(), 2);
     PyObject* post_load_cb = PyTuple_GET_ITEM(compile_result.get(), 3);
 
+    // Everything the launch path reaches for in cuda.core is resolved here,
+    // once, while a failure can still be reported against the compile rather
+    // than against a launch.
+    if (!cuda_core_ensure_available()) return ErrorRaised;
+
     Result<uintptr_t> kernel_handle = handle_address(py_kernel);
     if (!kernel_handle.is_ok()) return ErrorRaised;
 
@@ -1678,7 +1684,7 @@ Result<CudaKernelHandle> compile(PyObject* compile_func,
             handle.array_abi.emplace_back(unit, alignment);
         }
     }
-    if (tuple_size == 6)
+    if (tuple_size >= 6)
         handle.has_runtime_sized_shared_memory = PyTuple_GET_ITEM(compile_result.get(), 5) == Py_True;
     return handle;
 }
@@ -1912,8 +1918,32 @@ bool try_clarify_launch_out_of_resources_error(CUkernel kernel, const Grid& bloc
     return true;
 }
 
+// A configured kernel reuses one cuda.core LaunchConfig for its geometry.
+// Rebuilding it per launch would cost more than the launch call it describes.
+// cooperative is a property of the compiled kernel rather than of the
+// geometry, so both variants are built on demand and kept.
+struct CoreConfigCache {
+    PyPtr plain;
+    PyPtr cooperative;
+
+    Result<PyObject*> config_for(const Grid& grid, const Grid& block,
+                                 const std::optional<Grid>& cluster,
+                                 int sharedmem, bool coop) {
+        PyPtr& slot = coop ? cooperative : plain;
+        if (!slot) {
+            Result<PyPtr> built = cuda_core_make_launch_config(
+                    grid.dims, block.dims,
+                    cluster.has_value() ? cluster->dims : nullptr, sharedmem, coop);
+            if (!built.is_ok()) return ErrorRaised;
+            slot = std::move(*built);
+        }
+        return slot.get();
+    }
+};
+
 Status launch(KernelDispatcher& dispatcher, Grid grid, Grid block, std::optional<Grid> cluster,
               std::optional<CUstream> stream, int sharedmem, uint64_t dispatch_token,
+              CoreConfigCache& config_cache,
               PyObject* const* pyargs, Py_ssize_t num_pyargs) {
     LaunchHelperPtr helper = launch_helper_get();
     get_pyarg_types(pyargs, num_pyargs, helper->pyarg_types);
@@ -2217,7 +2247,30 @@ Status launch(KernelDispatcher& dispatcher, Grid grid, Grid block, std::optional
     CUfunction cu_function = reinterpret_cast<CUfunction>(kernel_iter->second.cukernel.kernel);
     bool cooperative = kernel_iter->second.cooperative;
 
-    if (cluster.has_value() || cooperative) {
+    // When the dispatcher was given a cuda.core Kernel, the launch goes
+    // through cuda.core: it owns talking to the driver, and the parameter
+    // array this function already built is exactly what params= wants. The
+    // work after the launch -- the debug error readback and the record
+    // copy-back -- is the same either way, so this falls through to it.
+    if (kernel_iter->second.cukernel.obj) {
+        Result<PyObject*> py_stream = cuda_core_stream_for(
+                stream.has_value() ? std::optional<uintptr_t>(
+                                             reinterpret_cast<uintptr_t>(*stream))
+                                   : std::nullopt);
+        if (!py_stream.is_ok()) return ErrorRaised;
+
+        Result<PyObject*> py_config = config_cache.config_for(
+                grid, block, cluster, sharedmem, cooperative);
+        if (!py_config.is_ok()) return ErrorRaised;
+
+        // cuda.core raises on failure, so a return here already carries a
+        // Python exception and the driver status below has nothing to add.
+        if (!cuda_core_launch(*py_stream, *py_config,
+                              kernel_iter->second.cukernel.obj.get(),
+                              helper->cuarg_pointers.data()))
+            return ErrorRaised;
+        res = CUDA_SUCCESS;
+    } else if (cluster.has_value() || cooperative) {
         // Use cuLaunchKernelEx for cluster and/or cooperative launch
         CUlaunchAttribute launch_attrs[3];
         int num_attrs = 0;
@@ -2411,6 +2464,7 @@ struct LaunchConfiguration {
     std::optional<Grid> cluster;
     std::optional<CUstream> stream;
     int sharedmem;
+    CoreConfigCache core_config;
 };
 
 PyObject* LaunchConfiguration_vectorcall(PyObject* self, PyObject *const *args,
@@ -2434,7 +2488,7 @@ PyObject* LaunchConfiguration_vectorcall(PyObject* self, PyObject *const *args,
 
     KernelDispatcher& dispatcher = py_unwrap<KernelDispatcher>(config.dispatcher.get());
     if (!launch(dispatcher, config.grid, config.block, config.cluster, config.stream,
-                config.sharedmem, dispatch_token, args, num_args))
+                config.sharedmem, dispatch_token, config.core_config, args, num_args))
         return nullptr;
 
     return Py_NewRef(Py_None);
@@ -2461,7 +2515,7 @@ PyObject* LaunchConfiguration_call(PyObject* self, PyObject* args, PyObject* kwa
     Py_ssize_t num_pyargs = PyTuple_GET_SIZE(args);
 
     if (!launch(dispatcher, config.grid, config.block, config.cluster, config.stream,
-                config.sharedmem, dispatch_token, pyargs, num_pyargs))
+                config.sharedmem, dispatch_token, config.core_config, pyargs, num_pyargs))
         return nullptr;
 
     return Py_NewRef(Py_None);

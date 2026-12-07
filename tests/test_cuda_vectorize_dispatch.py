@@ -68,7 +68,7 @@ def test_reused_vectorize_decorator_rejects_caching_every_time():
 def test_reused_vectorize_decorator_preserves_identity():
     decorate = cuda.vectorize(identity=0)
     for func in (lambda a, b: a + b, lambda a, b: a | b):
-        assert decorate(func)._reduce_states()["builder_state"]["identity"] == 0
+        assert decorate(func)._reduce_states()["identity"] == 0
 
 
 def test_override_precedes_coercion_and_compilation():

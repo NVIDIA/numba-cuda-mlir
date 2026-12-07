@@ -52,23 +52,67 @@ class CUDAUFuncDispatcher(serialize.ReduceMixin):
     Invoke the CUDA ufunc specialization for the given inputs.
     """
 
-    def __init__(self, builder):
-        self.functions = builder.functions
-        self._builder = builder
+    def __init__(self, func, identity=None, cache=False, targetoptions=None):
+        if cache:
+            raise TypeError("caching is not supported")
+        for opt in targetoptions or {}:
+            if opt == "nopython":
+                warnings.warn(
+                    "nopython kwarg for cuda target is redundant",
+                    RuntimeWarning,
+                )
+            else:
+                raise KeyError(
+                    f"Unrecognized options. cuda vectorize target does not support option: '{opt}'"
+                )
+        parse_identity(identity)
+        self.py_func = func
+        self._identity = identity
+        self._can_compile = True
+        self.functions = OrderedDict()
+        self._signatures = OrderedDict()
         self._compile_lock = threading.RLock()
         self._stagers = {}
-        self.__name__ = builder.pyfunc.__name__
-        self.__doc__ = builder.pyfunc.__doc__
-        self.nin = len(inspect.signature(builder.pyfunc).parameters)
+        self.__name__ = func.__name__
+        self.__doc__ = func.__doc__
+        self.nin = len(inspect.signature(func).parameters)
         self.nout = 1
         self.nargs = self.nin + self.nout
 
+    def disable_compile(self):
+        self._can_compile = False
+
+    def add(self, sig=None):
+        args, return_type = sigutils.normalize_signature(sig)
+        devfnsig = signature(return_type, *args)
+        corefn = cuda.jit(device=True, inline="always", annotations_as_signatures=False)(
+            self.py_func
+        )
+        with register_dispatcher(corefn):
+            cres = corefn._compile_as_device_callee(devfnsig)
+        corefn.disable_compile()
+        restype = cres.signature.return_type
+        argdtypes = tuple(deviceufunc.to_dtype(t) for t in args)
+        resdtype = deviceufunc.to_dtype(restype)
+        self.functions[argdtypes] = (resdtype, corefn)
+        self._signatures[argdtypes] = devfnsig
+
     def _reduce_states(self):
-        return {"builder_state": self._builder._reduce_state()}
+        return {
+            "pyfunc": self.py_func,
+            "identity": self._identity,
+            "can_compile": self._can_compile,
+            "signatures": tuple(self._signatures.values()),
+        }
 
     @classmethod
-    def _rebuild(cls, builder_state):
-        return cls(CUDAVectorize._rebuild(builder_state))
+    def _rebuild(cls, pyfunc, identity, can_compile, signatures):
+        dispatcher = cls(pyfunc, identity=identity)
+        for sig in signatures:
+            dispatcher.add(sig)
+        if not can_compile:
+            dispatcher.disable_compile()
+        return dispatcher
 
     def __call__(self, *args, **kws) -> Any:
         args, kws = normalize_call(args, kws, self.nin, self.nout)
@@ -166,16 +210,16 @@ class CUDAUFuncDispatcher(serialize.ReduceMixin):
                 idx = _index(rank)
                 items = ", ".join("%s[%s]" % (name, idx) for name in names)
                 lines.append("        __out__[%s] = __core__(%s)" % (idx, items))
-                glbl = self._builder._get_globals(self.functions[argtypes][1])
+                glbl = {"__cuda__": cuda, "__core__": self.functions[argtypes][1]}
                 exec("\n".join(lines), glbl)
                 kernel = cuda.jit(glbl["__stager__"])
                 self._stagers[key] = kernel
             return kernel
 
     def _ensure_specialization(self, dtypes):
-        if dtypes in self.functions or not self._builder._can_compile:
+        if dtypes in self.functions or not self._can_compile:
             return
-        self._builder.add(tuple(from_dtype(dtype) for dtype in dtypes))
+        self.add(tuple(from_dtype(dtype) for dtype in dtypes))
 
     def _resolve(self, exact_dtypes, array_dtypes=None):
         with self._compile_lock:
@@ -187,72 +231,3 @@ class CUDAUFuncDispatcher(serialize.ReduceMixin):
             )
             restype, _ = self.functions[argtypes]
         return argtypes, restype
-
-
-class CUDAVectorize:
-    def __init__(self, func, identity=None, cache=False, targetoptions=None):
-        if cache:
-            raise TypeError("caching is not supported")
-        for opt in targetoptions or {}:
-            if opt == "nopython":
-                warnings.warn(
-                    "nopython kwarg for cuda target is redundant",
-                    RuntimeWarning,
-                )
-            else:
-                raise KeyError(
-                    f"Unrecognized options. cuda vectorize target does not support option: '{opt}'"
-                )
-        self.py_func = func
-        self._identity = identity
-        self.identity = parse_identity(identity)
-        self._can_compile = True
-        self.functions = OrderedDict()
-        self._signatures = OrderedDict()
-
-    @property
-    def pyfunc(self):
-        return self.py_func
-
-    def disable_compile(self):
-        self._can_compile = False
-
-    def add(self, sig=None):
-        args, return_type = sigutils.normalize_signature(sig)
-        devfnsig = signature(return_type, *args)
-        corefn = cuda.jit(device=True, inline="always", annotations_as_signatures=False)(
-            self.pyfunc
-        )
-        with register_dispatcher(corefn):
-            cres = corefn._compile_as_device_callee(devfnsig)
-        corefn.disable_compile()
-        restype = cres.signature.return_type
-        argdtypes = tuple(deviceufunc.to_dtype(t) for t in args)
-        resdtype = deviceufunc.to_dtype(restype)
-        self.functions[argdtypes] = (resdtype, corefn)
-        self._signatures[argdtypes] = devfnsig
-
-    def _get_globals(self, corefn):
-        glbl = self.pyfunc.__globals__.copy()
-        glbl.update({"__cuda__": cuda, "__core__": corefn})
-        return glbl
-
-    def build_ufunc(self):
-        return CUDAUFuncDispatcher(self)
-
-    def _reduce_state(self):
-        return {
-            "pyfunc": self.pyfunc,
-            "identity": self._identity,
-            "can_compile": self._can_compile,
-            "signatures": tuple(self._signatures.values()),
-        }
-
-    @classmethod
-    def _rebuild(cls, state):
-        builder = cls(state["pyfunc"], identity=state["identity"])
-        for sig in state["signatures"]:
-            builder.add(sig)
-        if not state["can_compile"]:
-            builder.disable_compile()
-        return builder

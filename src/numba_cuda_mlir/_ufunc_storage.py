@@ -105,10 +105,8 @@ def copy_element(dst_ptr, src_ptr, nbytes, stream):
         raise RuntimeError(f"CUDA device copy failed: {result[0]}")
 
 
-def slice_1d(view, start, length):
-    byte_stride = strides(view)[0]
-    layout = _StridedLayout((length,), (byte_stride,), view.dtype.itemsize, divide_strides=True)
-    buffer = Buffer.from_handle(view.ptr + start * byte_stride, 0, owner=view)
+def _rebind_view(view, ptr, layout):
+    buffer = Buffer.from_handle(ptr, 0, owner=view)
     return StridedMemoryView.from_buffer(
         buffer,
         shape=layout.shape,
@@ -116,6 +114,12 @@ def slice_1d(view, start, length):
         dtype=view.dtype,
         is_readonly=view.readonly,
     )
+
+
+def slice_1d(view, start, length):
+    byte_stride = strides(view)[0]
+    layout = _StridedLayout((length,), (byte_stride,), view.dtype.itemsize, divide_strides=True)
+    return _rebind_view(view, view.ptr + start * byte_stride, layout)
 
 
 def strides(view):
@@ -154,14 +158,7 @@ def _view_layout(view, layout):
     if view._layout.slice_offset == 0:
         return view.view(layout)
     # view.view(new_layout) starts at the underlying Buffer, not view.ptr.
-    buffer = Buffer.from_handle(view.ptr, 0, owner=view)
-    return StridedMemoryView.from_buffer(
-        buffer,
-        shape=layout.shape,
-        strides=layout.strides,
-        dtype=view.dtype,
-        is_readonly=view.readonly,
-    )
+    return _rebind_view(view, view.ptr, layout)
 
 
 def validate_output(view, shape, dtype):

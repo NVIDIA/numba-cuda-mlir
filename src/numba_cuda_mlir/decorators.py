@@ -526,6 +526,24 @@ def _extract_signature_from_annotations(func):
     return typing.signature(return_type, *argtypes)
 
 
+def _check_conflicting_annotations(func, *, allow_opt_out=True):
+    if _extract_signature_from_annotations(func) is not None:
+        message = (
+            f"Conflicting signature sources for '{func.__name__}': "
+            "both an explicit signature and type annotations are provided."
+        )
+        if allow_opt_out:
+            message += (
+                " Use one or the other:\n"
+                "  - Remove the explicit signature and rely on annotations, or\n"
+                "  - Remove annotations and use the explicit signature, or\n"
+                "  - Set annotations_as_signatures=False to ignore annotations."
+            )
+        else:
+            message += " Remove the explicit signature to specialize lazily, or remove annotations."
+        raise TypeError(message)
+
+
 def _get_signatures(func_or_sig):
     if sigutils.is_signature(func_or_sig):
         return [func_or_sig]
@@ -676,16 +694,7 @@ def mlir_jit(func_or_sig=None, **kws):
 
         # Check for conflicting signature sources
         if annotations_as_signatures:
-            annotation_sig = _extract_signature_from_annotations(func)
-            if annotation_sig is not None:
-                raise TypeError(
-                    f"Conflicting signature sources for '{func.__name__}': "
-                    f"both an explicit signature and type annotations are provided. "
-                    f"Use one or the other:\n"
-                    f"  - Remove the explicit signature and rely on annotations, or\n"
-                    f"  - Remove annotations and use the explicit signature, or\n"
-                    f"  - Set annotations_as_signatures=False to ignore annotations."
-                )
+            _check_conflicting_annotations(func)
 
         disp = MLIRDispatcher(func, targetoptions=targetoptions)
 

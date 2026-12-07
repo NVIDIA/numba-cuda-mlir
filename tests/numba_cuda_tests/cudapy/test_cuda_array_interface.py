@@ -8,6 +8,7 @@ import numba_cuda_mlir
 from numba_cuda_mlir import cuda
 from numba_cuda_mlir.testing import NumbaCUDATestCase
 from numba_cuda_mlir.numba_cuda.testing import ForeignArray
+from ufunc_gpu_utils import CAIOnly, to_gpu, from_gpu
 from unittest.mock import call, patch
 
 import pytest
@@ -98,7 +99,6 @@ class TestCudaArrayInterface(NumbaCUDATestCase):
 
         np.testing.assert_array_equal(arr.get(), out.get())
 
-    @pytest.mark.xfail(True, reason="Vectorize not supported")
     def test_ufunc_arg(self):
         @vectorize(["f8(f8, f8)"], target="cuda")
         def vadd(a, b):
@@ -106,15 +106,17 @@ class TestCudaArrayInterface(NumbaCUDATestCase):
 
         # Case 1: use custom array as argument
         h_arr = np.random.random(10)
-        arr = ForeignArray(cuda.to_device(h_arr))
+        arr = CAIOnly(to_gpu(h_arr))
         val = 6
         out = vadd(arr, val)
-        np.testing.assert_array_equal(out.copy_to_host(), h_arr + val)
+        np.testing.assert_array_equal(from_gpu(out), h_arr + val)
 
         # Case 2: use custom array as return
-        out = ForeignArray(cuda.device_array(h_arr.shape))
-        returned = vadd(h_arr, val, out=out)
-        np.testing.assert_array_equal(returned.copy_to_host(), h_arr + val)
+        destination = to_gpu(np.empty_like(h_arr))
+        out = CAIOnly(destination)
+        returned = vadd(arr, val, out=out)
+        self.assertIs(returned, out)
+        np.testing.assert_array_equal(from_gpu(destination), h_arr + val)
 
     @pytest.mark.xfail(True, reason="guvectorize not supported")
     def test_gufunc_arg(self):

@@ -75,8 +75,7 @@ def inline_ptx(format_string: str, *args) -> None:
     """
 
 
-def vectorize(*args, **kwargs):
-    raise NotImplementedError("vectorize is not implemented")
+from numba_cuda_mlir.ufunc_decorators import vectorize  # noqa: F401
 
 
 def clz(x):

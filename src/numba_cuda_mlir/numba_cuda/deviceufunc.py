@@ -139,6 +139,36 @@ def _multi_broadcast(*shapelist):
         return result
 
 
+def resolve_signature(typemap, argtypes, exact_dtypes=None):
+    matches = []
+    if any(actual is None for actual in argtypes) and exact_dtypes is not None:
+        for formaltys in typemap:
+            if all(actual == formal for formal, actual in zip(formaltys, exact_dtypes)):
+                matches.append(formaltys)
+
+    if not matches:
+        for formaltys in typemap:
+            if all(
+                actual is None or formal == actual for formal, actual in zip(formaltys, argtypes)
+            ):
+                matches.append(formaltys)
+
+    if not matches:
+        raise TypeError(
+            "No matching version.  GPU ufunc requires array "
+            "arguments to have the exact types.  This behaves "
+            "like regular ufunc with casting='no'."
+        )
+
+    if len(matches) > 1:
+        raise TypeError(
+            "Failed to resolve ufunc due to ambiguous "
+            "signature. Too many untyped scalars. "
+            "Use numpy dtype object to type tag."
+        )
+    return matches[0]
+
+
 class UFuncMechanism:
     """
     Prepare ufunc arguments for vectorize.
@@ -185,48 +215,11 @@ class UFuncMechanism:
         """Resolve signature.
         May have ambiguous case.
         """
-        matches = []
-        # Resolve scalar args exact match first
-        if self.scalarpos:
-            # Try resolve scalar arguments
-            for formaltys in self.typemap:
-                match_map = []
-                for i, (formal, actual) in enumerate(zip(formaltys, self.argtypes)):
-                    if actual is None:
-                        actual = np.asarray(self.args[i]).dtype
-
-                    match_map.append(actual == formal)
-
-                if all(match_map):
-                    matches.append(formaltys)
-
-        # No matching with exact match; try coercing the scalar arguments
-        if not matches:
-            matches = []
-            for formaltys in self.typemap:
-                all_matches = all(
-                    actual is None or formal == actual
-                    for formal, actual in zip(formaltys, self.argtypes)
-                )
-                if all_matches:
-                    matches.append(formaltys)
-
-        if not matches:
-            raise TypeError(
-                "No matching version.  GPU ufunc requires array "
-                "arguments to have the exact types.  This behaves "
-                "like regular ufunc with casting='no'."
-            )
-
-        if len(matches) > 1:
-            raise TypeError(
-                "Failed to resolve ufunc due to ambiguous "
-                "signature. Too many untyped scalars. "
-                "Use numpy dtype object to type tag."
-            )
-
-        # Try scalar arguments
-        self.argtypes = matches[0]
+        exact_dtypes = tuple(
+            np.asarray(arg).dtype if actual is None else actual
+            for arg, actual in zip(self.args, self.argtypes)
+        )
+        self.argtypes = resolve_signature(self.typemap, self.argtypes, exact_dtypes)
 
     def _get_actual_args(self):
         """Return the actual arguments

@@ -24,6 +24,7 @@ import logging
 import threading
 import asyncio
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import re
@@ -54,6 +55,7 @@ from numba_cuda_mlir.numba_cuda.utils import cached_file_read
 from numba_cuda_mlir.numba_cuda.cudadrv import nvrtc
 from numba_cuda_mlir.numba_cuda.core.errors import NumbaWarning
 
+from cuda import pathfinder
 from cuda.bindings import driver as binding
 from cuda.core import (
     Linker,
@@ -1840,8 +1842,7 @@ class Stream:
             weakref.finalize(self, finalizer)
 
     def __int__(self):
-        # The default stream's handle.value is 0, which gives `None`
-        return int(self.handle) or binding.CUstream_flags.CU_STREAM_DEFAULT
+        return int(self.handle)
 
     def __cuda_stream__(self):
         if not self.handle:
@@ -2747,15 +2748,16 @@ def inspect_obj_content(objpath: str):
     """
     code_types: set[str] = set()
 
-    try:
-        out = subprocess.run(["cuobjdump", objpath], check=True, capture_output=True)
-    except FileNotFoundError as e:
-        msg = (
-            "cuobjdump has not been found. You may need "
-            "to install the CUDA toolkit and ensure that "
-            "it is available on your PATH.\n"
+    cuobjdump_path = pathfinder.find_nvidia_binary_utility("cuobjdump") or shutil.which("cuobjdump")
+    if cuobjdump_path is None:
+        raise RuntimeError(
+            "cuobjdump has not been found. It is included with the CUDA "
+            "toolkit: install the toolkit on your system or install a "
+            "Python-packaged toolkit in this environment (for example "
+            "cuda-toolkit with the cuobjdump extra).\n"
         )
-        raise RuntimeError(msg) from e
+
+    out = subprocess.run([cuobjdump_path, objpath], check=True, capture_output=True)
 
     objtable = out.stdout.decode("utf-8")
     entry_pattern = r"Fatbin (.*) code"

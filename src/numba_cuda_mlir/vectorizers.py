@@ -14,7 +14,6 @@ from numba_cuda_mlir import _ufunc_storage as storage
 from numba_cuda_mlir._array_ufunc import (
     NO_OVERRIDE,
     dispatch_override,
-    finish_override_leaf,
     normalize_call,
     normalize_out,
 )
@@ -26,6 +25,40 @@ from numba_cuda_mlir.numba_cuda.np.ufunc.ufuncbuilder import parse_identity
 from numba_cuda_mlir.numba_cuda.typing import signature
 
 
+def _resolve_signature(typemap, argtypes, exact_dtypes=None):
+    matches = []
+    if any(actual is None for actual in argtypes) and exact_dtypes is not None:
+        matches = [
+            formaltys
+            for formaltys in typemap
+            if all(actual == formal for formal, actual in zip(formaltys, exact_dtypes))
+        ]
+
+    if not matches:
+        matches = [
+            formaltys
+            for formaltys in typemap
+            if all(
+                actual is None or formal == actual for formal, actual in zip(formaltys, argtypes)
+            )
+        ]
+
+    if not matches:
+        raise TypeError(
+            "No matching version.  GPU ufunc requires array "
+            "arguments to have the exact types.  This behaves "
+            "like regular ufunc with casting='no'."
+        )
+
+    if len(matches) > 1:
+        raise TypeError(
+            "Failed to resolve ufunc due to ambiguous "
+            "signature. Too many untyped scalars. "
+            "Use numpy dtype object to type tag."
+        )
+    return matches[0]
+
+
 def _coordinates(rank):
     lines = [
         "    __tid__ = __cuda__.grid(1)",
@@ -34,10 +67,9 @@ def _coordinates(rank):
     if rank:
         lines.append("        __remaining__ = __tid__")
         for axis in reversed(range(rank)):
-            lines += [
-                f"        __i{axis}__ = __remaining__ % __shape__[{axis}]",
-                f"        __remaining__ = __remaining__ // __shape__[{axis}]",
-            ]
+            lines.append(f"        __i{axis}__ = __remaining__ % __shape__[{axis}]")
+            if axis:
+                lines.append(f"        __remaining__ = __remaining__ // __shape__[{axis}]")
     return lines
 
 
@@ -137,15 +169,18 @@ class CUDAUFuncDispatcher(serialize.ReduceMixin):
             storage.validate_output(output, shape, restype)
             count = math.prod(shape)
             if count:
-                inputs = [
-                    owner.scalar(arg, dtype) if view is None else view
+                scalar_mask = tuple(view is None for view in inputs)
+                kernel_args = [
+                    dtype.type(arg) if view is None else storage.broadcast(view, shape)
                     for arg, view, dtype in zip(args, inputs, argtypes)
                 ]
-                inputs = [storage.broadcast(view, shape) for view in inputs]
-                storage.validate_aliases(inputs, [output], allow_inplace=True)
-                kernel = self._get_stager(argtypes, len(shape))
-                kernel.forall(count, stream=owner.stream)(*inputs, output, shape, count)
-        return finish_override_leaf(self, args, output) if out is None else out
+                storage.validate_aliases(
+                    [arg for arg, is_scalar in zip(kernel_args, scalar_mask) if not is_scalar],
+                    output,
+                )
+                kernel = self._get_stager(argtypes, len(shape), scalar_mask)
+                kernel.forall(count, stream=owner.stream)(*kernel_args, output, shape, count)
+        return storage.wrap_output(args, output) if out is None else out
 
     def reduce(self, arg, stream=0, **kws) -> Any:
         override_kws = kws.copy()
@@ -176,7 +211,7 @@ class CUDAUFuncDispatcher(serialize.ReduceMixin):
             storage.validate_output(output, (), restype)
             src = view
             if n > 1:
-                kernel = self._get_stager(argtypes, 1)
+                kernel = self._get_stager(argtypes, 1, (False, False))
                 scratch = owner.allocate((n // 2,), restype)
                 tails = []
                 while n > 1:
@@ -197,18 +232,21 @@ class CUDAUFuncDispatcher(serialize.ReduceMixin):
                         apply_tail(first, tail, first, (1,), 1)
             if output.ptr != src.ptr:
                 storage.copy_element(output.ptr, src.ptr, restype.itemsize, owner.stream)
-        return finish_override_leaf(self, (arg,), output) if out is None else out
+        return storage.wrap_output((arg,), output) if out is None else out
 
-    def _get_stager(self, argtypes, rank):
+    def _get_stager(self, argtypes, rank, scalar_mask):
         with self._compile_lock:
-            key = (argtypes, rank)
+            key = (argtypes, rank, scalar_mask)
             kernel = self._stagers.get(key)
             if kernel is None:
                 names = ["a%d" % i for i in range(self.nin)]
                 lines = ["def __stager__(%s, __out__, __shape__, __count__):" % ", ".join(names)]
                 lines += _coordinates(rank)
                 idx = _index(rank)
-                items = ", ".join("%s[%s]" % (name, idx) for name in names)
+                items = ", ".join(
+                    name if is_scalar else "%s[%s]" % (name, idx)
+                    for name, is_scalar in zip(names, scalar_mask)
+                )
                 lines.append("        __out__[%s] = __core__(%s)" % (idx, items))
                 glbl = {"__cuda__": cuda, "__core__": self.functions[argtypes][1]}
                 exec("\n".join(lines), glbl)
@@ -224,7 +262,7 @@ class CUDAUFuncDispatcher(serialize.ReduceMixin):
     def _resolve(self, exact_dtypes, array_dtypes=None):
         with self._compile_lock:
             self._ensure_specialization(exact_dtypes)
-            argtypes = deviceufunc.resolve_signature(
+            argtypes = _resolve_signature(
                 self.functions,
                 exact_dtypes if array_dtypes is None else array_dtypes,
                 exact_dtypes,

@@ -104,13 +104,10 @@ class NumbaCudaMlirInlineInlinables(InlineInlinables):
     def _do_work(self, state, work_list, block, i, expr, inline_worker):
         try:
             to_inline = state.func_ir.get_definition(expr.func)
-            if getattr(to_inline, "op", False) == "getattr":
-                val = untyped_passes_module.resolve_func_from_module(state.func_ir, to_inline)
-            else:
-                val = getattr(to_inline, "value", None)
-            if getattr(val, "targetoptions", {}).get("device", False) and (
-                getattr(val, "specialized", False)
-                or getattr(val, "_requires_typed_return_boundary", lambda: False)()
+            val = getattr(to_inline, "value", None)
+            if (
+                getattr(val, "targetoptions", {}).get("device", False)
+                and getattr(val, "_requires_typed_return_boundary", lambda: False)()
             ):
                 return False
             if val and hasattr(val, "py_func") and self._is_self_recursive(val.py_func):

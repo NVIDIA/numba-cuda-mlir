@@ -1037,8 +1037,6 @@ Status extract_cuda_array(PyObject* pyobj, LaunchHelper& helper) {
         PyErr_SetString(PyExc_TypeError, "__cuda_array_interface['data'][0] is not an integer");
         return ErrorRaised;
     }
-    if (!PyTuple_Check(shape))
-        return raise(PyExc_TypeError, "__cuda_array_interface['shape'] is not a tuple");
     intptr_t data_ptr_int = pylong_as<intptr_t>(data_ptr_pylong);
     if (PyErr_Occurred()) return ErrorRaised;
     PyObject* strides = PyDict_GetItemWithError(metadata.get(), g_strides_pyunicode);
@@ -1067,11 +1065,9 @@ Status extract_strided_memory_view(PyObject* pyobj, LaunchHelper& helper) {
     PyPtr typestr = steal(PyObject_GetAttr(dtype.get(), g_str_pyunicode));
     if (!typestr) return ErrorRaised;
     PyPtr strides = steal(PyObject_GetAttr(layout.get(), g_strides_in_bytes_pyunicode));
-    if (!typestr || !strides) return ErrorRaised;
+    if (!strides) return ErrorRaised;
     if (!PyLong_Check(ptr.get()))
         return raise(PyExc_TypeError, "StridedMemoryView.ptr is not an integer");
-    if (!PyTuple_Check(shape.get()))
-        return raise(PyExc_TypeError, "StridedMemoryView.shape is not a tuple");
     intptr_t data_ptr_int = pylong_as<intptr_t>(ptr.get());
     if (PyErr_Occurred()) return ErrorRaised;
     return pack_array_metadata(pyobj, typestr.get(), dtype.get(), data_ptr_int, shape.get(),

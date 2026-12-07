@@ -2240,7 +2240,6 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
             launch_config_sigs=launch_config_sigs,
             requires_launch_config=self._requires_launch_config,
             literal_arg_positions=tuple(sorted(self._literal_arg_positions)),
-            has_declared_return=self._has_declared_return,
         )
 
     @classmethod
@@ -2255,7 +2254,6 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         launch_config_sigs=(),
         requires_launch_config=False,
         literal_arg_positions=(),
-        has_declared_return=False,
     ):
         """Rebuild an MLIRDispatcher after serialization."""
         try:
@@ -2266,7 +2264,6 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         self.locals = locals
         self._set_uuid(uuid)
         self._requires_launch_config = bool(requires_launch_config)
-        self._has_declared_return = bool(has_declared_return)
         self._literal_arg_positions = (
             self._normalize_literal_arg_positions(literal_arg_positions)
             if literal_arg_positions
@@ -3376,29 +3373,20 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 f"already compiled with {cached.signature.return_type}"
             )
 
-    @global_compiler_lock
     def _compile_public(self, sig, abi_info=None, output=None):
         from numba_cuda_mlir.mlir_optimization import optimize
         from numba_cuda_mlir import mlir_compiler
         from numba_cuda_mlir.compiler import CompileResult
 
         argtypes, return_type = sigutils.normalize_signature(sig)
-        cache_sig = (
-            typing.signature(return_type, *argtypes) if return_type is not None else argtypes
-        )
-        cached = self.overloads.get(argtypes)
-        if self.targetoptions.get("device", False) and return_type is not None:
-            if cached is not None:
-                self._check_cached_device_return(cached, return_type)
-            self._has_declared_return = True
 
         if output is not None:
             self.targetoptions["_compile_output"] = output
             self.targetoptions["lto"] = output == "ltoir"
 
         # Check in-memory overloads first
-        if cached is not None:
-            return cached
+        if argtypes in self.overloads:
+            return self.overloads[argtypes]
 
         self._resolve_target_options()
         disk_cache_miss = False
@@ -3407,7 +3395,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         mlir_target.ensure_initialized()
         with _planner_registry._lock:
             if not _planner_registry._planners:
-                cres = self._cache.load_overload(cache_sig, mlir_target.target_context)
+                cres = self._cache.load_overload(sig, mlir_target.target_context)
                 if not _planner_registry._planners:
                     if cres is not None:
                         self._cache_hits[argtypes] += 1
@@ -3449,7 +3437,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         # Save to cache
         with _planner_registry._lock:
             if not _planner_registry._planners:
-                self._cache.save_overload(cache_sig, cres)
+                self._cache.save_overload(sig, cres)
 
         # Wrap in CompileResult for compatibility attributes
         wrapped = CompileResult(cres)
@@ -3496,7 +3484,6 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         self._resolve_target_options()
         self._cache_misses[argtypes] += 1
 
-        mlir_target.ensure_initialized()
         self._is_compiling = True
         try:
             with self._compile_profiler():
@@ -3700,22 +3687,19 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
             )
             return cp.stdout.decode("utf-8")
 
-    def compile_device(self, sig, return_type=None):
+    def compile_device(self, sig):
         """Compile as a device function, injecting device=True if needed
         so that the function is not treated as a kernel."""
         opts = self.targetoptions.copy()
         opts["device"] = True
         opts["lto"] = False
-        argtypes, sig_return_type = sigutils.normalize_signature(sig)
-        if return_type is None:
-            return_type = sig_return_type
-        full_sig = typing.signature(return_type, *argtypes) if return_type is not None else argtypes
         if self.targetoptions.get("device", False):
             self.targetoptions.update(opts)
-            return self.compile(full_sig)
+            return self.compile(sig)
         if not hasattr(self, "_device_dispatcher") or self._device_dispatcher.targetoptions != opts:
             self._device_dispatcher = MLIRDispatcher(self.py_func, targetoptions=opts)
-        cres = self._device_dispatcher.compile(full_sig)
+        cres = self._device_dispatcher.compile(sig)
+        argtypes, _ = sigutils.normalize_signature(sig)
         if argtypes not in self.overloads:
             self.overloads[argtypes] = cres
         return cres
@@ -3749,7 +3733,6 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         with launch_lock:
             return self._recompile_impl()
 
-    @global_compiler_lock
     def _recompile_impl(self):
         # Clear Python-side overloads
         self.overloads.clear()

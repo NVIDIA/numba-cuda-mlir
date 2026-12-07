@@ -2,18 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import sys
-from contextvars import ContextVar
 
 import numpy as np
 
 NO_OVERRIDE = object()
-_override_call = ContextVar("cuda_ufunc_override_call", default=None)
-
-
-def finish_override_leaf(ufunc, args, result):
-    if _override_call.get() is not ufunc:
-        return result
-    return _convert_cupy_override_leaf(args, result)
 
 
 def normalize_out(out, nout):
@@ -69,11 +61,7 @@ def dispatch_override(ufunc, args, kwargs, method="__call__"):
             )
         )
         operand, hook = candidates.pop(position)
-        token = _override_call.set(ufunc)
-        try:
-            result = hook(operand, ufunc, method, *args, **kwargs)
-        finally:
-            _override_call.reset(token)
+        result = hook(operand, ufunc, method, *args, **kwargs)
         if result is not NotImplemented:
             return result
     if seen_override:
@@ -84,17 +72,3 @@ def dispatch_override(ufunc, args, kwargs, method="__call__"):
 def _is_cupy_default_hook(hook):
     cupy = sys.modules.get("cupy")
     return cupy is not None and hook is cupy.ndarray.__array_ufunc__
-
-
-def _convert_cupy_override_leaf(args, result):
-    cupy = sys.modules.get("cupy")
-    if cupy is None or not any(isinstance(arg, cupy.ndarray) for arg in args):
-        return result
-    from cuda.core.utils import StridedMemoryView
-
-    def convert(value):
-        return cupy.from_dlpack(value) if isinstance(value, StridedMemoryView) else value
-
-    if isinstance(result, tuple):
-        return tuple(convert(value) for value in result)
-    return convert(result)

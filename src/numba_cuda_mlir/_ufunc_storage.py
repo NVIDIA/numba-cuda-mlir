@@ -5,6 +5,7 @@
 
 import math
 import numbers
+import sys
 import numpy as np
 from cuda.bindings import driver as binding
 from cuda.core import Buffer, DeviceMemoryResource
@@ -22,6 +23,7 @@ def is_scalar(obj):
 class Storage:
     def __init__(self, stream=0, memory_resource=None):
         self.stream = _to_core_stream(stream)
+        self._sync_on_exit = not stream
         # DLPack and CAI use 1 for the legacy default stream; CUDA uses 0.
         self.protocol_stream_ptr = int(self.stream.handle) or 1
         self.device_id = cuda.current_context().device.id
@@ -37,7 +39,8 @@ class Storage:
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
-        self.finish()
+        if self._sync_on_exit:
+            self.stream.sync()
 
     def normalize(self, obj):
         if isinstance(obj, DeviceNDArrayBase):
@@ -84,19 +87,16 @@ class Storage:
         self.retained.extend((buffer, view))
         return view
 
-    def scalar(self, value, dtype):
-        host = np.asarray(value, dtype=dtype).reshape(())
-        view = self.allocate((), dtype)
-        self.retained.append(host)
-        result = binding.cuMemcpyHtoDAsync(
-            view.ptr, host.ctypes.data, host.nbytes, self.stream.handle
-        )
-        if result[0] != binding.CUresult.CUDA_SUCCESS:
-            raise RuntimeError(f"CUDA scalar transfer failed: {result[0]}")
-        return view
 
-    def finish(self):
-        self.stream.sync()
+def wrap_output(args, output):
+    for arg in args:
+        if is_scalar(arg) or isinstance(arg, StridedMemoryView):
+            continue
+        mod = sys.modules.get(type(arg).__module__.split(".", 1)[0])
+        from_dlpack = getattr(mod, "from_dlpack", None)
+        if callable(from_dlpack):
+            return from_dlpack(output)
+    return output
 
 
 def copy_element(dst_ptr, src_ptr, nbytes, stream):
@@ -190,25 +190,20 @@ def _layout_interval(view):
     return byte_strides, low, high + view.dtype.itemsize
 
 
-def validate_aliases(inputs, outputs, allow_inplace=False):
-    input_layouts = [(view, *_layout_interval(view)) for view in inputs if math.prod(view.shape)]
-    output_layouts = []
-    for output in outputs:
-        if not math.prod(output.shape):
+def validate_aliases(inputs, output):
+    if not math.prod(output.shape):
+        return
+    output_strides, low, high = _layout_interval(output)
+    for other in inputs:
+        if not math.prod(other.shape):
             continue
-        output_strides, low, high = _layout_interval(output)
-        for other, other_strides, lo, hi in input_layouts:
-            if low < hi and lo < high:
-                exact = (
-                    output.ptr == other.ptr
-                    and output.shape == other.shape
-                    and output.dtype == other.dtype
-                    and output_strides == other_strides
-                )
-                if allow_inplace and exact:
-                    continue
+        other_strides, lo, hi = _layout_interval(other)
+        if low < hi and lo < high:
+            exact = (
+                output.ptr == other.ptr
+                and output.shape == other.shape
+                and output.dtype == other.dtype
+                and output_strides == other_strides
+            )
+            if not exact:
                 raise ValueError("unsafe overlapping output storage")
-        for _, _, lo, hi in output_layouts:
-            if low < hi and lo < high:
-                raise ValueError("unsafe overlapping output storage")
-        output_layouts.append((output, output_strides, low, high))

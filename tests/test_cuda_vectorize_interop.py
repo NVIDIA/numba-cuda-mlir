@@ -50,8 +50,8 @@ def test_real_resource_and_foreign_out_identity():
     assert square(values, out=destination, memory_resource=resource) is destination
     np.testing.assert_array_equal(cp.asnumpy(destination), [4.0, 9.0])
     allocated = square(values, memory_resource=resource)
-    assert isinstance(allocated, StridedMemoryView)
-    np.testing.assert_array_equal(cp.asnumpy(cp.from_dlpack(allocated)), [4.0, 9.0])
+    assert isinstance(allocated, cp.ndarray)
+    np.testing.assert_array_equal(cp.asnumpy(allocated), [4.0, 9.0])
 
 
 def test_host_and_native_arrays_rejected():
@@ -164,7 +164,8 @@ def test_torch_input_output_and_dlpack_result():
     square = square_ufunc()
     assert square(values, out=destination) is destination
     np.testing.assert_array_equal(destination.cpu().numpy(), values.cpu().numpy() ** 2)
-    result = torch.from_dlpack(square(values))
+    result = square(values)
+    assert isinstance(result, torch.Tensor)
     np.testing.assert_array_equal(result.cpu().numpy(), values.cpu().numpy() ** 2)
 
 
@@ -195,11 +196,12 @@ def test_nondefault_producer_and_execution_streams():
         values *= 3
     execution = cuda.stream()
     result = square_ufunc()(values, stream=execution)
-    observed = cp.asnumpy(cp.from_dlpack(result))
+    assert isinstance(result, cp.ndarray)
+    execution.synchronize()
+    observed = cp.asnumpy(result)
     expected = (np.arange(128, dtype=np.float32) * 3) ** 2
     np.testing.assert_array_equal(observed, expected)
     producer.synchronize()
-    execution.synchronize()
     del result, values
     gc.collect()
 
@@ -232,3 +234,19 @@ def test_direct_smv_kernel_launch_rejects_host_view():
     host_smv = StridedMemoryView.from_array_interface(host)
     with pytest.raises(ValueError, match="device-accessible"):
         copy_1d[1, 4](host_smv, dst)
+
+
+def test_scalar_operand_passes_by_value_without_h2d_transfer(monkeypatch):
+    @cuda.vectorize(["float32(float32, float32)"])
+    def add(a, b):
+        return a + b
+
+    values = to_gpu(np.array([1.0, 2.0, 3.0], dtype=np.float32))
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("scalar operand must not trigger H2D transfer")
+
+    monkeypatch.setattr(driver, "cuMemcpyHtoD", forbid)
+    monkeypatch.setattr(driver, "cuMemcpyHtoDAsync", forbid)
+    result = add(values, 2.5)
+    np.testing.assert_array_equal(from_gpu(result), [3.5, 4.5, 5.5])

@@ -254,18 +254,20 @@ class TestFastMathOption(NumbaCUDATestCase):
 
     def test_fastmath_flags_in_mlir(self):
         # Selective flags are stamped per-op as #arith.fastmath attributes.
-        from numba_cuda_mlir.compiler import compile_mlir
-
         def kernel(r, x, y):
             r[0] = x / y
 
         sig = (float32[::1], float32, float32)
-        m = str(compile_mlir(kernel, sig, fastmath={"nnan", "arcp"}))
+
+        def mlir(**options):
+            return numba_cuda_mlir.cuda.jit(sig, **options)(kernel).inspect_mlir(sig)
+
+        m = mlir(fastmath={"nnan", "arcp"})
         self.assertIn("fastmath<nnan,arcp>", m)
-        m = str(compile_mlir(kernel, sig, fastmath=True))
+        m = mlir(fastmath=True)
         self.assertIn("fastmath<reassoc,nsz,arcp,contract,afn>", m)
         self.assertNotIn("fastmath<fast>", m)
-        m = str(compile_mlir(kernel, sig))
+        m = mlir()
         self.assertNotIn("fastmath<", m)
 
     def test_fastmath_invalid_flag_rejected(self):
@@ -438,3 +440,28 @@ class TestFastMathOption(NumbaCUDATestCase):
         self.assertIn("div.rn.f32", precver.inspect_asm(sig))
         self.assertNotIn("div.approx.f32", precver.inspect_asm(sig))
         self.assertNotIn("div.full.f32", precver.inspect_asm(sig))
+
+    def _non_inlined_division_ptx(self, kernel_fastmath, device_fastmath):
+        @numba_cuda_mlir.cuda.jit(
+            "float32(float32, float32)", device=True, fastmath=device_fastmath, inline="never"
+        )
+        def foo(a, b):
+            return a / b
+
+        def bar(arr, val):
+            i = cuda.grid(1)
+            if i < arr.size:
+                arr[i] = foo(float32(i), val)
+
+        sig = (float32[::1], float32)
+        return _first_asm(numba_cuda_mlir.cuda.jit(sig, fastmath=kernel_fastmath)(bar), sig)
+
+    def test_fast_kernel_non_inlined_precise_device_function(self):
+        ptx = self._non_inlined_division_ptx(kernel_fastmath=True, device_fastmath=False)
+        self.assertIn("div.approx", ptx)
+
+    def test_precise_kernel_non_inlined_fast_device_function(self):
+        ptx = self._non_inlined_division_ptx(kernel_fastmath=False, device_fastmath=True)
+        self.assertIn("div.rn.f32", ptx)
+        self.assertNotIn("div.approx.f32", ptx)
+        self.assertNotIn("div.full.f32", ptx)

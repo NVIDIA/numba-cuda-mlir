@@ -49,4 +49,7 @@ The available flags are:
 ``fastmath={"arcp": True, "ftz": False}``. An unrecognised flag name raises
 ``ValueError``.
 
+The fastmath settings on a kernel will overwrite any that you set on a device
+function.
+
 See the `documentation for nvvmCompileProgram <https://docs.nvidia.com/cuda/libnvvm-api/group__compilation.html#group__compilation_1g76ac1e23f5d0e2240e78be0e63450346>`_ for more details of the ``ftz``, ``afn``, ``arcp`` and ``contract`` optimizations.

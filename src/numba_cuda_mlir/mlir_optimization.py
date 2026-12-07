@@ -705,6 +705,12 @@ def optimize(cres):
         target_options = cres.metadata["targetoptions"]
         dump_mlir = target_options.get("dump_mlir", False) or target_options.get("dump", False)
         module = cres.metadata["mlir_module"]
+        fastmath = target_options.get("fastmath")
+        if fastmath:
+            from numba_cuda_mlir.fastmath import apply_fastmath, rewrite_approx_tanh
+
+            apply_fastmath(module, fastmath)
+            rewrite_approx_tanh(module, fastmath, chip=target_options.get("chip"))
         # Materialize the pre-optimization string before passes mutate the module,
         # so that inspect_mlir() and other consumers can still access it.
         from numba_cuda_mlir.mlir_lowering import get_mlir_module_str

@@ -71,8 +71,8 @@ def _chip_number(chip) -> int:
     return int(digits) if digits else 0
 
 
-def apply_fastmath_to_function(func_op, fastmath) -> None:
-    """Stamp the fastmath attribute onto every fastmath-capable op nested in ``func_op``."""
+def apply_fastmath(root, fastmath) -> None:
+    """Stamp the fastmath attribute onto every fastmath-capable op nested in ``root``."""
     flags = parse_fastmath(fastmath).flags - _MODULE_ONLY_FLAGS
     if not flags:
         return
@@ -85,10 +85,10 @@ def apply_fastmath_to_function(func_op, fastmath) -> None:
             op.attributes["fastmath"] = attr
         return ir.WalkResult.ADVANCE
 
-    func_op.operation.walk(_stamp)
+    root.operation.walk(_stamp)
 
 
-def rewrite_approx_tanh(func_op, fastmath, chip=None) -> None:
+def rewrite_approx_tanh(root, fastmath, chip=None) -> None:
     """Replace f32 ``math.tanh`` with ``tanh.approx.f32`` under ``afn``/``fast`` on sm_75+; runs before convert-math-to-nvvm drops the attribute."""
     from numba_cuda_mlir._mlir.dialects import llvm
 
@@ -103,7 +103,7 @@ def rewrite_approx_tanh(func_op, fastmath, chip=None) -> None:
             tanh_ops.append(op)
         return ir.WalkResult.ADVANCE
 
-    func_op.operation.walk(_collect)
+    root.operation.walk(_collect)
 
     for op in tanh_ops:
         with ir.InsertionPoint(op), op.location:

@@ -23,6 +23,7 @@ class CachedCompileResult:
     def __init__(self, signature, metadata):
         self.signature = signature
         self.metadata = metadata
+        self.objectmode = False
         # Provide a codegen attribute for cache key computation
         self.codegen = _CachedCodegen()
         # entry_point is needed for recompile() to work

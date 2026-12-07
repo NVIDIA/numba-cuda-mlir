@@ -346,6 +346,56 @@ def add_kernel(out, a, b):
             if "cache_reuse_module" in sys.modules:
                 del sys.modules["cache_reuse_module"]
 
+    def test_device_cache_distinguishes_declared_returns(self, tmp_path):
+        import sys
+        from numba_cuda_mlir.numba_cuda.types import int32, int64
+
+        test_file = tmp_path / "device_return_cache_module.py"
+        test_file.write_text(
+            """
+from numba_cuda_mlir import cuda
+from numba_cuda_mlir.numba_cuda.types import int32
+
+def add(a, b):
+    return a + b
+
+def make_half_sum(return_type):
+    add_device = cuda.jit(
+        return_type(int32, int32), device=True, cache=True, inline="never"
+    )(add)
+
+    @cuda.jit
+    def half_sum(a, b, out):
+        i = cuda.grid(1)
+        if i < out.size:
+            out[i] = add_device(a[i], b[i]) // 2
+
+    return add_device, half_sum
+"""
+        )
+
+        sys.path.insert(0, str(tmp_path))
+        try:
+            import device_return_cache_module as mod
+
+            a = cuda.to_device(np.array([2**31 - 1, -(2**31), -2], dtype=np.int32))
+            b = cuda.to_device(np.array([1, -1, 1], dtype=np.int32))
+            expected = {
+                int32: [-(2**30), 2**30 - 1, -1],
+                int64: [2**30, -(2**30) - 1, -1],
+            }
+            for round_index, returns in enumerate(((int64, int32), (int32, int64))):
+                for return_type in returns:
+                    add_device, half_sum = mod.make_half_sum(return_type)
+                    if round_index:
+                        assert sum(add_device.stats.cache_hits.values()) == 1
+                    out = cuda.device_array(3, dtype=np.int64)
+                    half_sum[1, 3](a, b, out)
+                    np.testing.assert_array_equal(out.copy_to_host(), expected[return_type])
+        finally:
+            sys.path.remove(str(tmp_path))
+            sys.modules.pop("device_return_cache_module", None)
+
     def test_multiple_signatures_caching(self, tmp_path):
         """Test that multiple signatures are cached correctly.
 

@@ -3,6 +3,7 @@
 
 from cuda.core._utils.cuda_utils import CUDAError
 import numpy as np
+import pickle
 import threading
 
 from numba_cuda_mlir.numba_cuda.types import (
@@ -19,7 +20,7 @@ from numba_cuda_mlir import cuda
 from numba_cuda_mlir.numba_cuda import types
 from numba_cuda_mlir.numba_cuda.cudadrv import nvrtc, nvvm
 from numba_cuda_mlir.numba_cuda.core.errors import TypingError
-from numba_cuda_mlir.testing import NumbaCUDATestCase
+from numba_cuda_mlir.testing import NumbaCUDATestCase, run_in_subprocess
 from numba_cuda_mlir.numba_cuda.testing import (
     cc_X_or_above,
     _get_device_compute_capability,
@@ -34,6 +35,67 @@ def add(x, y):
 
 def add_kernel(r, x, y):
     r[0] = x + y
+
+
+@pytest.mark.parametrize("compile_method", ["compile_device", "_compile_as_device_callee"])
+@pytest.mark.parametrize("first_sig", [(int32,), int32(int32)])
+def test_cached_device_return_type_conflict(compile_method, first_sig):
+    @cuda.jit(device=True)
+    def identity(x):
+        return x
+
+    compile = getattr(identity, compile_method)
+    first = compile(first_sig)
+    assert first.signature.return_type == int32
+    declared = identity._requires_typed_return_boundary()
+    with pytest.raises(TypeError, match="requested float32, already compiled with int32"):
+        compile(float32(int32))
+    assert identity._requires_typed_return_boundary() == declared
+    assert compile((int32,)) is first
+    assert compile(int32(int32)) is first
+
+
+def test_device_callee_compile_does_not_invert_launch_lock():
+    run_in_subprocess(
+        """
+        import threading
+        from numba_cuda_mlir import cuda
+        from numba_cuda_mlir.numba_cuda.core.compiler_lock import global_compiler_lock
+        from numba_cuda_mlir.numba_cuda.types import int64
+
+        @cuda.jit(device=True)
+        def callee(x):
+            return x + 1
+
+        callee._launch_lock = threading.RLock()
+        compiler_owned = threading.Event()
+        launch_owned = threading.Event()
+        results = []
+
+        def parent_compile():
+            with global_compiler_lock:
+                compiler_owned.set()
+                assert launch_owned.wait(5)
+                results.append(callee._compile_as_device_callee((int64,)))
+
+        def direct_compile():
+            assert compiler_owned.wait(5)
+            with callee._launch_lock:
+                launch_owned.set()
+                results.append(callee._compile_as_device_callee((int64,)))
+
+        threads = [
+            threading.Thread(target=target, daemon=True)
+            for target in (parent_compile, direct_compile)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+        assert not any(thread.is_alive() for thread in threads), "device callee lock inversion"
+        assert len(results) == 2 and results[0] is results[1]
+        """
+    )
 
 
 class TestDispatcherSpecialization(NumbaCUDATestCase):
@@ -379,7 +441,6 @@ class TestDispatcher(NumbaCUDATestCase):
 
         return f
 
-    @pytest.mark.xfail(True, reason="Exception not raised")
     def test_explicit_signatures_device(self):
         # Tests similar to test_explicit_signatures, but on a device function
         # instead of a kernel
@@ -404,6 +465,62 @@ class TestDispatcher(NumbaCUDATestCase):
         self.assertIn("Invalid use of type", msg)
         self.assertIn("with parameters (complex128, complex128)", msg)
         self.assertEqual(len(f.overloads), 2, f.overloads)
+
+    def test_declared_device_return_coercion(self):
+        for sig in ("int32(int32, int32)", int32(int32, int32), None):
+            for inline_options in ({}, {"inline": "never"}):
+                with self.subTest(sig=str(sig), inline_options=inline_options):
+                    if sig is None:
+
+                        @numba_cuda_mlir.cuda.jit(device=True, **inline_options)
+                        def add(a: int32, b: int32) -> int32:
+                            return a + b
+
+                    else:
+
+                        @numba_cuda_mlir.cuda.jit(sig, device=True, **inline_options)
+                        def add(a, b):
+                            return a + b
+
+                    @numba_cuda_mlir.cuda.jit
+                    def half_sum(a, b, out):
+                        i = numba_cuda_mlir.cuda.grid(1)
+                        if i < out.size:
+                            out[i] = add(a[i], b[i]) // 2
+
+                    a = numba_cuda_mlir.cuda.to_device(
+                        np.array([2**31 - 1, -(2**31), -2], dtype=np.int32)
+                    )
+                    b = numba_cuda_mlir.cuda.to_device(np.array([1, -1, 1], dtype=np.int32))
+                    out = numba_cuda_mlir.cuda.device_array(3, dtype=np.int64)
+                    half_sum[1, 3](a, b, out)
+                    expected = np.array([-(2**30), 2**30 - 1, -1], dtype=np.int64)
+                    np.testing.assert_array_equal(out.copy_to_host(), expected)
+
+    def test_pickled_declared_device_return_coercion(self):
+        @numba_cuda_mlir.cuda.jit("int32(int32, int32)", device=True)
+        def add(a, b):
+            return a + b
+
+        run_in_subprocess(
+            f"""
+            import pickle
+            import numpy as np
+            from numba_cuda_mlir import cuda
+
+            add = pickle.loads({pickle.dumps(add)!r})
+
+            @cuda.jit
+            def half_sum(a, b, out):
+                out[0] = add(a[0], b[0]) // 2
+
+            a = cuda.to_device(np.array([2**31 - 1], dtype=np.int32))
+            b = cuda.to_device(np.array([1], dtype=np.int32))
+            out = cuda.device_array(1, dtype=np.int64)
+            half_sum[1, 1](a, b, out)
+            np.testing.assert_array_equal(out.copy_to_host(), np.array([-(2**30)], dtype=np.int64))
+            """
+        )
 
     def test_explicit_signatures_device_same_type_class(self):
         # A more interesting one...

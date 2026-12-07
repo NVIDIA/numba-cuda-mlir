@@ -37,6 +37,12 @@ PyObject* g_typestr_pyunicode;
 PyObject* g_shape_pyunicode;
 PyObject* g_data_pyunicode;
 PyObject* g_strides_pyunicode;
+PyObject* g_is_device_accessible_pyunicode;
+PyObject* g_dtype_pyunicode;
+PyObject* g_ptr_pyunicode;
+PyObject* g__layout_pyunicode;
+PyObject* g_str_pyunicode;
+PyObject* g_strides_in_bytes_pyunicode;
 PyObject* g___dlpack___pyunicode;
 PyObject* g_int64_pyunicode;
 PyObject* g_resolve_cuda_array_interface_dtype;
@@ -479,6 +485,7 @@ enum class PythonArgKind {
     TorchTensorDlpack,
     // An object with __dlpack__ method
     DlpackArray,
+    StridedMemoryView,
     // An object with __cuda_array_interface__
     CudaArray,
     // Python `int`,
@@ -613,6 +620,8 @@ Result<std::pair<PythonArgKind, ParameterKind>> classify_arg(PyObject* arg) {
     if (PyObject_HasAttrString(arg, "__device_record__"))
         return {{PythonArgKind::DeviceRecord, ParameterKind::Record}};
 
+    if (type_name && strcmp(type_name, "cuda.core._memoryview.StridedMemoryView") == 0)
+        return {{PythonArgKind::StridedMemoryView, ParameterKind::Array}};
     // Check __cuda_array_interface__ first - CUDA arrays (including managed arrays)
     // may also have __dlpack__ from numpy inheritance, but we should use the CUDA
     // interface for better compatibility
@@ -726,9 +735,9 @@ char str_first_char(PyObject* typestr) {
 }
 
 
-Result<DLDataType> parse_typestr(PyObject* typestr) {
+Result<DLDataType> parse_typestr(PyObject* typestr, const char* label) {
     if (!PyUnicode_Check(typestr)) {
-        PyErr_SetString(PyExc_TypeError, "__cuda_array_interface__['typestr'] is not a string");
+        PyErr_Format(PyExc_TypeError, "%s is not a string", label);
         return ErrorRaised;
     }
 
@@ -737,8 +746,7 @@ Result<DLDataType> parse_typestr(PyObject* typestr) {
     if (!str) return ErrorRaised;
 
     if (len < 3) {
-        PyErr_Format(PyExc_TypeError, "__cuda_array_interface__['typestr'] has invalid value %S",
-                     typestr);
+        PyErr_Format(PyExc_TypeError, "%s has invalid value %S", label, typestr);
         return ErrorRaised;
     }
 
@@ -822,7 +830,8 @@ Result<DLDataType> parse_typestr(PyObject* typestr) {
 }
 
 
-Result<PyPtr> resolve_cuda_array_dtype(PyObject* pyobj, PyObject* typestr) {
+Result<PyPtr> resolve_cuda_array_dtype(PyObject* pyobj, PyObject* typestr,
+                                        PyObject* owner_dtype = nullptr) {
     if (!g_resolve_cuda_array_interface_dtype) {
         PyPtr module = steal(PyImport_ImportModule("numba_cuda_mlir.numba_cuda.api_util"));
         if (!module) return ErrorRaised;
@@ -830,14 +839,18 @@ Result<PyPtr> resolve_cuda_array_dtype(PyObject* pyobj, PyObject* typestr) {
         if (!resolver) return ErrorRaised;
         g_resolve_cuda_array_interface_dtype = resolver.release();
     }
-    PyPtr owner_dtype = steal(PyObject_GetAttrString(pyobj, "dtype"));
+    PyPtr fetched_owner_dtype;
     if (!owner_dtype) {
-        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) return ErrorRaised;
-        PyErr_Clear();
+        fetched_owner_dtype = steal(PyObject_GetAttr(pyobj, g_dtype_pyunicode));
+        if (!fetched_owner_dtype) {
+            if (!PyErr_ExceptionMatches(PyExc_AttributeError)) return ErrorRaised;
+            PyErr_Clear();
+        }
+        owner_dtype = fetched_owner_dtype.get();
     }
     PyPtr dtype = steal(PyObject_CallFunctionObjArgs(
         g_resolve_cuda_array_interface_dtype, typestr,
-        owner_dtype ? owner_dtype.get() : Py_None, nullptr));
+        owner_dtype ? owner_dtype : Py_None, nullptr));
     if (!dtype) return ErrorRaised;
     return std::move(dtype);
 }
@@ -912,60 +925,29 @@ Status compute_compact_row_major_strides(const std::vector<int64_t>& shapes,
                      ndim, UINT32_MAX);
 
 
-Status extract_cuda_array(PyObject* pyobj, LaunchHelper& helper) {
-    PyPtr dict = steal(PyObject_GetAttr(pyobj, g___cuda_array_interface___pyunicode));
-    if (!PyDict_Check(dict.get())) {
-        PyErr_SetString(PyExc_TypeError,
-                        "__cuda_array_interface__ returned a non-dictionary object");
-        return ErrorRaised;
-    }
-
-    UNPACK_ARRAY_INTERFACE(dict, typestr);
-    UNPACK_ARRAY_INTERFACE(dict, shape);
-    UNPACK_ARRAY_INTERFACE(dict, data);
-
-    // Parse the dtype
-    Result<DLDataType> dtype = parse_typestr(typestr);
+Status pack_array_metadata(PyObject* pyobj, PyObject* typestr, PyObject* owner_dtype,
+                           intptr_t data_ptr_int, PyObject* shape, PyObject* strides,
+                           const char* typestr_label, LaunchHelper& helper) {
+    Result<DLDataType> dtype = parse_typestr(typestr, typestr_label);
     if (!dtype.is_ok()) return ErrorRaised;
-    // Opaque and unit-bearing types need the same normalized dtype used by
-    // Python typing, including its unsupported-owner fallback.
     PyPtr resolved_dtype;
     const char type_code = str_first_char(typestr);
     if (type_code == 'V' || type_code == 'S' || type_code == 'U'
             || type_code == 'M' || type_code == 'm') {
-        Result<PyPtr> resolved = resolve_cuda_array_dtype(pyobj, typestr);
+        Result<PyPtr> resolved = resolve_cuda_array_dtype(pyobj, typestr, owner_dtype);
         if (!resolved.is_ok()) return ErrorRaised;
         resolved_dtype = std::move(*resolved);
     }
 
-    // Parse the data pointer
-    if (!PyTuple_Check(data) || PyTuple_GET_SIZE(data) != 2) {
-        PyErr_SetString(PyExc_TypeError,
-                        "__cuda_array_interface['data'] is not a tuple of length 2");
-        return ErrorRaised;
-    }
-
-    PyObject* data_ptr_pylong = PyTuple_GET_ITEM(data, 0);
-    if (!PyLong_Check(data_ptr_pylong)) {
-        PyErr_SetString(PyExc_TypeError, "__cuda_array_interface['data'][0] is not an integer");
-        return ErrorRaised;
-    }
-
-    intptr_t data_ptr_int = pylong_as<intptr_t>(data_ptr_pylong);
-    if (PyErr_Occurred()) return ErrorRaised;
-
     void* data_ptr = reinterpret_cast<void*>(data_ptr_int);
-
     if (!helper.cuda_context)
         g_cuPointerGetAttribute(&helper.cuda_context, CU_POINTER_ATTRIBUTE_CONTEXT,
                                 reinterpret_cast<CUdeviceptr>(data_ptr));
 
+    if (!PyTuple_Check(shape))
+        return raise(PyExc_TypeError, "Array shape is not a tuple");
     Py_ssize_t ndim = PyTuple_GET_SIZE(shape);
     ASSERT_NDIM(ndim);
-
-    // Parse the shape
-    if (!PyTuple_Check(shape))
-        return raise(PyExc_TypeError, "__cuda_array_interface['shape'] is not a tuple");
 
     std::vector<int64_t> shapes;
     shapes.reserve(ndim);
@@ -974,10 +956,6 @@ Status extract_cuda_array(PyObject* pyobj, LaunchHelper& helper) {
         if (PyErr_Occurred()) return ErrorRaised;
         shapes.push_back(size);
     }
-
-    // Parse the strides
-    PyObject* strides = PyDict_GetItem(dict.get(), g_strides_pyunicode);
-    if (PyErr_Occurred()) return ErrorRaised;
 
     const int64_t itemsize = dtype->code == kDLOpaqueHandle
         ? (static_cast<int64_t>(dtype->lanes) << 8) | dtype->bits
@@ -1036,6 +1014,68 @@ Status extract_cuda_array(PyObject* pyobj, LaunchHelper& helper) {
     if (!dtype_identity->empty())
         helper.constants.push_back(ConstantArg(std::move(*dtype_identity)));
     return OK;
+}
+
+Status extract_cuda_array(PyObject* pyobj, LaunchHelper& helper) {
+    PyPtr metadata = steal(PyObject_GetAttr(pyobj, g___cuda_array_interface___pyunicode));
+    if (!metadata) return ErrorRaised;
+    if (!PyDict_Check(metadata.get())) {
+        PyErr_SetString(PyExc_TypeError,
+                        "__cuda_array_interface__ returned a non-dictionary object");
+        return ErrorRaised;
+    }
+    UNPACK_ARRAY_INTERFACE(metadata, typestr);
+    UNPACK_ARRAY_INTERFACE(metadata, shape);
+    UNPACK_ARRAY_INTERFACE(metadata, data);
+    if (!PyTuple_Check(data) || PyTuple_GET_SIZE(data) != 2) {
+        PyErr_SetString(PyExc_TypeError,
+                        "__cuda_array_interface['data'] is not a tuple of length 2");
+        return ErrorRaised;
+    }
+    PyObject* data_ptr_pylong = PyTuple_GET_ITEM(data, 0);
+    if (!PyLong_Check(data_ptr_pylong)) {
+        PyErr_SetString(PyExc_TypeError, "__cuda_array_interface['data'][0] is not an integer");
+        return ErrorRaised;
+    }
+    if (!PyTuple_Check(shape))
+        return raise(PyExc_TypeError, "__cuda_array_interface['shape'] is not a tuple");
+    intptr_t data_ptr_int = pylong_as<intptr_t>(data_ptr_pylong);
+    if (PyErr_Occurred()) return ErrorRaised;
+    PyObject* strides = PyDict_GetItemWithError(metadata.get(), g_strides_pyunicode);
+    if (!strides && PyErr_Occurred()) return ErrorRaised;
+    return pack_array_metadata(pyobj, typestr, nullptr, data_ptr_int, shape, strides,
+                               "__cuda_array_interface__['typestr']", helper);
+}
+
+Status extract_strided_memory_view(PyObject* pyobj, LaunchHelper& helper) {
+    PyPtr is_dev = steal(PyObject_GetAttr(pyobj, g_is_device_accessible_pyunicode));
+    if (!is_dev) return ErrorRaised;
+    int dev_accessible = PyObject_IsTrue(is_dev.get());
+    if (dev_accessible < 0) return ErrorRaised;
+    if (!dev_accessible) {
+        PyErr_SetString(PyExc_ValueError, "StridedMemoryView is not device-accessible");
+        return ErrorRaised;
+    }
+    PyPtr dtype = steal(PyObject_GetAttr(pyobj, g_dtype_pyunicode));
+    if (!dtype) return ErrorRaised;
+    PyPtr shape = steal(PyObject_GetAttr(pyobj, g_shape_pyunicode));
+    if (!shape) return ErrorRaised;
+    PyPtr ptr = steal(PyObject_GetAttr(pyobj, g_ptr_pyunicode));
+    if (!ptr) return ErrorRaised;
+    PyPtr layout = steal(PyObject_GetAttr(pyobj, g__layout_pyunicode));
+    if (!layout) return ErrorRaised;
+    PyPtr typestr = steal(PyObject_GetAttr(dtype.get(), g_str_pyunicode));
+    if (!typestr) return ErrorRaised;
+    PyPtr strides = steal(PyObject_GetAttr(layout.get(), g_strides_in_bytes_pyunicode));
+    if (!typestr || !strides) return ErrorRaised;
+    if (!PyLong_Check(ptr.get()))
+        return raise(PyExc_TypeError, "StridedMemoryView.ptr is not an integer");
+    if (!PyTuple_Check(shape.get()))
+        return raise(PyExc_TypeError, "StridedMemoryView.shape is not a tuple");
+    intptr_t data_ptr_int = pylong_as<intptr_t>(ptr.get());
+    if (PyErr_Occurred()) return ErrorRaised;
+    return pack_array_metadata(pyobj, typestr.get(), dtype.get(), data_ptr_int, shape.get(),
+                               strides.get(), "StridedMemoryView.dtype.str", helper);
 }
 
 Status extract_dlpack_common(PyObject* dlpack_capsule, LaunchHelper& helper) {
@@ -1557,6 +1597,9 @@ Status extract_cuda_args(PyObject* const* pyargs, size_t num_pyargs,
             break;
         case PythonArgKind::DlpackArray:
             if (!extract_dlpack(pyobj, helper)) return ErrorRaised;
+            break;
+        case PythonArgKind::StridedMemoryView:
+            if (!extract_strided_memory_view(pyobj, helper)) return ErrorRaised;
             break;
         case PythonArgKind::CudaArray:
             if (!extract_cuda_array(pyobj, helper)) return ErrorRaised;
@@ -2717,6 +2760,12 @@ Status kernel_init(PyObject* m) {
     INIT_STRING_CONSTANT(shape);
     INIT_STRING_CONSTANT(data);
     INIT_STRING_CONSTANT(strides);
+    INIT_STRING_CONSTANT(is_device_accessible);
+    INIT_STRING_CONSTANT(dtype);
+    INIT_STRING_CONSTANT(ptr);
+    INIT_STRING_CONSTANT(_layout);
+    INIT_STRING_CONSTANT(str);
+    INIT_STRING_CONSTANT(strides_in_bytes);
     INIT_STRING_CONSTANT(__dlpack__);
     INIT_STRING_CONSTANT(int64);
     INIT_STRING_CONSTANT(_dispatch_token);

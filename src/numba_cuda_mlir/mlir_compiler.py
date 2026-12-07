@@ -316,6 +316,7 @@ def compile_mlir(pyfunc, return_type, args, targetoptions: Dict[str, Any]):
     from numba_cuda_mlir.install_registry import register_lowering
     from numba_cuda_mlir.tools import resolve_gpu_target
 
+    mlir_target.ensure_initialized()
     register_lowering()
     launch_config_tracker = targetoptions.pop(_LAUNCH_CONFIG_TRACKER_OPTION, None)
     gpu_target = resolve_gpu_target(targetoptions)

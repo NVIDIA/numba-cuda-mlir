@@ -697,10 +697,10 @@ def mlir_jit(func_or_sig=None, **kws):
 
         with register_dispatcher(disp):
             for sig in signatures:
-                argtypes, restype = sigutils.normalize_signature(sig)
                 if targetoptions.get("device", False):
-                    disp.compile_device(argtypes)
+                    disp.compile_device(sig)
                 else:
+                    argtypes, _ = sigutils.normalize_signature(sig)
                     disp.compile(argtypes)
 
         disp.disable_compile()
@@ -720,11 +720,11 @@ def mlir_jit(func_or_sig=None, **kws):
 
         if sig is not None:
             # Annotations present - pre-compile with annotated signature
-            argtypes, restype = sigutils.normalize_signature(sig)
             with register_dispatcher(disp):
                 if targetoptions.get("device", False):
-                    disp.compile_device(argtypes)
+                    disp.compile_device(sig)
                 else:
+                    argtypes, _ = sigutils.normalize_signature(sig)
                     disp.compile(argtypes)
             disp.disable_compile()
             disp._specialized = True

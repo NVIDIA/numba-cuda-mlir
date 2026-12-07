@@ -111,6 +111,7 @@ _DISPATCHER_STATE_ATTRS = (
     "_next_dispatch_token",
     "_launch_config_generation",
     "_requires_launch_config",
+    "_has_declared_return",
     "_literal_arg_positions",
     "_launch_config_cache_misses",
     "_launch_config_cache_hits",
@@ -133,29 +134,6 @@ def _is_strided_memory_view(arg):
         return isinstance(arg, StridedMemoryView)
     except ImportError:
         return False
-
-
-def _strided_memory_view_to_device_array(smv):
-    """Convert a StridedMemoryView to a DeviceNDArray for kernel dispatch."""
-    from numba_cuda_mlir.numba_cuda.cudadrv import driver, devices
-    from numba_cuda_mlir.numba_cuda.cudadrv.devicearray import DeviceNDArray
-
-    shape = smv.shape
-    dtype = np.dtype(smv.dtype)
-    strides = smv.strides
-    if strides is None:
-        strides = tuple(dtype.itemsize * int(np.prod(shape[i + 1 :])) for i in range(len(shape)))
-
-    size = driver.memory_size_from_info(shape, strides, dtype.itemsize)
-    devptr = driver.get_devptr_for_active_ctx(smv.ptr)
-    gpu_data = driver.MemoryPointer(devices.get_context(), devptr, size=size, owner=smv)
-
-    return DeviceNDArray(
-        shape=shape,
-        strides=strides,
-        dtype=dtype,
-        gpu_data=gpu_data,
-    )
 
 
 class _LoadedModule:
@@ -249,7 +227,12 @@ def _array_dtype(arg, ty=None):
         return dtype
 
     if dtype is not None:
-        return np.dtype(dtype)
+        try:
+            return np.dtype(dtype)
+        except TypeError:
+            from numba_cuda_mlir.lowering_utilities.type_conversions import to_numba_type
+
+            return numpy_support.as_dtype(to_numba_type(dtype))
 
     if isinstance(ty, types.Array):
         return numpy_support.as_dtype(ty.dtype)
@@ -258,6 +241,8 @@ def _array_dtype(arg, ty=None):
 
 
 def _array_strides(arg):
+    if _is_strided_memory_view(arg):
+        return arg._layout.strides_in_bytes
     strides = getattr(arg, "strides", None)
     if strides is not None:
         return tuple(strides)
@@ -312,6 +297,8 @@ def _array_layout(arg, ty=None):
 
 
 def _array_readonly(arg, ty=None):
+    if _is_strided_memory_view(arg):
+        return arg.readonly
     cai = _cuda_array_interface(arg)
     if cai is not None:
         _, readonly = cai["data"]
@@ -574,8 +561,6 @@ class _ArgMarshaller:
 
                 self._callbacks.append(copy_back)
                 return device_arg
-            case _ if _is_strided_memory_view(arg):
-                return _strided_memory_view_to_device_array(arg)
             case _:
                 return arg
 
@@ -1745,6 +1730,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         self._c = self._new_kernel_dispatcher()
         self.extensions = targetoptions.get("extensions") or []
         self._specialized = False
+        self._has_declared_return = False
         self.specializations = {}
         self._module_setup_callbacks = []
         self._module_teardown_callbacks = []
@@ -2018,6 +2004,8 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 self._launch_config_generation = 0
             if not hasattr(self, "_requires_launch_config"):
                 self._requires_launch_config = False
+            if not hasattr(self, "_has_declared_return"):
+                self._has_declared_return = False
             if not hasattr(self, "_literal_arg_positions"):
                 self._literal_arg_positions = frozenset()
             if not hasattr(self, "_launch_config_cache_misses"):
@@ -2252,6 +2240,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
             launch_config_sigs=launch_config_sigs,
             requires_launch_config=self._requires_launch_config,
             literal_arg_positions=tuple(sorted(self._literal_arg_positions)),
+            has_declared_return=self._has_declared_return,
         )
 
     @classmethod
@@ -2266,6 +2255,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         launch_config_sigs=(),
         requires_launch_config=False,
         literal_arg_positions=(),
+        has_declared_return=False,
     ):
         """Rebuild an MLIRDispatcher after serialization."""
         try:
@@ -2276,6 +2266,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         self.locals = locals
         self._set_uuid(uuid)
         self._requires_launch_config = bool(requires_launch_config)
+        self._has_declared_return = bool(has_declared_return)
         self._literal_arg_positions = (
             self._normalize_literal_arg_positions(literal_arg_positions)
             if literal_arg_positions
@@ -3377,20 +3368,37 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         with launch_lock:
             return self._compile_public(sig, abi_info=abi_info, output=output)
 
+    def _check_cached_device_return(self, cached, return_type):
+        if return_type is not None and return_type != cached.signature.return_type:
+            raise TypeError(
+                f"Conflicting return type for device function '{self.py_func.__name__}' "
+                f"with arguments {cached.signature.args}: requested {return_type}, "
+                f"already compiled with {cached.signature.return_type}"
+            )
+
+    @global_compiler_lock
     def _compile_public(self, sig, abi_info=None, output=None):
         from numba_cuda_mlir.mlir_optimization import optimize
         from numba_cuda_mlir import mlir_compiler
         from numba_cuda_mlir.compiler import CompileResult
 
         argtypes, return_type = sigutils.normalize_signature(sig)
+        cache_sig = (
+            typing.signature(return_type, *argtypes) if return_type is not None else argtypes
+        )
+        cached = self.overloads.get(argtypes)
+        if self.targetoptions.get("device", False) and return_type is not None:
+            if cached is not None:
+                self._check_cached_device_return(cached, return_type)
+            self._has_declared_return = True
 
         if output is not None:
             self.targetoptions["_compile_output"] = output
             self.targetoptions["lto"] = output == "ltoir"
 
         # Check in-memory overloads first
-        if argtypes in self.overloads:
-            return self.overloads[argtypes]
+        if cached is not None:
+            return cached
 
         self._resolve_target_options()
         disk_cache_miss = False
@@ -3399,7 +3407,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         mlir_target.ensure_initialized()
         with _planner_registry._lock:
             if not _planner_registry._planners:
-                cres = self._cache.load_overload(sig, mlir_target.target_context)
+                cres = self._cache.load_overload(cache_sig, mlir_target.target_context)
                 if not _planner_registry._planners:
                     if cres is not None:
                         self._cache_hits[argtypes] += 1
@@ -3441,7 +3449,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         # Save to cache
         with _planner_registry._lock:
             if not _planner_registry._planners:
-                self._cache.save_overload(sig, cres)
+                self._cache.save_overload(cache_sig, cres)
 
         # Wrap in CompileResult for compatibility attributes
         wrapped = CompileResult(cres)
@@ -3459,6 +3467,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         sig = typing.signature(return_type, *args)
         return self.compile(sig)
 
+    @global_compiler_lock
     def _compile_device_callee(self, sig, abi_name=None):
         """Compile enough of a device function to inline/link it into a kernel.
 
@@ -3469,16 +3478,25 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         from numba_cuda_mlir import mlir_compiler
         from numba_cuda_mlir.compiler import CompileResult
 
+        self._ensure_dispatcher_state()
         argtypes, return_type = sigutils.normalize_signature(sig)
 
         if argtypes in self.overloads:
             cached = self.overloads[argtypes]
+            self._check_cached_device_return(cached, return_type)
             if abi_name is None or cached.metadata.get("device_callee_abi_name") == abi_name:
+                if return_type is not None:
+                    self._has_declared_return = True
                 return cached
+            if return_type is None:
+                return_type = cached.signature.return_type
 
+        if return_type is not None:
+            self._has_declared_return = True
         self._resolve_target_options()
         self._cache_misses[argtypes] += 1
 
+        mlir_target.ensure_initialized()
         self._is_compiling = True
         try:
             with self._compile_profiler():
@@ -3515,6 +3533,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         self.overloads[argtypes] = wrapped
         return wrapped
 
+    @global_compiler_lock
     def _compile_as_device_callee(self, sig, abi_name=None):
         """Compile this dispatcher through the lightweight device-callee path."""
         opts = self.targetoptions.copy()
@@ -3582,6 +3601,9 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
     def specialized(self):
         """True if the Dispatcher has been specialized."""
         return self._specialized
+
+    def _requires_typed_return_boundary(self):
+        return self._has_declared_return
 
     def _specialized_compile_result(self):
         if self.overloads:
@@ -3678,19 +3700,22 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
             )
             return cp.stdout.decode("utf-8")
 
-    def compile_device(self, sig):
+    def compile_device(self, sig, return_type=None):
         """Compile as a device function, injecting device=True if needed
         so that the function is not treated as a kernel."""
         opts = self.targetoptions.copy()
         opts["device"] = True
         opts["lto"] = False
+        argtypes, sig_return_type = sigutils.normalize_signature(sig)
+        if return_type is None:
+            return_type = sig_return_type
+        full_sig = typing.signature(return_type, *argtypes) if return_type is not None else argtypes
         if self.targetoptions.get("device", False):
             self.targetoptions.update(opts)
-            return self.compile(sig)
+            return self.compile(full_sig)
         if not hasattr(self, "_device_dispatcher") or self._device_dispatcher.targetoptions != opts:
             self._device_dispatcher = MLIRDispatcher(self.py_func, targetoptions=opts)
-        cres = self._device_dispatcher.compile(sig)
-        argtypes, _ = sigutils.normalize_signature(sig)
+        cres = self._device_dispatcher.compile(full_sig)
         if argtypes not in self.overloads:
             self.overloads[argtypes] = cres
         return cres
@@ -3724,6 +3749,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         with launch_lock:
             return self._recompile_impl()
 
+    @global_compiler_lock
     def _recompile_impl(self):
         # Clear Python-side overloads
         self.overloads.clear()

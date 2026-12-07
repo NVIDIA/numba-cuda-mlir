@@ -81,7 +81,7 @@ def test_dropped_kernel_dispatcher_teardown_after_launch(monkeypatch):
 def _live_native_dispatchers():
     for _ in range(3):
         gc.collect()
-    return sum(isinstance(o, _cext.KernelDispatcher) for o in gc.get_objects())
+    return sum(issubclass(type(o), _cext.KernelDispatcher) for o in gc.get_objects())
 
 
 def test_native_launch_cycle_is_collected():

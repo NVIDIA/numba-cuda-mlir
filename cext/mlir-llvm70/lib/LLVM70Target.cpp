@@ -72,7 +72,8 @@ static void appendLineWithFlags(llvm::StringRef line, std::string &out) {
   out.append(line.data() + insertPos, line.size() - insertPos);
 }
 
-// LLVM 7 prints emissionKind 3 as empty; libnvvm needs it spelled DebugDirectivesOnly.
+// LLVM 7 prints a line-info emissionKind as blank, which libnvvm rejects, so
+// spell it out.
 static void spellOutEmissionKind(std::string &ir) {
   static constexpr llvm::StringLiteral kEmpty = "emissionKind: ,";
   static constexpr llvm::StringLiteral kFixed =
@@ -112,8 +113,7 @@ static std::string injectFastmathFlags(llvm::StringRef ir) {
 
 static llvm::Expected<std::unique_ptr<LLVM70IRBuilder>>
 translateToLLVM70Module(gpu::GPUModuleOp gpuMod,
-                        const LLVM70Options &opts,
-                        bool *hasFastmathMarkers = nullptr) {
+                        const LLVM70Options &opts) {
   auto builderOrErr = LLVM70IRBuilder::create(opts.libLLVMPath);
   if (!builderOrErr)
     return builderOrErr.takeError();
@@ -127,19 +127,16 @@ translateToLLVM70Module(gpu::GPUModuleOp gpuMod,
   if (auto err = translator.translate(gpuMod, opts.debugLevel, opts.genLTO, &opts))
     return std::move(err);
 
-  if (hasFastmathMarkers)
-    *hasFastmathMarkers = translator.hasFastmathMarkers();
   return std::move(builder);
 }
 
 llvm::Expected<std::string> llvm70::translateToNVVMIR(gpu::GPUModuleOp gpuMod,
                                                        const LLVM70Options &opts) {
-  bool fmfTagged = false;
-  auto builderOrErr = translateToLLVM70Module(gpuMod, opts, &fmfTagged);
+  auto builderOrErr = translateToLLVM70Module(gpuMod, opts);
   if (!builderOrErr)
     return builderOrErr.takeError();
   std::string ir = (*builderOrErr)->printModuleToString();
-  if (fmfTagged)
+  if ((*builderOrErr)->hasFastmathMarkers())
     ir = injectFastmathFlags(ir);
   return ir;
 }
@@ -147,8 +144,7 @@ llvm::Expected<std::string> llvm70::translateToNVVMIR(gpu::GPUModuleOp gpuMod,
 llvm::Expected<std::string> llvm70::translateToPTX(gpu::GPUModuleOp gpuMod,
                                                    const LLVM70Options &opts,
                                                    std::string *nvvmBitcode) {
-  bool fmfTagged = false;
-  auto builderOrErr = translateToLLVM70Module(gpuMod, opts, &fmfTagged);
+  auto builderOrErr = translateToLLVM70Module(gpuMod, opts);
   if (!builderOrErr)
     return builderOrErr.takeError();
   auto &builder = *builderOrErr;
@@ -164,13 +160,11 @@ llvm::Expected<std::string> llvm70::translateToPTX(gpu::GPUModuleOp gpuMod,
   std::string moduleText;
   const char *modData = nullptr;
   size_t modSize = 0;
-  if (fmfTagged || builder->requiresTextualSerialization()) {
+  if (builder->requiresTextualSerialization()) {
     moduleText = builder->printModuleToString();
-    // Fast-math-marked modules go to libnvvm as keyword-injected text.
-    if (fmfTagged) {
+    if (builder->hasFastmathMarkers())
       moduleText = injectFastmathFlags(moduleText);
-      spellOutEmissionKind(moduleText);
-    }
+    spellOutEmissionKind(moduleText);
     modData = moduleText.data();
     modSize = moduleText.size();
   } else {
@@ -1270,8 +1264,7 @@ void MLIRToLLVM70::tagFastmath(Operation *op, LLVMValueRef inst) {
   }
   std::string name =
       ("__fmf." + llvm::Twine(mask) + "_" + llvm::Twine(fmfCounter++)).str();
-  b.setValueName(inst, name.c_str());
-  fmfTagged = true;
+  b.setFastmathMarkerName(inst, name.c_str());
 }
 
 llvm::Error MLIRToLLVM70::translateArithOp(Operation *op) {

@@ -264,9 +264,7 @@ def _call_llvm70_capi(module, target_options, gen_lto=False, gen_llvmir=False) -
     capture_nvvm = bool(config.CUDA_DUMP_NVVM) and not gen_llvmir
 
     # Module flags rendered as nvvmCompileProgram options.
-    from numba_cuda_mlir.fastmath import nvvm_fastmath_options
-
-    module_flags = nvvm_fastmath_options(target_options.get("fastmath", False))
+    module_flags = _nvvm_options(chip.replace("sm_", ""), target_options)
     nvvm_extra_options = [
         f"-{name.replace('_', '-')}={1 if enabled else 0}"
         for name, enabled in (

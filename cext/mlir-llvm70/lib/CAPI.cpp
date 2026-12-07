@@ -6,6 +6,8 @@
 
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/IR/Operation.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/ErrorHandling.h"
 
 #include <cstdlib>
@@ -119,17 +121,12 @@ int llvm70_translate_gpu_module_from_op(
   opts.nvvmDebugMinor = nvvm_debug_minor;
 
   // Space-separated extra nvvmCompileProgram options (e.g. "-prec-div=0").
-  if (nvvm_options && nvvm_options[0]) {
-    const char *p = nvvm_options;
-    while (*p) {
-      while (*p == ' ')
-        ++p;
-      const char *start = p;
-      while (*p && *p != ' ')
-        ++p;
-      if (p > start)
-        opts.nvvmOptions.emplace_back(start, p - start);
-    }
+  if (nvvm_options) {
+    llvm::SmallVector<llvm::StringRef> pieces;
+    llvm::StringRef(nvvm_options).split(pieces, ' ', /*MaxSplit=*/-1,
+                                        /*KeepEmpty=*/false);
+    for (llvm::StringRef piece : pieces)
+      opts.nvvmOptions.push_back(piece.str());
   }
 
   try {

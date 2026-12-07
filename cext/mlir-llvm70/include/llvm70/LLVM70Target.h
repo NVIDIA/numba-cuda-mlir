@@ -76,18 +76,13 @@ public:
                         bool omitDebugInfoVersionFlag = false,
                         const LLVM70Options *opts = nullptr);
 
-  /// True when any instruction carries a fast-math marker (see tagFastmath).
-  bool hasFastmathMarkers() const { return fmfTagged; }
-
 private:
   LLVM70IRBuilder &b;
 
-  // Fast-math flag transfer state. The LLVM 7 C API has no way to set
-  // per-instruction fast-math flags, so flagged instructions are given a
-  // marker value name (__fmf.<mask>_<counter>) and the flag keywords are
-  // injected into the printed textual IR afterwards.
+  // The LLVM 7 C API cannot set per-instruction fast-math flags, so tagFastmath
+  // names each flagged instruction __fmf.<mask>_<counter>, and the caller
+  // injects the flag keywords into the printed IR by that name.
   unsigned fmfCounter = 0;
-  bool fmfTagged = false;
   void tagFastmath(mlir::Operation *op, LLVMValueRef inst);
 
   // MLIR Value → old LLVMValueRef

@@ -1,0 +1,8 @@
+# C++ DIBuilder entry points the LLVM70 bridge resolves from LLVM 7
+# (lib/LLVM70IRBuilder.cpp) that the LLVM-C API does not cover.
+#
+# ELF only: these names are Itanium-mangled, MSVC mangles differently, and a
+# .def entry that matches no symbol fails the link. ci/build-llvm7.sh reads
+# this list on Linux only; the Windows DLL exports llvm7-exports.txt alone.
+_ZN4llvm9DIBuilder17createVariantPartEPNS_7DIScopeENS_9StringRefEPNS_6DIFileEjmjNS_6DINode7DIFlagsEPNS_13DIDerivedTypeENS_24MDTupleTypedArrayWrapperIS6_EES3_
+_ZN4llvm9DIBuilder23createVariantMemberTypeEPNS_7DIScopeENS_9StringRefEPNS_6DIFileEjmjmPNS_8ConstantENS_6DINode7DIFlagsEPNS_6DITypeE

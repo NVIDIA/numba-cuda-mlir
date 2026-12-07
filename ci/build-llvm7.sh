@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Build LLVM 7 for the LLVM70 path: libLLVM-7.so on Linux, LLVM-C.dll on
 # Windows (Git Bash with MSVC on PATH), exporting only the LLVM-C functions
-# listed in cext/mlir-llvm70/llvm7-exports.txt.
+# listed in cext/mlir-llvm70/llvm7-exports.txt, plus, on Linux, the mangled
+# C++ entry points in cext/mlir-llvm70/llvm7-exports-itanium.txt.
 #
 # Note: does NOT cmake --install; the shared library is linked into
 # $LLVM7_INSTALL (Linux, lib/; Windows, bin/) from the build dir's static libs.
@@ -32,8 +33,12 @@ LLVM7_LIBS=(
     LLVMCore LLVMBitWriter LLVMAnalysis LLVMObject LLVMProfileData LLVMMC
     LLVMMCParser LLVMBitReader LLVMBinaryFormat LLVMSupport LLVMDemangle
 )
+LLVM7_EXPORT_LISTS=("${REPO_ROOT}/cext/mlir-llvm70/llvm7-exports.txt")
+if [[ "${IS_WINDOWS}" != 1 ]]; then
+    LLVM7_EXPORT_LISTS+=("${REPO_ROOT}/cext/mlir-llvm70/llvm7-exports-itanium.txt")
+fi
 mapfile -t LLVM7_EXPORTS < <(sed -e 's/\r$//' -e '/^#/d' -e '/^$/d' \
-    "${REPO_ROOT}/cext/mlir-llvm70/llvm7-exports.txt")
+    "${LLVM7_EXPORT_LISTS[@]}")
 
 if [[ "${IS_WINDOWS}" == 1 ]] && [[ "$(uname -m)" == "arm64" || "$(uname -m)" == "aarch64" ]]; then
     echo "LLVM 7 is not supported on Windows ARM64" >&2

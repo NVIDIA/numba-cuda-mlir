@@ -11,35 +11,19 @@ import numpy as np
 
 from numba_cuda_mlir import cuda
 from numba_cuda_mlir import _ufunc_storage as storage
+from numba_cuda_mlir._array_ufunc import (
+    NO_OVERRIDE,
+    dispatch_override,
+    finish_override_leaf,
+    normalize_call,
+    normalize_out,
+)
 from numba_cuda_mlir.numba_cuda import deviceufunc, serialize
 from numba_cuda_mlir.numba_cuda.core import sigutils
 from numba_cuda_mlir.numba_cuda.core.typeinfer import register_dispatcher
 from numba_cuda_mlir.numba_cuda.np.numpy_support import from_dtype
 from numba_cuda_mlir.numba_cuda.np.ufunc.ufuncbuilder import parse_identity
 from numba_cuda_mlir.numba_cuda.typing import signature
-
-
-def _normalize_out(out, nout):
-    if out is None:
-        return (None,) * nout
-    out = out if isinstance(out, tuple) else (out,)
-    if len(out) != nout:
-        raise ValueError(f"expected {nout} output arrays")
-    return out
-
-
-def _normalize_call(args, kwargs, nin, nout):
-    kwargs = kwargs.copy()
-    if len(args) not in (nin, nin + nout):
-        raise TypeError(f"expected {nin} inputs or {nin + nout} inputs and outputs")
-    if len(args) > nin:
-        if "out" in kwargs:
-            raise ValueError("cannot specify argument 'out' as both positional and keyword")
-        kwargs["out"] = args[nin:]
-        args = args[:nin]
-    elif "out" in kwargs:
-        kwargs["out"] = _normalize_out(kwargs["out"], nout)
-    return args, kwargs
 
 
 def _coordinates(rank):
@@ -87,7 +71,10 @@ class CUDAUFuncDispatcher(serialize.ReduceMixin):
         return cls(CUDAVectorize._rebuild(builder_state))
 
     def __call__(self, *args, **kws) -> Any:
-        args, kws = _normalize_call(args, kws, self.nin, self.nout)
+        args, kws = normalize_call(args, kws, self.nin, self.nout)
+        result = dispatch_override(self, args, kws)
+        if result is not NO_OVERRIDE:
+            return result
         stream = kws.pop("stream", 0)
         out = kws.pop("out", (None,))[0]
         memory_resource = kws.pop("memory_resource", None)
@@ -114,12 +101,20 @@ class CUDAUFuncDispatcher(serialize.ReduceMixin):
                 storage.validate_aliases(inputs, [output], allow_inplace=True)
                 kernel = self._get_stager(argtypes, len(shape))
                 kernel.forall(count, stream=owner.stream)(*inputs, output, shape, count)
-        return output if out is None else out
+        return finish_override_leaf(self, args, output) if out is None else out
 
     def reduce(self, arg, stream=0, **kws) -> Any:
+        override_kws = kws.copy()
+        if "out" in override_kws:
+            override_kws["out"] = normalize_out(override_kws["out"], self.nout)
+        if stream != 0:
+            override_kws["stream"] = stream
+        result = dispatch_override(self, (arg,), override_kws, method="reduce")
+        if result is not NO_OVERRIDE:
+            return result
         if self.nin != 2:
             raise ValueError("reduce only supported for binary ufuncs")
-        out = _normalize_out(kws.pop("out", None), self.nout)[0]
+        out = normalize_out(kws.pop("out", None), self.nout)[0]
         memory_resource = kws.pop("memory_resource", None)
         if kws:
             raise TypeError("unrecognized keywords: %s" % ", ".join(kws))
@@ -158,7 +153,7 @@ class CUDAUFuncDispatcher(serialize.ReduceMixin):
                         apply_tail(first, tail, first, (1,), 1)
             if output.ptr != src.ptr:
                 storage.copy_element(output.ptr, src.ptr, restype.itemsize, owner.stream)
-        return output if out is None else out
+        return finish_override_leaf(self, (arg,), output) if out is None else out
 
     def _get_stager(self, argtypes, rank):
         with self._compile_lock:

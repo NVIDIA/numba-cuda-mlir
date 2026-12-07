@@ -71,6 +71,104 @@ def test_reused_vectorize_decorator_preserves_identity():
         assert decorate(func)._reduce_states()["builder_state"]["identity"] == 0
 
 
+def test_override_precedes_coercion_and_compilation():
+    @cuda.vectorize()
+    def square(x):
+        return x * x
+
+    class Wrapped:
+        def __init__(self, values):
+            self.values = values
+
+        def __array__(self, *args, **kwargs):
+            raise AssertionError("wrapper must not be coerced")
+
+        def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+            assert method == "__call__"
+            return Wrapped(ufunc(*(x.values for x in inputs), **kwargs))
+
+    result = square(Wrapped(to_gpu(np.array([2.0, -3.0], dtype=np.float32))))
+    np.testing.assert_array_equal(from_gpu(result.values), [4.0, 9.0])
+
+
+def test_override_subclass_precedence_and_notimplemented():
+    calls = []
+
+    @cuda.vectorize()
+    def add(x, y):
+        return x + y
+
+    class Base:
+        def __array_ufunc__(self, ufunc, method, *args, **kwargs):
+            calls.append("base")
+            return 7
+
+    class Sub(Base):
+        def __array_ufunc__(self, ufunc, method, *args, **kwargs):
+            calls.append("sub")
+            return NotImplemented
+
+    assert add(Base(), Sub()) == 7
+    assert calls == ["sub", "base"]
+    calls.clear()
+    with pytest.raises(TypeError, match="NotImplemented"):
+        add(Sub(), Sub())
+    assert calls == ["sub"]
+
+
+def test_override_preserves_eligible_unrelated_order():
+    ternary = cuda.vectorize()(lambda x, y, z: x + y + z)
+
+    class Base:
+        def __array_ufunc__(self, *args, **kwargs):
+            return "base"
+
+    class Other:
+        def __array_ufunc__(self, *args, **kwargs):
+            return "other"
+
+    class Sub(Base):
+        def __array_ufunc__(self, *args, **kwargs):
+            return "sub"
+
+    assert ternary(Base(), Other(), Sub()) == "other"
+    assert ternary(Base(), Sub(), Other()) == "sub"
+
+
+def test_override_output_normalization_and_refusal():
+    @cuda.vectorize()
+    def square(x):
+        return x * x
+
+    class Output:
+        def __array_ufunc__(self, ufunc, method, *args, **kwargs):
+            assert kwargs["out"] == (self,)
+            return self
+
+    destination = Output()
+    assert square(np.array([2.0]), destination) is destination
+    assert square(np.array([2.0]), out=destination) is destination
+
+    class Refuse:
+        __array_ufunc__ = None
+
+    with pytest.raises(TypeError, match="does not support ufuncs"):
+        square(Refuse())
+
+
+def test_override_exception_propagates():
+    @cuda.vectorize()
+    def square(x):
+        return x * x
+
+    class Broken:
+        def __array_ufunc__(self, *args, **kwargs):
+            raise RuntimeError("consumer failure")
+
+    with pytest.raises(RuntimeError, match="consumer failure"):
+        square(Broken())
+
+
 def test_lazy_specializes_by_dtype_and_preserves_return_type():
     square = cuda.vectorize()(lambda x: x * x)
     a = np.array([2.0, -3.0], dtype=np.float32)
@@ -209,6 +307,24 @@ def test_reduce_empty_rejected_regardless_of_identity():
             with pytest.raises(TypeError, match="Reduction on an empty array"):
                 reduce(empty, stream=stream, **kwargs)
         assert int(from_gpu(out)) == -1
+
+
+def test_reduce_override_dispatches_method_reduce():
+    add = cuda.vectorize()(lambda a, b: a + b)
+
+    class Wrapped:
+        def __init__(self, values):
+            self.values = values
+
+        def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+            assert method == "reduce"
+            assert kwargs.get("axis") == 0
+            return Wrapped(ufunc.reduce(inputs[0].values))
+
+    wrapped = Wrapped(to_gpu(np.array([1.0, 2.0, 3.0], dtype=np.float64)))
+    result = add.reduce(wrapped, axis=0)
+    assert isinstance(result, Wrapped)
+    np.testing.assert_allclose(from_gpu(result.values), 6.0)
 
 
 def test_reduce_validation_errors():

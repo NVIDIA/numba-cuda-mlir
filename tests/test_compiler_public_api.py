@@ -88,11 +88,11 @@ def test_compile_ptx_target_without_cuda(driver_mode, default_cc):
     else:
         env["NUMBA_CUDA_DEFAULT_PTX_CC"] = default_cc
     code = textwrap.dedent("""
+        from cuda.bindings import nvrtc
         from numba_cuda_mlir import cuda, types
         from numba_cuda_mlir.extending import overload, typing_registry
         from numba_cuda_mlir.numba_cuda.cudadrv.driver import driver
         from numba_cuda_mlir.numba_cuda.core import config
-        from numba_cuda_mlir.numba_cuda.cudadrv import nvrtc
 
         driver_state = (driver.is_initialized, driver.initialization_error)
 
@@ -143,7 +143,10 @@ def test_compile_ptx_target_without_cuda(driver_mode, default_cc):
                 assert cres.metadata["targetoptions"]["chip"] == chip
                 assert callee.targetoptions == original_options
 
-        default_cc = max(config.CUDA_DEFAULT_PTX_CC, nvrtc.get_lowest_supported_cc())
+        err, archs = nvrtc.nvrtcGetSupportedArchs()
+        assert err == nvrtc.nvrtcResult.NVRTC_SUCCESS
+        lowest_cc = min((arch // 10, arch % 10) for arch in archs)
+        default_cc = max((7, 5), config.CUDA_DEFAULT_PTX_CC, lowest_cc)
         default_chip = f"sm_{default_cc[0]}{default_cc[1]}"
         for func in (kernel, composed, overloaded):
             ptx, resty = cuda.compile_ptx(func, (types.float32[::1],))

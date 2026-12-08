@@ -374,6 +374,20 @@ def compile_ptx(
     )
 
 
+_MIN_DEFAULT_PTX_CC = (7, 5)
+
+
+def _get_default_ptx_cc():
+    from cuda.bindings import nvrtc
+    from numba_cuda_mlir.numba_cuda.core import config
+
+    err, archs = nvrtc.nvrtcGetSupportedArchs()
+    if err != nvrtc.nvrtcResult.NVRTC_SUCCESS:
+        raise RuntimeError(f"{err.name} when calling nvrtcGetSupportedArchs()")
+    lowest_cc = min((arch // 10, arch % 10) for arch in archs)
+    return max(_MIN_DEFAULT_PTX_CC, config.CUDA_DEFAULT_PTX_CC, lowest_cc)
+
+
 def compile(
     pyfunc,
     sig,
@@ -412,10 +426,7 @@ def compile(
     if fastmath:
         targetoptions["fastmath"] = fastmath
     if cc is None:
-        from numba_cuda_mlir.numba_cuda.core import config
-        from numba_cuda_mlir.numba_cuda.cudadrv import nvrtc
-
-        cc = max(config.CUDA_DEFAULT_PTX_CC, nvrtc.get_lowest_supported_cc())
+        cc = _get_default_ptx_cc()
     targetoptions["cc"] = cc
     if opt is not None:
         targetoptions["opt"] = opt

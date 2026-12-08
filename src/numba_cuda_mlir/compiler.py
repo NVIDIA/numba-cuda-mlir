@@ -411,8 +411,12 @@ def compile(
         targetoptions["device"] = device
     if fastmath:
         targetoptions["fastmath"] = fastmath
-    if cc is not None:
-        targetoptions["cc"] = cc
+    if cc is None:
+        from numba_cuda_mlir.numba_cuda.core import config
+        from numba_cuda_mlir.numba_cuda.cudadrv import nvrtc
+
+        cc = max(config.CUDA_DEFAULT_PTX_CC, nvrtc.get_lowest_supported_cc())
+    targetoptions["cc"] = cc
     if opt is not None:
         targetoptions["opt"] = opt
     if abi != "c":

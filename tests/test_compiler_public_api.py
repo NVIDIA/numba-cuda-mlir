@@ -78,14 +78,21 @@ def test_compile_ptx_is_not_nul_terminated(cc):
 
 
 @pytest.mark.parametrize("driver_mode", ["hidden-device", "disabled-driver"])
-def test_compile_ptx_explicit_target_without_cuda(driver_mode):
+@pytest.mark.parametrize("default_cc", [None, "5.0", "8.6"])
+def test_compile_ptx_target_without_cuda(driver_mode, default_cc):
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = ""
     env["NUMBA_DISABLE_CUDA"] = "1" if driver_mode == "disabled-driver" else "0"
+    if default_cc is None:
+        env.pop("NUMBA_CUDA_DEFAULT_PTX_CC", None)
+    else:
+        env["NUMBA_CUDA_DEFAULT_PTX_CC"] = default_cc
     code = textwrap.dedent("""
         from numba_cuda_mlir import cuda, types
         from numba_cuda_mlir.extending import overload, typing_registry
         from numba_cuda_mlir.numba_cuda.cudadrv.driver import driver
+        from numba_cuda_mlir.numba_cuda.core import config
+        from numba_cuda_mlir.numba_cuda.cudadrv import nvrtc
 
         driver_state = (driver.is_initialized, driver.initialization_error)
 
@@ -135,6 +142,26 @@ def test_compile_ptx_explicit_target_without_cuda(driver_mode):
                 cres = next(iter(callee.overloads.values()))
                 assert cres.metadata["targetoptions"]["chip"] == chip
                 assert callee.targetoptions == original_options
+
+        default_cc = max(config.CUDA_DEFAULT_PTX_CC, nvrtc.get_lowest_supported_cc())
+        default_chip = f"sm_{default_cc[0]}{default_cc[1]}"
+        for func in (kernel, composed, overloaded):
+            ptx, resty = cuda.compile_ptx(func, (types.float32[::1],))
+            assert f".target {default_chip}" in ptx, ptx
+            assert resty == types.none, resty
+        for callee in (leaf, middle):
+            cres = next(iter(callee.overloads.values()))
+            assert cres.metadata["targetoptions"]["chip"] == default_chip
+
+        def device_func(x):
+            return leaf(x)
+
+        ptx, resty = cuda.compile(device_func, (types.float32,))
+        assert f".target {default_chip}" in ptx, ptx
+        assert resty == types.float64, resty
+        ltoir, resty = cuda.compile(device_func, (types.float32,), output="ltoir")
+        assert ltoir[:4] == bytes.fromhex("ed434e7f")
+        assert resty == types.float64, resty
         assert (driver.is_initialized, driver.initialization_error) == driver_state
 
         # JIT-style compilation needs a linker constraint only when a host

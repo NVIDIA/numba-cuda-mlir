@@ -5,11 +5,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from numba_cuda_mlir.experimental.host.descriptor import target
+from numba_cuda_mlir.experimental.host.call_graph import check_recursive_return_type
 from numba_cuda_mlir.experimental.host.execution import ExecutionEngine, scalar_ctype
 from numba_cuda_mlir.experimental.host.lowering import Lower
 from numba_cuda_mlir.experimental.host.optimization import lower_to_llvm_dialect
 from numba_cuda_mlir import mlir_compiler
-from numba_cuda_mlir.mlir_lowering import get_mlir_module_str
 from numba_cuda_mlir.numba_cuda import compiler, types, typing
 from numba_cuda_mlir.numba_cuda.core.compiler_lock import global_compiler_lock
 from numba_cuda_mlir.numba_cuda.core.errors import TypingError
@@ -46,6 +46,7 @@ class Backend(mlir_compiler.MLIRBackend):
                 scalar_ctype(state.return_type)
             except TypeError as exc:
                 raise TypingError(str(exc)) from exc
+        check_recursive_return_type(state.metadata["targetoptions"], state.return_type)
         return super().run_pass(state)
 
     def create_lowerer(self, state, fndesc):
@@ -53,7 +54,7 @@ class Backend(mlir_compiler.MLIRBackend):
 
 
 @global_compiler_lock
-def compile_to_llvm_dialect(pyfunc, return_type, args, targetoptions):
+def compile_for_link(pyfunc, return_type, args, targetoptions, abi_name=None):
     try:
         for arg in args:
             scalar_ctype(arg)
@@ -61,6 +62,11 @@ def compile_to_llvm_dialect(pyfunc, return_type, args, targetoptions):
             scalar_ctype(return_type)
     except TypeError as exc:
         raise TypingError(str(exc)) from exc
+    options = dict(targetoptions)
+    if abi_name is not None:
+        abi_info = dict(options.get("abi_info") or {})
+        abi_info["abi_name"] = abi_name
+        options["abi_info"] = abi_info
     typingctx = target.typing_context
     targetctx = target.target_context
     flags = Flags()
@@ -78,22 +84,37 @@ def compile_to_llvm_dialect(pyfunc, return_type, args, targetoptions):
             return_type=return_type,
             flags=flags,
             locals={},
-            pipeline_class=mlir_compiler.get_compiler_class(targetoptions, backend_pass=Backend),
+            pipeline_class=mlir_compiler.get_compiler_class(options, backend_pass=Backend),
         )
-    return cres, lower_to_llvm_dialect(cres)
+    return cres
 
 
-def compile(pyfunc, return_type, args, targetoptions):
-    cres, module = compile_to_llvm_dialect(pyfunc, return_type, args, targetoptions)
+@global_compiler_lock
+def compile_to_llvm_dialect(pyfunc, return_type, args, targetoptions):
+    cres = compile_for_link(pyfunc, return_type, args, targetoptions)
+    module, _ = lower_to_llvm_dialect(cres)
+    return cres, module
+
+
+@global_compiler_lock
+def build_executable(cres, targetoptions):
+    module, host_mlir = lower_to_llvm_dialect(cres)
     engine = ExecutionEngine(
-        module, cres.signature, cres.metadata["host_symbol_name"], targetoptions
+        module, cres.signature, cres.metadata["mlir_entry"].symbol, targetoptions
     )
     return HostCompileResult(
         signature=cres.signature,
         fndesc=cres.fndesc,
-        mlir=get_mlir_module_str(cres.metadata),
+        mlir=host_mlir,
         llvm_mlir=str(module),
         entry_point=engine.get_callable(),
         execution_engine=engine,
         metadata=cres.metadata,
+    )
+
+
+@global_compiler_lock
+def compile(pyfunc, return_type, args, targetoptions):
+    return build_executable(
+        compile_for_link(pyfunc, return_type, args, targetoptions), targetoptions
     )

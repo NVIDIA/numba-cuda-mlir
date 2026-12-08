@@ -1033,7 +1033,13 @@ class MLIRTypingContext(typing.BaseContext):
 
     def resolve_getattr(self, typ, attr):
         trace("typ=%s, attr=%s", typ, attr)
-        return super().resolve_getattr(typ, attr)
+        resolved = super().resolve_getattr(typ, attr)
+        # A module-qualified call needs the same recursive typing frame as a global.
+        if isinstance(typ, types.Module) and isinstance(resolved, types.Dispatcher):
+            dispatcher = resolved.dispatcher
+            if dispatcher.is_compiling and self.callstack.findfirst(dispatcher.py_func) is not None:
+                return types.RecursiveCall(resolved)
+        return resolved
 
     def load_additional_registries(self):
         from numba_cuda_mlir.typing.numpy import registry as npydecl_registry
@@ -1686,6 +1692,13 @@ _LaunchConfigCompileStats = collections.namedtuple(
 class MLIRDispatcherType(types.Dispatcher):
     """The type of MLIR dispatchers"""
 
+    def unify(self, typingctx, other):
+        # Partial inference can revisit the same module attribute while its
+        # dispatcher is compiling. Preserve the recursive call's typing frame.
+        if isinstance(other, types.RecursiveCall) and other.dispatcher_type == self:
+            return other
+        return super().unify(typingctx, other)
+
     @property
     def templates(self):
         """
@@ -1700,11 +1713,31 @@ class MLIRDispatcherType(types.Dispatcher):
 class _CompiledKernelResult(tuple):
     """Keep the compiler's three-value result, with native launch metadata."""
 
-    def __new__(cls, cubin, name, cooperative, array_abi, has_runtime_sized_shared_memory):
+    def __new__(
+        cls,
+        cubin,
+        name,
+        cooperative,
+        array_abi,
+        has_runtime_sized_shared_memory,
+        setup_callbacks=(),
+        teardown_callbacks=(),
+    ):
         result = super().__new__(cls, (cubin, name, cooperative))
         result.array_abi = array_abi
         result.has_runtime_sized_shared_memory = has_runtime_sized_shared_memory
+        result.setup_callbacks = setup_callbacks
+        result.teardown_callbacks = teardown_callbacks
         return result
+
+
+@dataclass(eq=False)
+class _DeviceSpecialization:
+    """A device body referenced before its compilation finishes."""
+
+    symbol: str
+    result: object = None
+    failed: bool = False
 
 
 class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
@@ -1739,6 +1772,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         self._launch_config_dispatchers = collections.OrderedDict()
         self._dispatch_tokens = {}
         self._next_dispatch_token = 1
+        self._compilation_generation = 0
         self._launch_config_generation = 0
         self._requires_launch_config = False
         self._literal_arg_positions = frozenset()
@@ -1766,12 +1800,45 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         self._launch_config_cache_misses = collections.Counter()
         self._launch_config_cache_notice_emitted = False
 
-        # Checked by type inferer (numba-cuda's typeinfer.py) to detect self-recursive calls
-        self._is_compiling = False
+        self._compiling_specializations = {}
 
     @property
     def is_compiling(self):
-        return self._is_compiling
+        return bool(self._compiling_specializations)
+
+    def pending_specialization(self, argtypes):
+        return self._compiling_specializations.get(argtypes)
+
+    def _cached_device_specialization(self, argtypes):
+        cached = self.overloads.get(argtypes)
+        if cached is not None:
+            # A callee can finish before the ancestor it calls back into fails.
+            if any(ref.failed for ref, _ in cached.metadata.get("forward_callees", ())):
+                del self.overloads[argtypes]
+                return None
+        return cached
+
+    @contextmanager
+    def _compiling_specialization(self, argtypes, abi_name):
+        from numba_cuda_mlir.tools import generate_mangled_name
+
+        symbol = abi_name or generate_mangled_name(
+            self.py_func.__qualname__,
+            [t for t in argtypes if not isinstance(t, (types.Omitted, types.NoneType))],
+        )
+        with global_compiler_lock:
+            if argtypes in self._compiling_specializations:
+                # Partial inference may revisit a call before its return type is known.
+                raise errors.TypingError("recursive device specialization is still compiling")
+            pending = _DeviceSpecialization(symbol)
+            self._compiling_specializations[argtypes] = pending
+            try:
+                yield pending
+            except BaseException:
+                pending.failed = True
+                raise
+            finally:
+                del self._compiling_specializations[argtypes]
 
     @property
     def _numba_type_(self):
@@ -2971,17 +3038,16 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         sigs_str = "\n".join(f"{sig_args} -> none" for sig_args in tied)
         raise TypeError(f"Ambiguous overloading for {self.py_func!r} {argtypes}:\n{sigs_str}")
 
-    def _propagate_compile_callbacks(self, metadata):
-        self._ensure_dispatcher_state()
-        # Reuse the dispatcher state lock so callback dedup is atomic with
-        # launch-config compile publication.
-        with self._launch_config_lock:
-            for cb in metadata.get("setup_callbacks", []):
-                if cb not in self._module_setup_callbacks:
-                    self._module_setup_callbacks.append(cb)
-            for cb in metadata.get("teardown_callbacks", []):
-                if cb not in self._module_teardown_callbacks:
-                    self._module_teardown_callbacks.append(cb)
+    def _callbacks_for(self, metadata):
+        setup_cbs = list(self._module_setup_callbacks)
+        for cb in metadata.get("setup_callbacks", ()):
+            if cb not in setup_cbs:
+                setup_cbs.append(cb)
+        teardown_cbs = list(self._module_teardown_callbacks)
+        for cb in metadata.get("teardown_callbacks", ()):
+            if cb not in teardown_cbs:
+                teardown_cbs.append(cb)
+        return tuple(setup_cbs), tuple(teardown_cbs)
 
     def _find_launch_config_overload_locked(
         self, argtypes, launch_config_key, *, allow_compatible=False
@@ -3004,10 +3070,8 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 break
         return reusable
 
-    def _make_post_load_hook(self):
+    def _make_post_load_hook(self, setup_cbs, teardown_cbs):
         """Create a callback for C++ to invoke after loading the CUlibrary."""
-        setup_cbs = self._module_setup_callbacks
-        teardown_cbs = self._module_teardown_callbacks
 
         def post_load(lib_handle_int):
             from cuda.bindings.driver import CUlibrary
@@ -3056,9 +3120,11 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
             has_runtime_sized_shared_memory = getattr(
                 result, "has_runtime_sized_shared_memory", False
             )
+            setup_cbs = getattr(result, "setup_callbacks", ())
+            teardown_cbs = getattr(result, "teardown_callbacks", ())
             post_load = (
-                self._make_post_load_hook()
-                if (self._module_setup_callbacks or self._module_teardown_callbacks)
+                self._make_post_load_hook(setup_cbs, teardown_cbs)
+                if (setup_cbs or teardown_cbs)
                 else None
             )
             return (
@@ -3144,12 +3210,15 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 for ty in getattr(getattr(cres, "signature", None), "args", argtypes)
                 for layout in arrays(ty)
             )
+            setup_cbs, teardown_cbs = self._callbacks_for(cres.metadata)
             return _CompiledKernelResult(
                 cres.metadata["cubin"],
                 cres.metadata["func_name"],
                 cres.metadata.get("use_cooperative", False),
                 array_abi,
                 cres.metadata.get("has_runtime_sized_shared_memory", False),
+                setup_callbacks=setup_cbs,
+                teardown_callbacks=teardown_cbs,
             )
 
         if active_launch_config_key is not None:
@@ -3332,7 +3401,6 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                     self._launch_config_cache_misses[(argtypes, active_launch_config_key)] += 1
                     emit_launch_config_cache_notice = not self._launch_config_cache_notice_emitted
                     self._launch_config_cache_notice_emitted = True
-                    self._propagate_compile_callbacks(result.metadata)
                     self._apply_shared_memory_carveout(wrapped)
                     # Preserve both the native dispatcher request types and the
                     # compiler-normalized signature for launch-qualified lookups.
@@ -3357,7 +3425,6 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 warnings.warn(message, NumbaPerformanceWarning, stacklevel=3)
                 trace(message)
         else:
-            self._propagate_compile_callbacks(result.metadata)
             self._apply_shared_memory_carveout(wrapped)
             self.overloads[result.signature.args] = wrapped
 
@@ -3389,8 +3456,9 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
             self.targetoptions["lto"] = output == "ltoir"
 
         # Check in-memory overloads first
-        if argtypes in self.overloads:
-            return self.overloads[argtypes]
+        cached = self._cached_device_specialization(argtypes)
+        if cached is not None:
+            return cached
 
         self._resolve_target_options()
         disk_cache_miss = False
@@ -3415,9 +3483,12 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         if abi_info is not None:
             self.targetoptions["abi_info"] = abi_info
 
-        self._is_compiling = True
         try:
-            with self._compile_profiler():
+            abi_name = (self.targetoptions.get("abi_info") or {}).get("abi_name")
+            with (
+                self._compiling_specialization(argtypes, abi_name) as pending,
+                self._compile_profiler(),
+            ):
                 cres = mlir_compiler.compile_mlir(
                     self.py_func,
                     return_type,
@@ -3425,6 +3496,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                     targetoptions=self.targetoptions,
                 )
                 optimize(cres)
+                pending.result = cres
 
             cres.target_context.insert_user_function(cres.entry_point, cres.fndesc, [cres.library])
         except _RequireLaunchConfig:
@@ -3432,11 +3504,6 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 "whole-function planner requires launch metadata; compile through a "
                 "configured kernel launch"
             ) from None
-        finally:
-            self._is_compiling = False
-
-        # Propagate callbacks discovered during lowering/optimization
-        self._propagate_compile_callbacks(cres.metadata)
 
         # Save to cache
         with _planner_registry._lock:
@@ -3471,17 +3538,20 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
 
         argtypes, return_type = sigutils.normalize_signature(sig)
 
-        if argtypes in self.overloads:
-            cached = self.overloads[argtypes]
-            if abi_name is None or cached.metadata.get("device_callee_abi_name") == abi_name:
-                return cached
+        cached = self._cached_device_specialization(argtypes)
+        if cached is not None and (
+            abi_name is None or cached.metadata.get("device_callee_abi_name") == abi_name
+        ):
+            return cached
 
         self._resolve_target_options()
         self._cache_misses[argtypes] += 1
 
-        self._is_compiling = True
         try:
-            with self._compile_profiler():
+            with (
+                self._compiling_specialization(argtypes, abi_name) as pending,
+                self._compile_profiler(),
+            ):
                 targetoptions = self.targetoptions.copy()
                 if abi_name is not None:
                     abi_info = dict(targetoptions.get("abi_info") or {})
@@ -3494,6 +3564,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                     targetoptions=targetoptions,
                 )
                 cres.metadata["device_callee_abi_name"] = abi_name
+                pending.result = cres
 
             cres.target_context.insert_user_function(cres.entry_point, cres.fndesc, [cres.library])
         except _RequireLaunchConfig:
@@ -3501,34 +3572,38 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 "whole-function planner requires launch metadata; device-function "
                 "compilation has no configured kernel launch"
             ) from None
-        finally:
-            self._is_compiling = False
-
-        for cb in cres.metadata.get("setup_callbacks", []):
-            if cb not in self._module_setup_callbacks:
-                self._module_setup_callbacks.append(cb)
-        for cb in cres.metadata.get("teardown_callbacks", []):
-            if cb not in self._module_teardown_callbacks:
-                self._module_teardown_callbacks.append(cb)
 
         wrapped = CompileResult(cres)
         self.overloads[argtypes] = wrapped
         return wrapped
 
-    def _compile_as_device_callee(self, sig, abi_name=None):
-        """Compile this dispatcher through the lightweight device-callee path."""
+    def compile_for_call(self, sig):
+        """Compile a reusable typed MLIR entry without finalizing device code.
+
+        The result exposes signature and metadata. metadata["mlir_entry"] retains
+        the source unit and supplies the authoritative native ABI symbol and type.
+        """
+        from numba_cuda_mlir.tools import get_dispatcher_symbol
+
         opts = self.targetoptions.copy()
         opts["device"] = True
         opts["lto"] = False
         if self.targetoptions.get("device", False):
             self.targetoptions.update(opts)
-            return self._compile_device_callee(sig, abi_name=abi_name)
+            dispatcher = self
+        else:
+            if (
+                not hasattr(self, "_device_dispatcher")
+                or self._device_dispatcher.targetoptions != opts
+            ):
+                self._device_dispatcher = MLIRDispatcher(self.py_func, targetoptions=opts)
+            dispatcher = self._device_dispatcher
 
-        if not hasattr(self, "_device_dispatcher") or self._device_dispatcher.targetoptions != opts:
-            self._device_dispatcher = MLIRDispatcher(self.py_func, targetoptions=opts)
-        cres = self._device_dispatcher._compile_device_callee(sig, abi_name=abi_name)
         argtypes, _ = sigutils.normalize_signature(sig)
-        if argtypes not in self.overloads:
+        cres = dispatcher._compile_device_callee(
+            sig, abi_name=get_dispatcher_symbol(dispatcher, argtypes)
+        )
+        if dispatcher is not self and argtypes not in self.overloads:
             self.overloads[argtypes] = cres
         return cres
 
@@ -3702,7 +3777,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         pysig, args = self._compiler.fold_argument_types(args, kws)
         kws = {}
         if self._can_compile:
-            self._compile_as_device_callee(tuple(args))
+            self.compile_for_call(tuple(args))
         func_name = self.py_func.__name__
         name = "CallTemplate({0})".format(func_name)
         call_template = typing.make_concrete_template(
@@ -3741,6 +3816,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         # CUDA cleanup crashes without allowing unbounded growth.
         with self._launch_config_lock:
             self._retain_old_dispatcher(self._c)
+            self._compilation_generation += 1
             self._launch_config_generation += 1
             self._launch_config_overloads.clear()
             # Retained launchers can still hold kernels keyed by old tokens.
@@ -3757,6 +3833,8 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 event.set()
             self._launch_config_cache_notice_emitted = False
             self._c = self._new_kernel_dispatcher()
+        if hasattr(self, "_device_dispatcher"):
+            self._device_dispatcher.recompile()
 
 
 target_registry["numba_cuda_mlir"] = MLIR

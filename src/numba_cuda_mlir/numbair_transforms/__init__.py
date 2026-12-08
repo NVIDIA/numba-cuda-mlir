@@ -15,6 +15,7 @@ from numba_cuda_mlir.numba_cuda.core.untyped_passes import (
 from numba_cuda_mlir.numba_cuda.core import untyped_passes as untyped_passes_module
 from numba_cuda_mlir.numba_cuda.core.typed_passes import PartialTypeInference
 from numba_cuda_mlir.numba_cuda.core import ir
+from numba_cuda_mlir.numba_cuda.core.ir_utils import guard, resolve_func_from_module
 from numba_cuda_mlir.numba_cuda.misc.special import literal_unroll
 from numba_cuda_mlir._whole_function_planners import _planner_registry
 
@@ -97,28 +98,69 @@ class NumbaCudaMlirIterLoopCanonicalization(IterLoopCanonicalization):
 
 @register_pass(mutates_CFG=True, analysis_only=False)
 class NumbaCudaMlirInlineInlinables(InlineInlinables):
-    """InlineInlinables that skips self-recursive functions to avoid infinite inlining."""
+    """Respect frontend-inline eligibility and avoid expanding recursive call cycles."""
 
     _name = "numba_cuda_mlir_inline_inlinables"
 
     def _do_work(self, state, work_list, block, i, expr, inline_worker):
         try:
             to_inline = state.func_ir.get_definition(expr.func)
-            val = getattr(to_inline, "value", None)
-            if val and hasattr(val, "py_func") and self._is_self_recursive(val.py_func):
+            callee = (
+                guard(resolve_func_from_module, state.func_ir, to_inline)
+                if getattr(to_inline, "op", None) == "getattr"
+                else getattr(to_inline, "value", None)
+            )
+            if not getattr(callee, "_inline_before_typing", True):
+                # Untyped inlining would erase the host callee's argument/return
+                # conversions (e.g. int64 to an annotated int32 parameter).
+                # Typed lowering must emit that boundary before MLIR inlining.
                 return False
+            if getattr(callee, "py_func", None) and callee.targetoptions.get("inline") != "never":
+                if self._is_recursive(callee.py_func):
+                    return False
         except Exception:
             pass
         return super()._do_work(state, work_list, block, i, expr, inline_worker)
 
     @staticmethod
-    def _is_self_recursive(pyfunc):
-        """Check if a function's bytecode references its own name."""
+    def _is_recursive(root):
+        """Follow dispatcher references through globals, closures and module attributes."""
         import dis
+        import types
 
-        for instr in dis.get_instructions(pyfunc):
-            if instr.opname in ("LOAD_GLOBAL", "LOAD_DEREF") and instr.argval == pyfunc.__name__:
-                return True
+        visited = set()
+        todo = [root]
+        while todo:
+            function = todo.pop()
+            if function in visited:
+                continue
+            visited.add(function)
+            cells = dict(zip(function.__code__.co_freevars, function.__closure__ or ()))
+            value = None
+            for instruction in dis.get_instructions(function):
+                name = instruction.argval
+                if instruction.opname in ("LOAD_GLOBAL", "LOAD_DEREF"):
+                    # Eager decoration can run before the recursive name is bound.
+                    if function is root and name == root.__name__:
+                        return True
+                    if instruction.opname == "LOAD_GLOBAL":
+                        value = function.__globals__.get(name)
+                    else:
+                        try:
+                            value = cells[name].cell_contents
+                        except (KeyError, ValueError):
+                            value = None
+                elif instruction.opname in ("LOAD_ATTR", "LOAD_METHOD") and isinstance(
+                    value, types.ModuleType
+                ):
+                    value = vars(value).get(name)
+                else:
+                    value = None
+                callee = getattr(value, "py_func", None)
+                if callee is root:
+                    return True
+                if isinstance(callee, types.FunctionType) and callee not in visited:
+                    todo.append(callee)
         return False
 
 

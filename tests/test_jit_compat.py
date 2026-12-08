@@ -160,21 +160,53 @@ def test_dispatcher_resource_methods(method, min_val):
 
 
 def test_compile_device():
-    """Test compile_device and internal callee compilation work."""
+    """A precompiled device specialization can be consumed by a kernel."""
 
-    @cuda.jit(device=True)
+    @cuda.jit(device=True, inline="never")
     def device_func(x):
         return x * 2
 
-    result = device_func.compile_device((types.int32,))
-    assert result is not None
+    device_func.compile_device((types.int32,))
 
-    @cuda.jit(device=True)
-    def callee_func(x):
+    @cuda.jit
+    def kernel(values, out):
+        i = cuda.grid(1)
+        out[i] = device_func(values[i])
+
+    values = np.arange(8, dtype=np.int32)
+    out = np.empty(values.size, dtype=np.int64)
+    kernel[1, values.size](values, out)
+    np.testing.assert_array_equal(out, values * 2)
+
+
+def test_compile_for_call_reuses_specialization_across_consumers():
+    """Callee compilation retains a source specialization for multiple kernels."""
+
+    @cuda.jit(device=True, inline="never")
+    def device_func(x):
         return x * 2
 
-    callee_result = callee_func._compile_as_device_callee((types.int32,))
-    assert callee_result.metadata.get("cubin") is None
+    argtypes = (types.int32,)
+    result = device_func.compile_for_call(argtypes)
+    # Callee compilation must not eagerly finalize native device code.
+    assert result.metadata.get("cubin") is None
+
+    @cuda.jit
+    def first(values, out):
+        i = cuda.grid(1)
+        out[i] = device_func(values[i])
+
+    @cuda.jit
+    def second(values, out):
+        i = cuda.grid(1)
+        out[i] = device_func(values[i]) + 1
+
+    values = np.arange(8, dtype=np.int32)
+    out = np.empty(values.size, dtype=np.int64)
+    first[1, values.size](values, out)
+    np.testing.assert_array_equal(out, values * 2)
+    second[1, values.size](values, out)
+    np.testing.assert_array_equal(out, values * 2 + 1)
 
 
 # --- Operator is/is_not Lowering ---

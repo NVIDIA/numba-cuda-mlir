@@ -44,8 +44,6 @@ from numba_cuda_mlir.lowering_utilities import (
     IterResult,
     get_or_insert_function,
     user_signature_to_external_abi_signature,
-    lookup_callee_in_module,
-    get_func_type,
     get_type_size_bytes,
     get_type_storage_layout,
     get_conversion_signedness,
@@ -54,9 +52,13 @@ from numba_cuda_mlir.lowering_utilities import (
     memref_descriptor_type,
     storage_itemsize_bytes,
 )
+from numba_cuda_mlir.lowering_utilities.module_assembly import (
+    CalleeRef,
+    FunctionRef,
+    ModuleAssembly,
+)
 from numba_cuda_mlir.compiler import (
     ExternFunction,
-    ExternMLIRLibrary,
     ExternMLIRLibraryFunction,
 )
 
@@ -151,8 +153,8 @@ class MLIRLower(object):
         self._line_only = self.targetoptions.get("lineinfo", False)
         link_files = self._initialize_target_and_linker()
 
-        self._seen_mlir_libraries = set()
-        self._cloned_device_funcs: set[str] = set()
+        self._callee_needs_nrt = False
+        self._recorded_compiled_units = {}
         self._constant_array_globals = {}
         self._linked_external_items = set()
         self._linked_external_link_items = []
@@ -264,6 +266,77 @@ class MLIRLower(object):
     def _record_ltoirs_from_linker(self, linker):
         self._linked_ltoirs.extend(linker._ltoirs.values())
 
+    def declare_callee(self, callee, signature) -> CalleeRef:
+        """Return the typed symbol for a call in the current module."""
+        if isinstance(callee, types.RecursiveCall):
+            dispatcher = callee.dispatcher_type.dispatcher
+            pending = dispatcher.pending_specialization(signature.args)
+            if pending is not None:
+                return self.declare_forward_callee(pending, signature)
+            callee = self._resolve_device_dispatcher(dispatcher)
+            signature = signature.args
+        return self.declare_compiled_function(callee.compile_for_call(signature))
+
+    def declare_forward_callee(self, pending, signature):
+        """Declare a recursive edge while its destination body is still compiling."""
+        if pending.symbol == self.mlir_funcOp.name.value:
+            return CalleeRef(pending.symbol, self.mlir_funcOp.function_type.value)
+        function_type = self.get_function_type(signature.args, signature.return_type)
+        scope = self._mlir_gpu_module or self.mlir_module.operation
+        get_or_insert_function(pending.symbol, function_type, scope)
+        self.metadata.setdefault("forward_callees", set()).add((pending, signature.return_type))
+        return CalleeRef(pending.symbol, function_type)
+
+    def declare_compiled_function(self, cres) -> FunctionRef:
+        """Record callee requirements and declare its typed MLIR entry point."""
+        metadata = cres.metadata
+        entry = metadata["mlir_entry"]
+        unit = entry.unit
+        if id(unit) not in self._recorded_compiled_units:
+            self._recorded_compiled_units[id(unit)] = unit
+            self._callee_needs_nrt |= metadata.get("needs_nrt", False)
+            for pending, return_type in metadata.get("forward_callees", ()):
+                # Host assembles outstanding bodies when building its executable.
+                # A CUDA caller imports them directly into its GPU module.
+                if self._mlir_gpu_module is None:
+                    self.metadata.setdefault("forward_callees", set()).add((pending, return_type))
+                elif pending.symbol == self.mlir_funcOp.name.value:
+                    if return_type != self.fndesc.restype:
+                        raise errors.TypingError(
+                            "recursive device call has inconsistent return type"
+                        )
+                elif pending.result is not None:
+                    self.declare_compiled_function(pending.result)
+                else:
+                    self.metadata.setdefault("forward_callees", set()).add((pending, return_type))
+            if self._mlir_gpu_module is not None:
+                if metadata.get("has_runtime_sized_shared_memory", False):
+                    self.metadata["has_runtime_sized_shared_memory"] = True
+                if metadata.get("use_cooperative", False):
+                    self.metadata["use_cooperative"] = True
+                for link_item in metadata.get("linked_external_link_items", ()):
+                    self.link_external_item(link_item)
+                if callee_linker := metadata.get("linker"):
+                    self._record_ltoirs_from_linker(callee_linker)
+                for key, callbacks in (
+                    ("setup_callbacks", self._setup_callbacks),
+                    ("teardown_callbacks", self._teardown_callbacks),
+                ):
+                    for callback in metadata.get(key, ()):
+                        if callback not in callbacks:
+                            callbacks.append(callback)
+        return self.module_assembly.declare(unit, entry.symbol)
+
+    def get_function_name(self):
+        """Select the dispatcher's ABI name or the standalone compilation name."""
+        abi_info = self.targetoptions.get("abi_info") or {}
+        if abi_name := abi_info.get("abi_name"):
+            return abi_name
+        return generate_mangled_name(
+            self.fndesc.qualname,
+            [argtype for argtype in self.fndesc.argtypes if not _is_omitted_arg(argtype)],
+        )
+
     def _collect_poly_dbg_types(self):
         """Scan function body to collect polymorphic debug types."""
         poly_map = {}
@@ -351,12 +424,26 @@ class MLIRLower(object):
             with numba_cuda_mlir_context.get_context(), self.mlir_loc:
                 self._mlir_module = ir.Module.create()
                 self.setup_func_op()
+                target = (
+                    self.mlir_module.body
+                    if self._mlir_gpu_module is None
+                    else self._mlir_gpu_module.regions[0].blocks[0]
+                )
+                self.module_assembly = ModuleAssembly(
+                    self.mlir_module, target, private=self._mlir_gpu_module is None
+                )
                 self.lower_function_body()
                 self.lower_capi_thunks()
+                self.metadata["mlir_unit"] = self.module_assembly.finish()
                 needs_nrt = self._function_needs_nrt()
                 if needs_nrt:
                     self._emit_nrt_function_bodies()
                 self._materialize_deferred_dbg_declare_attrs()
+                self.metadata["mlir_entry"] = FunctionRef(
+                    ir.StringAttr(self.mlir_funcOp.attributes["sym_name"]).value,
+                    self.mlir_funcOp.function_type.value,
+                    self.metadata["mlir_unit"],
+                )
                 assert self.metadata
                 self.metadata["mlir_module"] = self.mlir_module
                 self.metadata["_mlir_has_debug_info"] = self._di_subprogram is not None
@@ -497,8 +584,10 @@ extern "C" __global__ void
             )
 
     def _function_needs_nrt(self):
-        """Check whether any variable in the function uses an NRT-managed type."""
-        return any(self.nrt.type_has_nrt_meminfo(typ) for typ in self.fndesc.typemap.values())
+        """Include NRT requirements inherited from compiled callees."""
+        return self._callee_needs_nrt or any(
+            self.nrt.type_has_nrt_meminfo(typ) for typ in self.fndesc.typemap.values()
+        )
 
     def _emit_nrt_function_bodies(self):
         """Emit NRT device function bodies directly into the GPU module.
@@ -511,9 +600,31 @@ extern "C" __global__ void
         Stats instrumentation is always emitted; the runtime check via
         TheMSys (NULL when stats are disabled) gates actual collection.
         """
+        body = self.mlir_gpu_module.regions[0].blocks[0]
+        existing = {op.operation for op in body}
         emit_nrt_functions(
             self.mlir_gpu_module,
             stats_enabled=True,
+        )
+        generated_symbols = [
+            ir.StringAttr(op.attributes["sym_name"]).value
+            for op in body
+            if op.operation not in existing and "sym_name" in op.attributes
+        ]
+        self.metadata["mlir_unit"].record_generated_symbols(
+            generated_symbols, origin=emit_nrt_functions
+        )
+
+    def get_function_type(self, args, return_type):
+        inputs = [
+            self.get_argument_type(leaf)
+            for arg in args
+            if not _is_omitted_arg(arg)
+            for leaf in self._flatten_type(arg)
+        ]
+        results = [self.get_return_type(leaf) for leaf in self._flatten_type(return_type)]
+        return ir.FunctionType.get(
+            inputs, [ty for ty in results if not isinstance(ty, ir.NoneType)]
         )
 
     def setup_func_op(self):
@@ -540,35 +651,10 @@ extern "C" __global__ void
             )
             targets = ir.ArrayAttr.get([ir.Attribute.parse(target_attr)])
             self._mlir_gpu_module = gpu.GPUModuleOp(targets=targets, sym_name=get_gpu_module_name())
-            self._mlir_gpu_module.attributes["numba_cuda_mlir.link_target"] = ir.UnitAttr.get()
 
         with ir.InsertionPoint(self.mlir_gpu_module.bodyRegion.blocks.append()):
-            # arguments with default values are represented as Omitted type in Numba,
-            # these arguments are ignored when construct the MLIR function signatures
-            # ommited arguments will be initialized at the beginning of the MLIR function.
-            #
-            # Note: this approach is different from clang and other compilers, which
-            # embedded default values at function callsite instead of initializing them
-            # at the beginning of the callee function. The reason is simply because this
-            # lowering class does not have a global view of the invoked user-defined function
-            # due to the nature of jit compilation.
-            non_omitted_argtypes = [
-                argty for argty in self.fndesc.argtypes if not _is_omitted_arg(argty)
-            ]
-            # Flatten tuple types for MLIR function signature
-            flat_argtypes = []
-            for argty in non_omitted_argtypes:
-                flat_argtypes.extend(self._flatten_type(argty))
-            argtypes = [self.get_argument_type(argtype) for argtype in flat_argtypes]
-            flat_restypes = self._flatten_type(self.fndesc.restype)
-            restypes = [self.get_return_type(rt) for rt in flat_restypes]
-            # Opaque types (DType, Function, Module, ...) lower to MLIR NoneType
-            # and have no runtime representation, so the function returns void.
-            restypes = [rt for rt in restypes if not isinstance(rt, ir.NoneType)]
-            if not restypes:
-                mlir_funcOp_type = ir.FunctionType.get(argtypes, [])
-            else:
-                mlir_funcOp_type = ir.FunctionType.get(argtypes, restypes)
+            mlir_funcOp_type = self.get_function_type(self.fndesc.argtypes, self.fndesc.restype)
+            restypes = mlir_funcOp_type.results
 
             # A function is a kernel when device=True is not set AND it returns
             # void.  Non-void functions are always device functions (kernels
@@ -585,14 +671,7 @@ extern "C" __global__ void
                 )
             kernel = not self.targetoptions.get("device", False) and not restypes
 
-            abi_info = self.targetoptions.get("abi_info") or {}
-            if abi_name := abi_info.get("abi_name"):
-                sym_name = abi_name
-            else:
-                sym_name = generate_mangled_name(
-                    self.fndesc.qualname,
-                    [argtype for argtype in self.fndesc.argtypes if not _is_omitted_arg(argtype)],
-                )
+            sym_name = self.get_function_name()
 
             if kernel:
                 self.mlir_funcOp = gpu.GPUFuncOp(
@@ -1745,125 +1824,58 @@ extern "C" __global__ void
         call_argtypes = tuple(argty for argty in folded_argtypes if not _is_omitted_arg(argty))
         return tuple(folded_argtypes), call_vars, call_argtypes
 
-    def build_user_defined_function_call(
-        self,
-        target: numba_ir.Var,
-        fn: dispatcher._DispatcherBase,
-        args: list[numba_ir.Var],
-        kws: list[tuple[str, numba_ir.Var]] | None = None,
-    ):
-        if kws is None:
-            kws = []
-
+    @staticmethod
+    def _resolve_device_dispatcher(fn):
+        """Reuse one device dispatcher for direct and overloaded call lowering."""
         from numba_cuda_mlir.descriptor import MLIRDispatcher
 
-        # Numba CPU @jit dispatchers (e.g. xoroshiro128p random functions) can appear
-        # as device function calls inside CUDA kernels. Re-wrap through
-        # numba_cuda_mlir's pipeline so we get a proper MLIR compile result.
+        # CPU dispatchers must be rewrapped through the MLIR pipeline.
         if not isinstance(fn, MLIRDispatcher):
             from numba_cuda_mlir import cuda
 
             if not hasattr(fn, "_numba_cuda_mlir_device_dispatcher"):
                 fn._numba_cuda_mlir_device_dispatcher = cuda.jit(device=True)(fn.py_func)
-            fn = fn._numba_cuda_mlir_device_dispatcher
-        elif not fn.targetoptions.get("device", False):
-            # Ensure non-device dispatchers are recompiled as device functions.
+            return fn._numba_cuda_mlir_device_dispatcher
+        if not fn.targetoptions.get("device", False):
             if not hasattr(fn, "_device_dispatcher"):
                 opts = fn.targetoptions.copy()
                 opts["device"] = True
                 fn._device_dispatcher = MLIRDispatcher(fn.py_func, targetoptions=opts)
-            fn = fn._device_dispatcher
+            return fn._device_dispatcher
+        return fn
 
-        folded_argtypes, call_vars, call_argtypes = self._fold_dispatcher_call_args(fn, args, kws)
-        func_name = generate_mangled_name(f"{fn.py_func.__qualname__}_{id(fn)}", call_argtypes)
-        cres = fn._compile_as_device_callee(folded_argtypes, abi_name=func_name)
-        if cres.metadata.get("has_runtime_sized_shared_memory", False):
-            self.metadata["has_runtime_sized_shared_memory"] = True
-
-        if callee_linker := cres.metadata.get("linker"):
-            self._record_ltoirs_from_linker(callee_linker)
-
-        module: ir.Module = ir.Module.parse(get_mlir_module_str(cres.metadata))
-        gpu_module: gpu.GPUModuleOp = list(module.body)[0]
-        gpu_module_ops = list(gpu_module.regions[0].blocks[0].operations)
-        linkable_ops = [
-            op
-            for op in gpu_module_ops
-            if isinstance(op, (gpu.GPUFuncOp, func.FuncOp, llvm.GlobalOp))
-        ]
-        assert self.mlir_gpu_module
-        insertion_block: ir.Block = self.mlir_gpu_module.regions[0].blocks[0]
-
-        # Collect names already in the target block (from prior compilations
-        # or from _get_or_create_error_global).
-        from numba_cuda_mlir.lowering_utilities.link import _get_op_sym_name
-
-        existing_names = set(self._cloned_device_funcs)
-        for existing_op in insertion_block:
-            if n := _get_op_sym_name(existing_op):
-                existing_names.add(n)
-
-        callee: gpu.GPUFuncOp | None = None
-        with ir.InsertionPoint(insertion_block):
-            for op in linkable_ops:
-                sym_name = _get_op_sym_name(op)
-                if isinstance(op, (gpu.GPUFuncOp, func.FuncOp)):
-                    if op.name.value == func_name:
-                        callee = op
-                if sym_name and sym_name not in existing_names:
-                    insertion_block.append(op.clone())
-                    existing_names.add(sym_name)
-                    self._cloned_device_funcs.add(sym_name)
-
-        assert callee, f"Could not find callee function {func_name} in the module."
-
-        callee_function_type = callee.function_type.value.results
-        call_results = self._call_results_tuple(
-            func.call(
-                result=callee_function_type,
-                callee=callee.name.value,
-                operands_=self._call_operands_from_vars(call_vars, expected_types=call_argtypes),
-            )
+    def _compile_and_declare_device_callee(self, fn, args, kws, signature=None):
+        if isinstance(fn, types.RecursiveCall):
+            dispatcher = fn.dispatcher_type.dispatcher
+        else:
+            fn = self._resolve_device_dispatcher(fn)
+            dispatcher = fn
+        folded_args, call_vars, call_argtypes = self._fold_dispatcher_call_args(
+            dispatcher, args, kws
         )
-
-        target_type = self.get_numba_type(target.name)
-        if len(callee_function_type) == 0:
-            return ir.NoneType.get()
-        raw_result = (
-            self._unflatten_abi_value(target_type, iter(call_results))
-            if isinstance(target_type, types.BaseTuple) and len(callee_function_type) > 1
-            else call_results[0]
-            if len(callee_function_type) == 1
-            else tuple(call_results)
+        callee = self.declare_callee(
+            fn, signature.replace(args=folded_args) if signature else folded_args
         )
-        return self.from_return(target_type, raw_result)
+        return callee, call_vars, call_argtypes
 
-    def build_recursive_call(
+    def build_user_defined_function_call(
         self,
         target: numba_ir.Var,
-        fn_type: types.RecursiveCall,
+        fn: dispatcher._DispatcherBase | types.RecursiveCall,
         args: list[numba_ir.Var],
         kws: list[tuple[str, numba_ir.Var]] | None = None,
+        signature=None,
     ):
-        """Emit a call to the recursive specialization selected by typing."""
-        if kws is None:
-            kws = []
-        dispatcher = fn_type.dispatcher_type.dispatcher
-        argtypes, _, _ = self._fold_dispatcher_call_args(dispatcher, args, kws)
-        if argtypes != self.fndesc.argtypes:
-            # A literal entry argument can become runtime-valued on recursion,
-            # e.g. fib(10) calls fib(n - 1). Do not recurse into the literal body.
-            return self.build_user_defined_function_call(target, dispatcher, args, kws)
-        assert self.mlir_funcOp is not None
-        callee_function_type = self.mlir_funcOp.function_type.value.results
-        callee_name = self.mlir_funcOp.name.value
-        call_results = self._call_results_tuple(
-            func.call(
-                result=callee_function_type,
-                callee=callee_name,
-                operands_=self._call_operands_from_vars(args, kws),
-            )
+        callee, call_vars, call_argtypes = self._compile_and_declare_device_callee(
+            fn, args, kws, signature
         )
+        callee_function_type = callee.function_type.results
+        operands = self._call_operands_from_vars(call_vars, expected_types=call_argtypes)
+        call = func.CallOp(callee_function_type, callee.symbol, operands)
+        if not isinstance(callee, FunctionRef):
+            call.attributes["no_inline"] = ir.UnitAttr.get()
+        call_results = tuple(call.results)
+
         target_type = self.get_numba_type(target.name)
         if len(callee_function_type) == 0:
             return ir.NoneType.get()
@@ -1972,46 +1984,14 @@ extern "C" __global__ void
         kws: list[tuple[str, numba_ir.Var]] | None = None,
     ):
         """
-        Lower a call to an overloaded function by compiling its implementation
-        to MLIR, linking the result, and emitting a func.call.
+        Lower an overloaded implementation to a typed declaration and call.
         """
         if kws is None:
             kws = []
-        from numba_cuda_mlir import cuda
-        from numba_cuda_mlir.lowering_utilities import link
-
-        py_func = overload_disp.py_func
-        cuda_func = cuda.jit(device=True)(py_func)
-        folded_argtypes, call_vars, call_argtypes = self._fold_dispatcher_call_args(
-            cuda_func, args, kws
+        callee, call_vars, call_argtypes = self._compile_and_declare_device_callee(
+            overload_disp, args, kws
         )
-        unique_qualname = f"{py_func.__qualname__}_{id(overload_disp)}"
-        func_name = generate_mangled_name(unique_qualname, call_argtypes)
-        cres = cuda_func.compile(folded_argtypes, abi_info={"abi_name": func_name})
-        if cres.metadata.get("has_runtime_sized_shared_memory", False):
-            self.metadata["has_runtime_sized_shared_memory"] = True
-
-        if callee_linker := cres.metadata.get("linker"):
-            self._record_ltoirs_from_linker(callee_linker)
-
-        link.link_inplace(self.mlir_module, get_mlir_module_str(cres.metadata))
-
-        name_attr = ir.StringAttr.get(func_name)
-        body = self.mlir_gpu_module.regions[0].blocks[0]
-        callee = next(
-            (
-                op
-                for op in body
-                if isinstance(op, (func.FuncOp, gpu.GPUFuncOp)) and op.name == name_attr
-            ),
-            None,
-        )
-        if callee is None:
-            raise InternalCompilerError(
-                f"Could not find function {func_name} after linking overload MLIR."
-            )
-
-        callee_type = get_func_type(callee)
+        callee_type = callee.function_type
         # Tuple-typed arguments -- including the ``*args`` bundle, which
         # ``fold_arguments`` hands over as a plain tuple of Vars -- expand to one
         # operand per leaf. Flatten by *type* so leaves with no ABI slot
@@ -2023,13 +2003,13 @@ extern "C" __global__ void
             flat_values.extend(self._flatten_abi_operands(argty, value))
         if len(flat_values) != len(callee_type.inputs):
             raise InternalCompilerError(
-                f"Overload call to {func_name} produced {len(flat_values)} operands for a "
+                f"Overload call to {callee.symbol} produced {len(flat_values)} operands for a "
                 f"callee with {len(callee_type.inputs)} inputs."
             )
         call_args = [convert(val, ty) for val, ty in zip(flat_values, callee_type.inputs)]
         call_result = func.call(
             result=callee_type.results,
-            callee=callee.name.value,
+            callee=callee.symbol,
             operands_=call_args,
         )
 
@@ -2195,30 +2175,13 @@ extern "C" __global__ void
             return id(link_item)
         return link_item
 
-    def _link_external_mlir_library(self, other: ExternMLIRLibrary):
-        trace("linking %s", other)
-        from numba_cuda_mlir.lowering_utilities import link
-
-        if other in self._seen_mlir_libraries:
-            trace("already seen %s, skipping", other)
-            return
-        self._seen_mlir_libraries.add(other)
-        link.link_inplace(self.mlir_module, other.source)
-
     def lower_call_external_mlir_library_function(
         self, target, fn: ExternMLIRLibraryFunction, args, kws
     ):
         trace("lowering call to external MLIR library function %s", fn.name)
-        self._link_external_mlir_library(fn.library)
-        func_ty = to_mlir_type(fn.sig)
-        callee = lookup_callee_in_module(fn.name, func_ty, self.mlir_gpu_module)
-        if callee is None:
-            logging.error(fn.library.source)
-            raise RuntimeError(
-                f"Could not find function {fn.name} in MLIR module."
-                f" Expected to find function after linking in {fn}."
-            )
-        callee_type = get_func_type(callee)
+        unit = self.module_assembly.add_library(fn.library)
+        callee = self.module_assembly.declare(unit, fn.name)
+        callee_type = callee.function_type
         # MLIR integers are signless; retain source Numba types for conversion.
         args = [
             convert(
@@ -2231,7 +2194,7 @@ extern "C" __global__ void
         # Use callee's actual type to preserve layout information
         call_result = func.call(
             result=callee_type.results,
-            callee=callee.name.value,
+            callee=callee.symbol,
             operands_=args,
         )
         target_type = self.get_numba_type(target.name)
@@ -2367,7 +2330,9 @@ extern "C" __global__ void
         fn_type = self.get_numba_type(fn.name)
 
         if isinstance(fn_type, types.RecursiveCall):
-            call = self.build_recursive_call(target, fn_type, args, kws)
+            call = self.build_user_defined_function_call(
+                target, fn_type, args, kws, self.fndesc.calltypes[expr]
+            )
             self.store_var(target, call)
             return
 

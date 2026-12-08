@@ -290,6 +290,15 @@ def generate_mangled_name(func_name, argtypes):
     return itanium_mangler.mangle(func_name, normalized_argtypes)
 
 
+def get_dispatcher_symbol(dispatcher, argtypes):
+    """Return the native ABI name for one dispatcher specialization."""
+    generation = getattr(dispatcher, "_compilation_generation", 0)
+    return generate_mangled_name(
+        f"{dispatcher.py_func.__qualname__}_{id(dispatcher)}_g{generation}",
+        argtypes,
+    )
+
+
 def argtype_normalization(argtype):
     """
     Normalize the Numba data type

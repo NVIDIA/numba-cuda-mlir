@@ -321,7 +321,8 @@ def _validate_alignment(alignment: int):
         raise ValueError(f"Alignment must be a multiple of {pointer_size}")
 
 
-def _array_alignment(signature):
+def _array_alignment(signature, default=8):
+    """Alignment the call requested, or *default* when it requested none."""
     for alignment_type in signature.args[2:4]:
         if isinstance(alignment_type, types.NoneType):
             continue
@@ -334,7 +335,7 @@ def _array_alignment(signature):
         if alignment is not None:
             _validate_alignment(alignment)
             return alignment
-    return 8
+    return default
 
 
 shmem_id = 0
@@ -401,7 +402,9 @@ def cuda_static_shared_memory(lower: MLIRLower, signature, static_shape, alignas
 @lower(cuda.shared.array, types.Any, types.Any, types.Any, types.Any)
 def cuda_shared_memory(lower: MLIRLower, signature, args: list[Any]):
     shape_op = args[0]
-    alignas = _array_alignment(signature)
+    # None distinguishes "no alignment requested" from an explicit 8: only a
+    # requested alignment gets an assume_alignment below.
+    alignas = _array_alignment(signature, default=None)
 
     # Wrap single values (int or ir.Value) in a tuple for 1D arrays
     if isinstance(shape_op, (ir.Value, int)):
@@ -424,28 +427,33 @@ def cuda_shared_memory(lower: MLIRLower, signature, args: list[Any]):
 
     is_dynamic_shared_shape = len(static_shape) == 1 and static_shape[0] == 0
     if all([x is not None for x in static_shape]) and not is_dynamic_shared_shape:
-        return cuda_static_shared_memory(lower, signature, static_shape, alignas)
+        return cuda_static_shared_memory(lower, signature, static_shape, alignas or 8)
 
-    shape = coerce_to_shape_tuple(shape_op)
+    shape_type = signature.args[0]
+    dim_types = shape_type if isinstance(shape_type, types.BaseTuple) else (shape_type,)
+    shape = tuple(
+        index_of(lower.lower_cast(dim_type, types.int64, dim))
+        for dim, dim_type in zip(shape_op, dim_types, strict=True)
+    )
 
     from numba_cuda_mlir.array_storage import ArrayStorageLayout
     from numba_cuda_mlir.lowering_utilities import byte_array_view
 
     target_type = signature.return_type
     layout = ArrayStorageLayout(target_type)
+    alignment = max(alignas or 1, layout.alignment)
     mspace = lower._get_shared_address_space()
     if layout.byte_addressed:
         backing_type = ir.MemRefType.get(
             [ir.ShapedType.get_dynamic_size()], T.i8(), memory_space=mspace
         )
         if is_dynamic_shared_shape:
-            backing = lower._request_dynamic_shared_memory(backing_type)
+            backing = lower._request_dynamic_shared_memory(backing_type, alignment)
             shape = (memref.dim(backing, index_of(0)) // index_of(layout.itemsize),)
         else:
-            count = index_of(layout.itemsize)
-            for dim in shape:
-                count = count * dim
-            backing = lower._request_shared_memory((count,), backing_type)
+            backing = lower._request_runtime_sized_shared_memory(
+                shape, backing_type, alignment, byte_itemsize=layout.itemsize
+            )
         array = byte_array_view(target_type, backing, list(shape))
     else:
         mr_type = ir.MemRefType.get(
@@ -454,12 +462,18 @@ def cuda_shared_memory(lower: MLIRLower, signature, args: list[Any]):
             memory_space=mspace,
         )
         array = (
-            lower._request_dynamic_shared_memory(mr_type)
+            lower._request_dynamic_shared_memory(mr_type, alignment)
             if is_dynamic_shared_shape
-            else lower._request_shared_memory(shape, mr_type)
+            else lower._request_runtime_sized_shared_memory(shape, mr_type, alignment)
         )
-    if alignas != 8:
-        array = memref.assume_alignment(array, alignas)
+    if alignas is not None:
+        # assume_alignment yields a new SSA value; an unused result leaves a
+        # dead op that canonicalization erases, silently dropping the
+        # alignment assumption. Keep the aligned value as the array, and keep
+        # it recognizable as dynamic shared memory.
+        array = memref.assume_alignment(array, alignment)
+        if is_dynamic_shared_shape:
+            lower._dynamic_shared_memory_values.append(array)
     return array
 
 
@@ -1019,6 +1033,13 @@ def register_activemask_lowering():
 register_activemask_lowering()
 
 
+@lower(numba_cuda_mlir.cuda.lanemask_lt)
+def lower_cuda_lanemask_lt(builder: MLIRLower, target, args, kwargs):
+    # %lanemask_lt has one bit set for each lane below the calling thread's: (1 << laneid) - 1.
+    result = nvvm.read_ptx_sreg_lanemask_lt()
+    builder.store_var(target, result)
+
+
 def _get_string_value(value: ir.StringAttr | str) -> str:
     match value:
         case ir.StringAttr() as s:
@@ -1122,7 +1143,7 @@ def inline_ptx_intrinsic(typingctx, ptx_code, *args, **kwargs):
             return types.Tuple(result_types)(ptx_code, *args), _cg_inline_ptx
 
 
-def atomic_binop_for_operator(oper, element_type: ir.Type, signed):
+def atomic_binop_for_operator(oper, element_type: ir.Type, signed: bool):
     match oper:
         case cuda.atomic.add | cuda.atomic.sub:
             match element_type:
@@ -1178,10 +1199,14 @@ generic_rmw = region_op(
 def cuda_atomic_inc_body_builder(value_at_index, argument_value):
     """
     Perform array[idx] = (0 if array[idx] >= value else array[idx] + 1).
+
+    cuda.atomic.inc is typed over unsigned integers only, so the comparison
+    is always unsigned. The comparison dunders on an MLIR value would emit a
+    signed predicate.
     """
     value_type = value_at_index.type
     result = arith.select(
-        value_at_index >= argument_value,
+        arith.cmpi(arith.CmpIPredicate.uge, value_at_index, argument_value),
         int_of(0, value_type),
         value_at_index + 1,
     )
@@ -1191,9 +1216,13 @@ def cuda_atomic_inc_body_builder(value_at_index, argument_value):
 def cuda_atomic_dec_body_builder(value_at_index, argument_value):
     """
     Perform array[idx] = (value if (array[idx] == 0) or (array[idx] > value) else array[idx] - 1).
+
+    cuda.atomic.dec is typed over unsigned integers only, so the comparison
+    is always unsigned. The comparison dunders on an MLIR value would emit a
+    signed predicate.
     """
     result = arith.select(
-        (value_at_index == 0) | (value_at_index > argument_value),
+        (value_at_index == 0) | arith.cmpi(arith.CmpIPredicate.ugt, value_at_index, argument_value),
         argument_value,
         value_at_index - 1,
     )

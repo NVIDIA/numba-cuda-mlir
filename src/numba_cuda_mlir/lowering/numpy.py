@@ -115,9 +115,10 @@ def lower_zero_fill_array_method(builder: MLIRLower, signature, args):
     array_var = args[0]
     array = array_var
     array_type = signature.args[0]
+    layout = ArrayStorageLayout(array_type)
     if array_type.layout in ("C", "F"):
-        dst_ptr = lowering_utilities.memref_data_pointer(array)
-        nbytes = constant(storage_itemsize_bytes(array_type.dtype), T.i64())
+        dst_ptr = lowering_utilities.memref_data_pointer(array, unit_bytes=layout.unit_bytes)
+        nbytes = constant(layout.itemsize, T.i64())
         for dim in range(array.type.rank):
             extent = convert(memref_dialect.dim(array, index_of(dim)), T.i64())
             nbytes = arith.muli(nbytes, extent)
@@ -125,11 +126,13 @@ def lower_zero_fill_array_method(builder: MLIRLower, signature, args):
     else:
 
         def clear_element(indices):
-            ptr = lowering_utilities.memref_to_llvm_ptr(array, indices)
+            ptr = lowering_utilities.memref_to_llvm_ptr(
+                array, indices, unit_bytes=layout.unit_bytes
+            )
             llvm.MemsetOp(
                 ptr,
                 constant(0, T.i8()),
-                constant(storage_itemsize_bytes(array_type.dtype), T.i64()),
+                constant(layout.itemsize, T.i64()),
                 False,
             )
 
@@ -1453,12 +1456,8 @@ def _view_transform_axis(
 ) -> tuple[list[ir.Value], list[ir.Value]]:
     new_sizes = list(sizes)
     new_strides = list(strides)
-    if new_size < old_size:
-        ratio = old_size // new_size
-        new_sizes[axis] = arith.muli(sizes[axis], _idx_c(ratio))
-    else:
-        bytelen = arith.muli(sizes[axis], _idx_c(old_size))
-        new_sizes[axis] = arith.divsi(bytelen, _idx_c(new_size))
+    bytelen = arith.muli(sizes[axis], _idx_c(old_size))
+    new_sizes[axis] = arith.divsi(bytelen, _idx_c(new_size))
     for j in range(len(strides)):
         if j == axis:
             new_strides[j] = _idx_c(new_size // target_unit_bytes)
@@ -1501,8 +1500,9 @@ def lower_array_view_cg(builder, signature, args):
     retyped = builtin.unrealized_conversion_cast([target_mr], [_self])
 
     if old_dtype_bytes == new_dtype_bytes:
-        result = lowering_utilities.convert_array_storage(_self, target_mr)
-        return result
+        return lowering_utilities.convert_array_storage(
+            _self, target_mr, target_ty.dtype, src_dtype=source_ty.dtype
+        )
 
     md = memref_dialect.extract_strided_metadata(_self)
     offset_e = md[1]
@@ -1555,8 +1555,7 @@ def lower_array_view_cg(builder, signature, args):
 
     def _dispatch(axis_idx: int) -> ir.Value:
         if axis_idx < 0:
-            if error_memref is not None:
-                set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
+            set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
             return memref_dialect.reinterpret_cast(
                 target_mr,
                 retyped,
@@ -1622,25 +1621,24 @@ def lower_uni_tuple_getitem(builder, signature, args):
             error_memref = builder._get_or_create_error_global()
             cases = ir.DenseI64ArrayAttr.get(range(len(tup)))
 
-            if error_memref is not None:
-                # The bounds check lives in its own zero-result switch
-                # so that selections with no leaf switches (empty-tuple
-                # elements) are still checked; the leaf switches below
-                # only select.
-                def oob_default(op):
-                    set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[IndexError])
-                    scf.yield_([])
+            # The bounds check lives in its own zero-result switch
+            # so that selections with no leaf switches (empty-tuple
+            # elements) are still checked; the leaf switches below
+            # only select.
+            def oob_default(op):
+                set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[IndexError])
+                scf.yield_([])
 
-                def oob_case(op, case_index, case_value):
-                    scf.yield_([])
+            def oob_case(op, case_index, case_value):
+                scf.yield_([])
 
-                scf.index_switch(
-                    results=[],
-                    arg=index,
-                    cases=cases,
-                    default_body_builder=oob_default,
-                    case_body_builder=oob_case,
-                )
+            scf.index_switch(
+                results=[],
+                arg=index,
+                cases=cases,
+                default_body_builder=oob_default,
+                case_body_builder=oob_case,
+            )
 
             def select(candidates, element_type):
                 # candidates[i] is the value this selection yields when the
@@ -1995,11 +1993,10 @@ def lower_array_tuple_getitem(builder: MLIRLower, signature, args):
                 sizes.append(end - start)
                 strides.append(step or 1)
                 is_scalar.append(False)
-                if error_memref is not None:
-                    is_not_positive = arith.cmpi(arith.CmpIPredicate.sle, strides[-1], zero)
-                    with scf.if_ctx_manager(is_not_positive):
-                        set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
-                        scf.yield_([])
+                is_not_positive = arith.cmpi(arith.CmpIPredicate.sle, strides[-1], zero)
+                with scf.if_ctx_manager(is_not_positive):
+                    set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
+                    scf.yield_([])
             case int() | ir.Value() as value:
                 index_type = tuple_numba_type.types[dim]
                 offsets.append(_normalize_negative_index(array, value, dim, index_type))
@@ -3050,16 +3047,25 @@ def np_divide_scalar_lower(builder, signature, args):
 
     lhs = args[0]
     rhs = args[1]
+    lhs_type = signature.args[0]
+    rhs_type = signature.args[1]
     target_type = signature.return_type
 
     if isinstance(target_type, types.Float):
         # Convert operands to the target type so mixed-type calls like
         # ``np.divide(float64, int64)`` provide float operands as required by
-        # ``arith.divf``.
+        # ``arith.divf``. MLIR integers are signless, so the conversion has to
+        # be told which it is; its default is sign extension.
         target_mlir_type = builder.get_mlir_type(target_type)
-        lhs = convert(lhs, target_mlir_type)
-        rhs = convert(rhs, target_mlir_type)
+        lhs = convert(
+            lhs, target_mlir_type, signed=get_conversion_signedness(lhs_type, target_type)
+        )
+        rhs = convert(
+            rhs, target_mlir_type, signed=get_conversion_signedness(rhs_type, target_type)
+        )
         result = arith.divf(lhs, rhs)
+    elif isinstance(target_type, types.Integer) and not target_type.signed:
+        result = arith.divui(lhs, rhs)
     else:
         result = arith.divsi(lhs, rhs)
 
@@ -3086,12 +3092,14 @@ def np_absolute_scalar_lower(builder, signature, args):
     """Lower np.absolute for scalars"""
     assert len(args) == 1, "np.absolute expects 1 argument"
     value = args[0]
-    result = (
-        math_dialect.absf(value)
-        if isinstance(signature.args[0], types.Float)
-        else math_dialect.absi(value)
-    )
-    return result
+    value_type = signature.args[0]
+    if isinstance(value_type, types.Float):
+        return math_dialect.absf(value)
+    if isinstance(value_type, types.Integer) and not value_type.signed:
+        # Already non-negative. math.absi would read the operand as signed and
+        # negate everything above the sign boundary.
+        return value
+    return math_dialect.absi(value)
 
 
 @lower(np.absolute, types.Array)
@@ -5732,10 +5740,10 @@ def _intrinsic_axis(builder, arg, rank):
         axis,
     )
     invalid = arith.cmpi(arith.CmpIPredicate.uge, axis, index_of(rank))
-    if error_memref := builder._get_or_create_error_global():
-        with scf.if_ctx_manager(invalid):
-            set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
-            scf.yield_([])
+    error_memref = builder._get_or_create_error_global()
+    with scf.if_ctx_manager(invalid):
+        set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
+        scf.yield_([])
     return axis
 
 
@@ -5782,16 +5790,16 @@ def _intrinsic_concat(builder, signature, arrays, axis):
             total = arith.addi(total, member[dim])
         is_axis = arith.cmpi(arith.CmpIPredicate.eq, axis, index_of(dim))
         shape.append(arith.select(is_axis, total, sizes[0][dim]))
-        if error_memref := builder._get_or_create_error_global():
-            for member in sizes[1:]:
-                mismatch = arith.cmpi(arith.CmpIPredicate.ne, member[dim], sizes[0][dim])
-                invalid = arith.andi(
-                    mismatch,
-                    arith.xori(is_axis, arith.constant(result=T.bool(), value=1)),
-                )
-                with scf.if_ctx_manager(invalid):
-                    set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
-                    scf.yield_([])
+        error_memref = builder._get_or_create_error_global()
+        for member in sizes[1:]:
+            mismatch = arith.cmpi(arith.CmpIPredicate.ne, member[dim], sizes[0][dim])
+            invalid = arith.andi(
+                mismatch,
+                arith.xori(is_axis, arith.constant(result=T.bool(), value=1)),
+            )
+            with scf.if_ctx_manager(invalid):
+                set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
+                scf.yield_([])
 
     result = _intrinsic_alloc(builder, signature, shape)
     offset = index_of(0)
@@ -5840,13 +5848,13 @@ def _intrinsic_select_axis(axis, candidates):
 def _intrinsic_stack(builder, signature, arrays, axis, leading_units=0, trailing_units=0):
     rank = arrays[0].type.rank
     input_sizes = [[memref.dim(array, index_of(i)) for i in range(rank)] for array in arrays]
-    if error_memref := builder._get_or_create_error_global():
-        for member in input_sizes[1:]:
-            for left, right in zip(input_sizes[0], member):
-                mismatch = arith.cmpi(arith.CmpIPredicate.ne, left, right)
-                with scf.if_ctx_manager(mismatch):
-                    set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
-                    scf.yield_([])
+    error_memref = builder._get_or_create_error_global()
+    for member in input_sizes[1:]:
+        for left, right in zip(input_sizes[0], member):
+            mismatch = arith.cmpi(arith.CmpIPredicate.ne, left, right)
+            with scf.if_ctx_manager(mismatch):
+                set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
+                scf.yield_([])
 
     candidate_shapes = []
     for insertion_axis in range(rank + 1):

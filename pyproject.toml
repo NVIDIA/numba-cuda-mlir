@@ -201,6 +201,7 @@ testpaths = [ "tests" ]
 norecursedirs = [ "benchmarks", "doc_examples" ]
 filterwarnings = [
     "ignore:The CUDA driver version is older than the backend version:RuntimeWarning",
+    "ignore:NVRTC log messages.*nvrtc.*warning.*Architectures prior to '<compute/sm>_75' are deprecated and may be removed in a future release:UserWarning:numba_cuda_mlir.numba_cuda.cudadrv.nvrtc",
     "ignore:Grid size.*will likely result in GPU under-utilization:",
     "ignore:Host array used in CUDA kernel will incur copy overhead:",
     "ignore:Numpy array was passed directly to numba-cuda-mlir kernel:",
@@ -208,6 +209,10 @@ filterwarnings = [
     "ignore:invalid value encountered:",
     "ignore:It is deprecated to return a value that is not None from a test case:",
     "ignore:Benchmarks are automatically disabled because xdist:pytest_benchmark.logger.PytestBenchmarkWarning",
+    # Many tests register (lowerer, target, args, kws) callbacks to cover the
+    # contract itself, so the deprecation is expected rather than unexpected.
+    # The tests that are about the deprecation assert it with catch_warnings.
+    "ignore:Legacy lowering .* uses \\(lowerer, target, args, kwargs\\):numba_cuda_mlir.numba_cuda.core.errors.NumbaDeprecationWarning",
 ]
 xfail_strict = true
 markers = [

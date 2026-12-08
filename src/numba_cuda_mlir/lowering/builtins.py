@@ -165,8 +165,19 @@ def lower_tuple_ne(builder, signature, args):
 @lower(range, types.Number, types.Number, types.Number)
 def lower_range(builder: MLIRLower, signature, args):
     start, stop, step = _get_range_object(builder, args)
-    ro = RangeObject(builder, start, stop, step)
-    return ro
+    dtype = signature.return_type.dtype
+    element_type = builder.get_mlir_type(dtype)
+    source_types = list(signature.args)
+    if len(args) == 1:
+        source_types = [dtype, source_types[0], dtype]
+    elif len(args) == 2:
+        source_types.append(dtype)
+    start, stop, step = (
+        convert(value, element_type, signed=get_conversion_signedness(source_type, dtype))
+        for value, source_type in zip((start, stop, step), source_types, strict=True)
+    )
+    with builder.checked_range_step_context(step):
+        return RangeObject(builder, start, stop, step, signed=dtype.signed)
 
 
 @lower(operator.contains, types.Tuple, types.Number)

@@ -209,6 +209,11 @@ filterwarnings = [
     "ignore:invalid value encountered:",
     "ignore:It is deprecated to return a value that is not None from a test case:",
     "ignore:Benchmarks are automatically disabled because xdist:pytest_benchmark.logger.PytestBenchmarkWarning",
+    # Many tests register (lowerer, target, args, kws) callbacks, or invoke a
+    # retrieved one that way, to cover the contract itself, so the deprecation
+    # is expected rather than unexpected. The tests that are about the
+    # deprecation assert it with catch_warnings.
+    "ignore:Legacy lowering .*\\(lowerer, target, args, kwargs\\):numba_cuda_mlir.numba_cuda.core.errors.NumbaDeprecationWarning",
 ]
 xfail_strict = true
 markers = [

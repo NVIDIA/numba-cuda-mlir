@@ -310,35 +310,49 @@ types may be:
    from numba_cuda_mlir._mlir.dialects import llvm
 
    @lowering_registry.lower(make_boxed_int, types.Integer)
-   def _lower_make_boxed_int(builder, target, args, kwargs):
-       val = builder.load_var(args[0])
+   def _lower_make_boxed_int(builder, signature, args):
        struct_ty = builder.get_mlir_type(my_boxed_int)
        i64_ty = mlir_ir.IntegerType.get_signless(64)
-       val = convert(val, i64_ty)
+       val = convert(args[0], i64_ty)
        undef = llvm.UndefOp(struct_ty)
-       result = llvm.insertvalue(
+       return llvm.insertvalue(
            container=undef,
            value=val,
            position=mlir_ir.DenseI64ArrayAttr.get([0]),
        )
-       builder.store_var(target, result)
 
-Every lowering callback has the same four-argument shape:
+Every lowering callback has the same three-argument shape:
 
 .. code-block:: python
 
-   def lower_impl(builder, target, args, kwargs):
+   def lower_impl(builder, signature, args):
        ...
 
 * ``builder`` is the MLIR builder
   (:py:class:`~numba_cuda_mlir.mlir_lowering.MLIRLower`). See
   :ref:`lowering-builder` for the methods it exposes.
-* ``target`` is the variable that should receive the result. Write
-  to it with ``builder.store_var(target, value)``. Side-effecting lowerings
-  that produce no return value may leave the target unwritten.
-* ``args`` is a list of variables holding the call arguments. Read
-  them with ``builder.load_var(var)`` or ``builder.load_vars(vars)``.
-* ``kwargs`` is a list of ``(name, var)`` tuples for keyword arguments.
+* ``signature`` is the signature typing selected for the call. Take the
+  operand types from ``signature.args`` and the result type from
+  ``signature.return_type``.
+* ``args`` holds the lowered MLIR values of the call arguments, bound to the
+  formal parameters of ``signature`` and cast to their types. Keyword
+  arguments, defaults and variadic tails are folded into it, so a callback
+  always sees one value per formal parameter.
+
+The callback returns the lowered result, which is bound to the variable
+receiving the call. A lowering that only has side effects returns ``None``.
+
+.. note::
+
+   A callback may instead take ``(builder, target, args, kwargs)``, receiving
+   its operands as Numba IR variables to read with ``builder.load_var(var)``
+   and writing its result with ``builder.store_var(target, value)``. The two
+   shapes are told apart by the number of positional parameters, so no
+   registration change is needed, but the four-argument form is deprecated and
+   compiling a call to it raises a
+   :py:class:`~numba_cuda_mlir.numba_cuda.core.errors.NumbaDeprecationWarning`.
+   The same deprecation applies to invoking a lowering that way after
+   retrieving it from the builder to reuse another function's implementation.
 
 A lowering may register against multiple signatures by stacking decorators:
 
@@ -346,7 +360,7 @@ A lowering may register against multiple signatures by stacking decorators:
 
    @lower(operator.not_, types.Number)
    @lower(operator.not_, types.Boolean)
-   def lower_not(builder, target, args, kwargs):
+   def lower_not(builder, signature, args):
        ...
 
 .. _lowering-builder:
@@ -370,8 +384,7 @@ implementations. The methods most commonly used inside lowerings are:
      - Load several variables in one call (convenience for binary/n-ary
        lowerings).
    * - ``builder.store_var(var, value)``
-     - Bind a Numba IR variable to an MLIR value. Used to record the result
-       of a lowering into the ``target``.
+     - Bind a Numba IR variable to an MLIR value.
    * - ``builder.get_numba_type(var_or_name)``
      - Look up the Numba type of an IR variable. Use this to branch on
        literal types or to dispatch on dtype.
@@ -568,17 +581,15 @@ including its integration test — is in ``tests/test_extending_lower_cast.py``.
        return typer
 
    @lowering_registry.lower(make_boxed_int, types.Integer)
-   def _lower_make_boxed_int(builder, target, args, kwargs):
-       val = builder.load_var(args[0])
+   def _lower_make_boxed_int(builder, signature, args):
        struct_ty = builder.get_mlir_type(my_boxed_int)
        i64_ty = mlir_ir.IntegerType.get_signless(64)
-       val = convert(val, i64_ty)
+       val = convert(args[0], i64_ty)
        undef = llvm.UndefOp(struct_ty)
-       result = llvm.insertvalue(
+       return llvm.insertvalue(
            container=undef, value=val,
            position=mlir_ir.DenseI64ArrayAttr.get([0]),
        )
-       builder.store_var(target, result)
 
    # 4. Implicit conversion MyBoxedInt -> int64.
    @lower_cast(MyBoxedIntType, types.Integer)

@@ -572,7 +572,7 @@ def test_extension_shared_base_access_preserves_region_and_alignment(strong_alig
 
     @extending.intrinsic
     def store_at_shared_base(typingctx, value):
-        def codegen(builder, target, args, kwargs):
+        def codegen(builder, signature, args):
             if strong_alignment_first:
                 builder._get_shared_memory_base(64)
             base = builder._get_shared_memory_base()
@@ -583,8 +583,8 @@ def test_extension_shared_base_access_preserves_region_and_alignment(strong_alig
                 llvm.PointerType.get(3), arith.index_cast(T.i64(), pointer_index)
             )
             pointer = llvm.addrspacecast(llvm.PointerType.get(), pointer)
-            llvm.store(builder.load_var(args[0]), pointer, alignment=8)
-            builder.store_var(target, memref.dim(base, index_of(0)))
+            llvm.store(args[0], pointer, alignment=8)
+            return memref.dim(base, index_of(0))
 
         return types.int64(value), codegen
 

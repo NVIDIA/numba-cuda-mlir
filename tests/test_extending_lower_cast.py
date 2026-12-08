@@ -69,18 +69,16 @@ def _type_make_boxed_int(context):
 
 
 @lowering_registry.lower(make_boxed_int, types.Integer)
-def _lower_make_boxed_int(builder, target, args, kwargs):
-    val = builder.load_var(args[0])
+def _lower_make_boxed_int(builder, signature, args):
     struct_ty = builder.get_mlir_type(my_boxed_int)
     i64_ty = mlir_ir.IntegerType.get_signless(64)
-    val = convert(val, i64_ty)
+    val = convert(args[0], i64_ty)
     undef = llvm.UndefOp(struct_ty)
-    result = llvm.insertvalue(
+    return llvm.insertvalue(
         container=undef,
         value=val,
         position=mlir_ir.DenseI64ArrayAttr.get([0]),
     )
-    builder.store_var(target, result)
 
 
 # ---------------------------------------------------------------------------

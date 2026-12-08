@@ -139,6 +139,14 @@ def get_gpu_module_name():
     return ir.StringAttr.get("numba_cuda_mlir_gpu_module")
 
 
+# Whether to report use of the legacy lowering contract. cuDF 26.12 reaches its
+# lowerings through this contract and places no upper bound on numba-cuda-mlir,
+# so any release that reports it fails the warnings-as-errors suites of cuDF and
+# everything downstream of it, with nothing they are able to change. Turn this on
+# once the cuDF releases that bound their numba-cuda-mlir dependency are the only
+# ones still supported.
+REPORT_LEGACY_LOWERING_CONTRACT = False
+
 # Reported legacy-contract sites, so each is reported once for the process
 # rather than once per compilation. Values keep the callback alive, since the
 # keys identify it by id.
@@ -2578,6 +2586,8 @@ extern "C" __global__ void
         of operations, and the compiling kernel belongs to a user who cannot
         act on it, so neither is reported.
         """
+        if not REPORT_LEGACY_LOWERING_CONTRACT:
+            return
         callback = unwrap_lowering_callback(callback)
         if not _claim_legacy_contract_warning(callback, "registration"):
             return
@@ -2599,6 +2609,8 @@ extern "C" __global__ void
         change, so this is attributed to ``caller``, the frame that invoked the
         retrieved lowering, and reported once per call site.
         """
+        if not REPORT_LEGACY_LOWERING_CONTRACT:
+            return
         callback = unwrap_lowering_callback(callback)
         filename = caller.f_code.co_filename if caller is not None else "<unknown>"
         lineno = caller.f_lineno if caller is not None else 0

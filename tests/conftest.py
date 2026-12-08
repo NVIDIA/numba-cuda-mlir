@@ -357,6 +357,23 @@ def disable_low_occupancy_warnings():
 
 
 @pytest.fixture(scope="session", autouse=True)
+def report_legacy_lowering_contract():
+    """Report use of the legacy lowering contract for this suite.
+
+    Reporting is off for released versions, because downstream projects reach
+    their own lowerings through that contract and cannot bound the releases they
+    accept. In-tree use of it should still surface, and the tests that cover the
+    deprecation assert it directly.
+    """
+    from numba_cuda_mlir import mlir_lowering
+
+    original = mlir_lowering.REPORT_LEGACY_LOWERING_CONTRACT
+    mlir_lowering.REPORT_LEGACY_LOWERING_CONTRACT = True
+    yield
+    mlir_lowering.REPORT_LEGACY_LOWERING_CONTRACT = original
+
+
+@pytest.fixture(scope="session", autouse=True)
 def show_full_ice_tracebacks():
     """Show full tracebacks for internal compiler errors during tests."""
     import os

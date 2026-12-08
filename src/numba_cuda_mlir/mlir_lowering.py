@@ -23,7 +23,7 @@ from numba_cuda_mlir import types
 from numba_cuda_mlir.numba_cuda.datamodel.models import ArrayModel
 from numba_cuda_mlir.annotations import LegacyBuilder, SignatureBuilder, AnyCallable, PS
 from numba_cuda_mlir.errors import InternalCompilerError, ensure_verifies
-from numba_cuda_mlir.lowering_registry import is_signature_lowering
+from numba_cuda_mlir.lowering_registry import RetrievedBuilder, is_signature_lowering
 from numba_cuda_mlir.runtime_errors import ErrorCode
 from numba_cuda_mlir.lowering_utilities.type_conversions import (
     to_mlir_type,
@@ -2020,7 +2020,9 @@ extern "C" __global__ void
         """
         trace("fn: %s, signature: %s", fn, signature)
         if builder := self._get_registered_builder(fn, signature):
-            return builder
+            if isinstance(builder, DeferredLowering) or not self._is_signature_builder(builder):
+                return builder
+            return RetrievedBuilder(builder, signature)
         return None
 
     def _lookup_actual_function(self, fn, signature) -> LegacyBuilder | SignatureBuilder | None:
@@ -2502,6 +2504,21 @@ extern "C" __global__ void
         return cache[key][1]
 
     def _warn_legacy_lowering(self, callback):
+        self._warn_legacy_contract(
+            callback,
+            "uses (lowerer, target, args, kwargs), which is deprecated; use "
+            "(lowerer, signature, args) and return the lowered result.",
+        )
+
+    def _warn_legacy_invocation(self, callback):
+        self._warn_legacy_contract(
+            callback,
+            "was invoked as (lowerer, target, args, kwargs), which is "
+            "deprecated; invoke it as (lowerer, signature, args) and use the "
+            "returned result.",
+        )
+
+    def _warn_legacy_contract(self, callback, detail):
         if isinstance(callback, DeferredLowering):
             callback = callback.callback
         callback = inspect.unwrap(callback)
@@ -2509,7 +2526,7 @@ extern "C" __global__ void
         warned = getattr(self, "_warned_legacy_lowerings", None)
         if warned is None:
             warned = self._warned_legacy_lowerings = {}
-        key = id(callback)
+        key = (id(callback), detail)
         if key in warned:
             return
         warned[key] = callback
@@ -2517,8 +2534,7 @@ extern "C" __global__ void
         filename, lineno = loc.filename, loc.line
         name = getattr(callback, "__qualname__", type(callback).__qualname__)
         warnings.warn_explicit(
-            f"Legacy lowering {name} uses (lowerer, target, args, kwargs), which is "
-            "deprecated; use (lowerer, signature, args) and return the lowered result.",
+            f"Legacy lowering {name} {detail}",
             errors.NumbaDeprecationWarning,
             filename,
             lineno,

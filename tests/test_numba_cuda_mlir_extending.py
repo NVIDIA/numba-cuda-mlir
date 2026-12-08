@@ -1523,3 +1523,61 @@ def test_custom_deferred_callable_supports_both_contracts(legacy):
         and "LegacyDeferred" in str(warning.message)
     ]
     assert len(relevant) == int(legacy)
+
+
+def test_retrieved_lowering_supports_legacy_invocation():
+    """A retrieved lowering still accepts ``(lowerer, target, args, kwargs)``.
+
+    Lowerings that reuse another function's implementation look it up with
+    ``get_registered_builder`` and invoke it themselves, so they depend on the
+    callback contract the same way registrants do.
+    """
+    from numba_cuda_mlir._mlir.dialects import arith
+
+    def doubled(value):
+        raise NotImplementedError
+
+    def reuses_doubled(value):
+        raise NotImplementedError
+
+    class DoubledTemplate(ConcreteTemplate):
+        key = doubled
+        cases = [types.int64(types.int64)]
+
+    class ReusesTemplate(ConcreteTemplate):
+        key = reuses_doubled
+        cases = [types.int64(types.int64)]
+
+    extending.typing_registry.register_global(doubled, types.Function(DoubledTemplate))
+    extending.typing_registry.register_global(reuses_doubled, types.Function(ReusesTemplate))
+
+    @extending.lowering_registry.lower(doubled, types.int64)
+    def lower_doubled(builder, signature, args):
+        return arith.addi(args[0], args[0])
+
+    @extending.lowering_registry.lower(reuses_doubled, types.int64)
+    def lower_reuses_doubled(builder, target, args, kws):
+        signature = types.int64(types.int64)
+        retrieved = builder.get_registered_builder(doubled, signature)
+        assert retrieved is not None
+        retrieved(builder, target, args, ())
+
+    extending.refresh_registries()
+
+    @cuda.jit
+    def kernel(values, out):
+        out[0] = reuses_doubled(values[0])
+
+    out = np.zeros(1, dtype=np.int64)
+    with warnings.catch_warnings(record=True) as observed:
+        warnings.simplefilter("always", NumbaDeprecationWarning)
+        kernel[1, 1](np.array([21], dtype=np.int64), out)
+    assert out[0] == 42
+    invocation_warnings = [
+        warning
+        for warning in observed
+        if issubclass(warning.category, NumbaDeprecationWarning)
+        and "was invoked as" in str(warning.message)
+        and "lower_doubled" in str(warning.message)
+    ]
+    assert len(invocation_warnings) == 1

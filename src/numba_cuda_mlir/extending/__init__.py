@@ -34,6 +34,11 @@ from numba_cuda_mlir._whole_function_planners import (
     require_launch_config,
     set_required_dynamic_shared_memory,
 )
+from numba_cuda_mlir.device_closures import (
+    CallableSpecialization,
+    DeviceClosure,
+    get_callable_specialization,
+)
 
 lowering_registry = LoweringRegistry()
 typing_registry = Registry()
@@ -43,7 +48,10 @@ register_model = functools.partial(register, mlir_data_manager)
 
 __all__ = [
     "ArgumentHandler",
+    "CallableSpecialization",
+    "DeviceClosure",
     "WholeFunctionPlanner",
+    "get_callable_specialization",
     "intrinsic",
     "lowering_registry",
     "as_numba_type",

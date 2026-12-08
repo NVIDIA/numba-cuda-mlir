@@ -7,7 +7,7 @@ import os
 from typing import Any, Dict, Callable
 
 import warnings
-from numba_cuda_mlir.numba_cuda import compiler, types, typing
+from numba_cuda_mlir.numba_cuda import types, typing
 from numba_cuda_mlir.numba_cuda.core import errors, funcdesc, sigutils
 from numba_cuda_mlir.numba_cuda.core.compiler_lock import global_compiler_lock
 from numba_cuda_mlir.numba_cuda.compiler import CompilerBase, DefaultPassBuilder
@@ -43,15 +43,7 @@ from numba_cuda_mlir.numba_cuda.core.typed_passes import (
 import numba_cuda_mlir.numba_cuda.core.ir as _cuda_ir
 
 from numba_cuda_mlir.numba_cuda.typing.typeof import Purpose, typeof
-from numba_cuda_mlir.numba_cuda.core.untyped_passes import (
-    LiteralUnroll,
-    InlineInlinables,
-)
-from numba_cuda_mlir.numbair_transforms import (
-    NumbaCudaMlirLiteralUnroll,
-    NumbaCudaMlirInlineInlinables,
-    PostInlineWholeFunctionPlanners,
-)
+from numba_cuda_mlir.numbair_transforms import define_mlir_untyped_pipeline
 
 import numba_cuda_mlir.mlir_lowering as lowering
 import numba_cuda_mlir.mlir_optimization as opt
@@ -223,29 +215,16 @@ def get_compiler_class(
     backend_pass=MLIRBackend,
 ):
     class MLIRCompiler(CompilerBase):
+        @staticmethod
+        def define_untyped_pipeline(state):
+            return define_mlir_untyped_pipeline(state, run_planners=False)
+
         def define_pipelines(self):
             dpb = DefaultPassBuilder
             pm = PassManager("mlir")
 
-            untyped_passes = dpb.define_untyped_pipeline(self.state)
-            # Replace passes with numba_cuda_mlir-specific versions:
-            # - LiteralUnroll -> NumbaCudaMlirLiteralUnroll (supports both literal_unroll versions)
-            # - InlineInlinables -> NumbaCudaMlirInlineInlinables (skips self-recursive functions)
-            modified_passes = []
-            for impl, desc in untyped_passes.passes:
-                if impl is LiteralUnroll:
-                    modified_passes.append((NumbaCudaMlirLiteralUnroll, desc))
-                elif impl is InlineInlinables:
-                    modified_passes.append((NumbaCudaMlirInlineInlinables, desc))
-                    modified_passes.append(
-                        (
-                            PostInlineWholeFunctionPlanners,
-                            "post-inline whole-function extension planners",
-                        )
-                    )
-                else:
-                    modified_passes.append((impl, desc))
-            pm.passes.extend(modified_passes)
+            untyped_passes = define_mlir_untyped_pipeline(self.state)
+            pm.passes.extend(untyped_passes.passes)
 
             typed_passes = dpb.define_typed_pipeline(self.state)
 
@@ -312,7 +291,7 @@ def get_compiler_class(
 
 
 @global_compiler_lock
-def compile_mlir(pyfunc, return_type, args, targetoptions: Dict[str, Any]):
+def compile_mlir(pyfunc, return_type, args, targetoptions: Dict[str, Any], *, func_ir=None):
     from numba_cuda_mlir.install_registry import register_lowering
     from numba_cuda_mlir.tools import resolve_gpu_target
 
@@ -323,7 +302,10 @@ def compile_mlir(pyfunc, return_type, args, targetoptions: Dict[str, Any]):
 
     # Apply AST transforms at compile time with argtypes available
     # This allows consteval to access argument types and target options
-    pyfunc, transformed_source = apply_ast_transforms(pyfunc, targetoptions, args)
+    if func_ir is None:
+        pyfunc, transformed_source = apply_ast_transforms(pyfunc, targetoptions, args)
+    else:
+        transformed_source = None
 
     typingctx = mlir_target.typing_context
     targetctx = mlir_target.target_context
@@ -375,15 +357,11 @@ def compile_mlir(pyfunc, return_type, args, targetoptions: Dict[str, Any]):
     flags.lto = is_lto
 
     with target_override("numba_cuda_mlir"), mlir_ctx.get_context(), mlir_ir.Location.unknown():
-        cres = compiler.compile_extra(
-            typingctx=typingctx,
-            targetctx=targetctx,
-            func=pyfunc,
-            args=args,
-            return_type=return_type,
-            flags=flags,
-            locals={},
-            pipeline_class=get_compiler_class(targetoptions, launch_config_tracker),
+        pipeline = get_compiler_class(targetoptions, launch_config_tracker)(
+            typingctx, targetctx, None, args, return_type, flags, {}
+        )
+        cres = (
+            pipeline.compile_ir(func_ir) if func_ir is not None else pipeline.compile_extra(pyfunc)
         )
 
     cres.metadata.pop(_LAUNCH_CONFIG_TRACKER_METADATA_KEY, None)

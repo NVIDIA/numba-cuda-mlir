@@ -1826,7 +1826,13 @@ https://numba.readthedocs.io/en/stable/user/troubleshoot.html#my-code-has-an-unt
         self.assumed_immutables.add(inst)
 
     def typeof_expr(self, inst, target, expr):
-        if expr.op == "call":
+        if expr.op == "make_closure":
+            from numba_cuda_mlir.device_closures import MakeClosureConstraint
+
+            self.constraints.append(MakeClosureConstraint(target.name, expr))
+        elif expr.op == "read_capture":
+            self.add_type(target.name, expr.dtype, loc=expr.loc)
+        elif expr.op == "call":
             self.typeof_call(inst, target, expr)
         elif expr.op in ("getiter", "iternext"):
             self.typeof_intrinsic_call(inst, target, expr.op, expr.value)

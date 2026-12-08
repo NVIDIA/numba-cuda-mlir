@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from functools import wraps
-from inspect import Parameter, Signature, signature
+from inspect import Parameter, Signature, currentframe, signature
 
 from numba_cuda_mlir.numba_cuda.core import ir as numba_ir
 from numba_cuda_mlir.numba_cuda.core.imputils import Registry
@@ -63,7 +63,10 @@ class RetrievedBuilder:
                 "lowering as (lowerer, target, args, kwargs); pass "
                 "(lowerer, signature, args) instead."
             )
-        lowerer._warn_legacy_invocation(self.callback)
+        caller = currentframe()
+        lowerer._warn_legacy_invocation(
+            self.callback, caller.f_back if caller is not None else None
+        )
         target = signature_or_target
         values = [lowerer.load_var(arg) if isinstance(arg, numba_ir.Var) else arg for arg in args]
         result = self.callback(lowerer, self._selected_signature(lowerer, target), values)

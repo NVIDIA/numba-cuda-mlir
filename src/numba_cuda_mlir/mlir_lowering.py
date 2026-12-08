@@ -3,6 +3,7 @@
 
 from contextlib import nullcontext
 from numba_cuda_mlir.descriptor import MLIRDispatcherType, is_vendored_codegen
+from functools import partial
 from io import StringIO
 import inspect
 import logging
@@ -136,6 +137,72 @@ def _is_valid_memref_element_type(mlir_type: ir.Type) -> bool:
 
 def get_gpu_module_name():
     return ir.StringAttr.get("numba_cuda_mlir_gpu_module")
+
+
+# Reported legacy-contract sites, so each is reported once for the process
+# rather than once per compilation. Values keep the callback alive, since the
+# keys identify it by id.
+_WARNED_LEGACY_CONTRACTS: dict = {}
+
+
+def _claim_legacy_contract_warning(callback, kind) -> bool:
+    """Whether this is the first report of ``kind`` for ``callback``."""
+    key = (id(callback), kind)
+    if key in _WARNED_LEGACY_CONTRACTS:
+        return False
+    _WARNED_LEGACY_CONTRACTS[key] = callback
+    return True
+
+
+def unwrap_lowering_callback(callback):
+    """The definition a registered lowering ultimately reaches.
+
+    Registration wraps the callback, deferred lowerings hold theirs as an
+    attribute, and registrants bind arguments with ``functools.partial`` or
+    register bound methods, so peel each of those off to reach the function the
+    callback contract applies to.
+    """
+    seen = set()
+    while id(callback) not in seen:
+        seen.add(id(callback))
+        if isinstance(callback, DeferredLowering):
+            callback = callback.callback
+        elif isinstance(callback, partial):
+            callback = callback.func
+        else:
+            unwrapped = inspect.unwrap(callback)
+            unwrapped = getattr(unwrapped, "__func__", unwrapped)
+            if unwrapped is callback:
+                break
+            callback = unwrapped
+    return callback
+
+
+def lowering_callback_name(callback) -> str:
+    return getattr(callback, "__qualname__", type(callback).__qualname__)
+
+
+def lowering_definition_site(callback):
+    """``(filename, lineno, module)`` of where ``callback`` is defined.
+
+    A callable that is not a function carries no code object, so report where
+    its type is defined instead.
+    """
+    defined = callback if hasattr(callback, "__code__") else type(callback)
+    module = getattr(defined, "__module__", None)
+    try:
+        filename = inspect.getsourcefile(defined) or inspect.getfile(defined)
+    except TypeError:
+        filename = None
+    code = getattr(defined, "__code__", None)
+    if code is not None:
+        lineno = code.co_firstlineno
+    else:
+        try:
+            lineno = inspect.getsourcelines(defined)[1]
+        except (OSError, TypeError):
+            lineno = 0
+    return filename or f"<{module or 'unknown'}>", lineno, module
 
 
 class MLIRLower(object):
@@ -2504,40 +2571,48 @@ extern "C" __global__ void
         return cache[key][1]
 
     def _warn_legacy_lowering(self, callback):
-        self._warn_legacy_contract(
-            callback,
-            "uses (lowerer, target, args, kwargs), which is deprecated; use "
-            "(lowerer, signature, args) and return the lowered result.",
-        )
+        """Report a callback that takes ``(lowerer, target, args, kwargs)``.
 
-    def _warn_legacy_invocation(self, callback):
-        self._warn_legacy_contract(
-            callback,
-            "was invoked as (lowerer, target, args, kwargs), which is "
-            "deprecated; invoke it as (lowerer, signature, args) and use the "
-            "returned result.",
-        )
-
-    def _warn_legacy_contract(self, callback, detail):
-        if isinstance(callback, DeferredLowering):
-            callback = callback.callback
-        callback = inspect.unwrap(callback)
-        callback = inspect.unwrap(getattr(callback, "__func__", callback))
-        warned = getattr(self, "_warned_legacy_lowerings", None)
-        if warned is None:
-            warned = self._warned_legacy_lowerings = {}
-        key = (id(callback), detail)
-        if key in warned:
+        Attributed to where the callback is defined, which is the signature
+        that has to change. Registration itself is often a loop over a family
+        of operations, and the compiling kernel belongs to a user who cannot
+        act on it, so neither is reported.
+        """
+        callback = unwrap_lowering_callback(callback)
+        if not _claim_legacy_contract_warning(callback, "registration"):
             return
-        warned[key] = callback
-        loc = self.loc if hasattr(self.loc, "filename") else self.func_ir.loc
-        filename, lineno = loc.filename, loc.line
-        name = getattr(callback, "__qualname__", type(callback).__qualname__)
+        filename, lineno, module = lowering_definition_site(callback)
         warnings.warn_explicit(
-            f"Legacy lowering {name} {detail}",
+            f"Legacy lowering {lowering_callback_name(callback)} uses "
+            "(lowerer, target, args, kwargs), which is deprecated; use "
+            "(lowerer, signature, args) and return the lowered result.",
             errors.NumbaDeprecationWarning,
             filename,
             lineno,
+            module=module,
+        )
+
+    def _warn_legacy_invocation(self, callback, caller):
+        """Report a call that passes ``(lowerer, target, args, kwargs)``.
+
+        Here the callback is already migrated and the call is what has to
+        change, so this is attributed to ``caller``, the frame that invoked the
+        retrieved lowering, and reported once per call site.
+        """
+        callback = unwrap_lowering_callback(callback)
+        filename = caller.f_code.co_filename if caller is not None else "<unknown>"
+        lineno = caller.f_lineno if caller is not None else 0
+        module = caller.f_globals.get("__name__") if caller is not None else None
+        if not _claim_legacy_contract_warning(callback, ("invocation", filename, lineno)):
+            return
+        warnings.warn_explicit(
+            f"Legacy lowering {lowering_callback_name(callback)} was invoked as "
+            "(lowerer, target, args, kwargs), which is deprecated; invoke it as "
+            "(lowerer, signature, args) and use the returned result.",
+            errors.NumbaDeprecationWarning,
+            filename,
+            lineno,
+            module=module,
         )
 
     def _invoke_registered_builder(

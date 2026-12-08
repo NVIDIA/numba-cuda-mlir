@@ -1270,7 +1270,7 @@ def test_mixed_lowering_contracts_warn_only_when_legacy_is_used():
     ]
     assert len(relevant) == 1
     assert relevant[0].filename == __file__
-    assert relevant[0].lineno == kernel.py_func.__code__.co_firstlineno + 2
+    assert relevant[0].lineno == lower_legacy_twice.__code__.co_firstlineno
     assert "(lowerer, signature, args)" in str(relevant[0].message)
     assert not any("lower_new_twice" in str(warning.message) for warning in compilation_warnings)
 
@@ -1560,7 +1560,10 @@ def test_retrieved_lowering_supports_legacy_invocation():
         signature = types.int64(types.int64)
         retrieved = builder.get_registered_builder(doubled, signature)
         assert retrieved is not None
+        invocation_line.append(inspect.currentframe().f_lineno + 1)
         retrieved(builder, target, args, ())
+
+    invocation_line: list[int] = []
 
     extending.refresh_registries()
 
@@ -1581,3 +1584,7 @@ def test_retrieved_lowering_supports_legacy_invocation():
         and "lower_doubled" in str(warning.message)
     ]
     assert len(invocation_warnings) == 1
+    # The call is what has to change, so it is reported against the call site
+    # rather than against the implementation it reached.
+    assert invocation_warnings[0].filename == __file__
+    assert invocation_warnings[0].lineno == invocation_line[0]

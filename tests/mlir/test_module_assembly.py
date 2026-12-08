@@ -351,6 +351,7 @@ def test_unit_includes_later_runtime_emission_with_explicit_provenance():
     for name in ("left", "right"):
         assembly = _assembly(_definition(name))
         unit = assembly.finish()
+        assert unit.lookup("runtime") is None
         with ir.InsertionPoint(unit.scope):
             runtime = func.FuncOp("runtime", ir.FunctionType.get([], []))
             with ir.InsertionPoint(runtime.add_entry_block()):
@@ -367,3 +368,33 @@ def test_generated_symbol_registration_requires_actual_symbol():
     unit = _unit(_definition("callee"))
     with pytest.raises(ValueError, match="Generated symbol.*absent"):
         unit.record_generated_symbols(["missing"], origin=object())
+
+
+def test_conflicting_definitions_across_library_scopes_are_rejected():
+    library = SimpleNamespace(
+        source=(
+            "module {\n"
+            "gpu.module @first {\n"
+            + _definition("helper", 1)
+            + "\n}\ngpu.module @second {\n"
+            + _definition("helper", 2)
+            + "\n}}"
+        )
+    )
+    assembly = _assembly()
+    unit = assembly.add_library(library)
+    with pytest.raises(ValueError, match="Conflicting definitions.*helper"):
+        assembly.declare(unit, "helper")
+
+
+def test_external_declaration_preserves_source_attributes():
+    source = _unit(
+        "func.func private @helper(i32) -> i32 attributes {llvm.emit_c_interface}",
+    )
+    assembly = _assembly()
+    assembly.declare(source, "helper")
+    result = assembly.finish()
+    helper = _symbols(result.scope)["helper"]
+    assert helper.is_external
+    assert "llvm.emit_c_interface" in helper.attributes
+    assert result.module.operation.verify()

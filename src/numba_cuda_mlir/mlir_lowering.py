@@ -1813,8 +1813,10 @@ extern "C" __global__ void
         folded_argtypes, call_vars, call_argtypes = self._fold_dispatcher_call_args(
             device_fn, args, kws
         )
+        generation = getattr(device_fn, "_compilation_generation", 0)
         symbol = generate_mangled_name(
-            f"{device_fn.py_func.__qualname__}_{id(device_fn)}", call_argtypes
+            f"{device_fn.py_func.__qualname__}_{id(device_fn)}_g{generation}",
+            folded_argtypes,
         )
         cres = device_fn._compile_as_device_callee(folded_argtypes, abi_name=symbol)
         return self.declare_compiled_function(cres, symbol), call_vars, call_argtypes

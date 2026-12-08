@@ -129,6 +129,92 @@ def test_native_optimization_preserves_device_composition():
     assert out[0] == 43
 
 
+def test_default_argument_placements_use_distinct_device_symbols():
+    @cuda.jit(device=True, inline="never")
+    def combine(a=2, b=10):
+        return a * 100 + b
+
+    @cuda.jit
+    def kernel(out, x):
+        out[0] = combine(x)
+        out[1] = combine(b=x)
+
+    out = np.zeros(2, dtype=np.int64)
+    kernel[1, 1](out, np.int64(5))
+    assert out[0] == 510
+    assert out[1] == 205
+
+
+def test_recompiled_device_function_keeps_distinct_symbol_generation():
+    @cuda.jit(device=True, inline="never")
+    def leaf(x):
+        return x + 1
+
+    @cuda.jit(device=True, inline="never")
+    def left(x):
+        return leaf(x) * 2
+
+    @cuda.jit(device=True, inline="never")
+    def right(x):
+        return leaf(x) * 3
+
+    @cuda.jit
+    def warm_left(out, x):
+        out[0] = left(x)
+
+    @cuda.jit
+    def combined(out, x):
+        out[0] = left(x) + right(x)
+
+    out = np.zeros(1, dtype=np.int64)
+    warm_left[1, 1](out, np.int64(4))
+    assert out[0] == 10
+
+    leaf.recompile()
+
+    combined[1, 1](out, np.int64(4))
+    assert out[0] == 25
+
+
+def test_inherited_callbacks_are_scoped_per_specialization_and_not_cached():
+    from numba_cuda_mlir.caching import MLIRCacheImpl
+    from numba_cuda_mlir.numba_cuda.cudadrv.linkable_code import CUSource
+
+    setup_calls = []
+    source = CUSource(
+        'extern "C" __device__ int linked_inc(int x) { return x + 1; }',
+        setup_callback=lambda module: setup_calls.append(module),
+    )
+    linked_inc = cuda.declare_device("linked_inc", "int32(int32)", abi="c", link=[source])
+
+    @cuda.jit(device=True, inline="never")
+    def call_linked(x):
+        return linked_inc(x)
+
+    @cuda.jit
+    def kernel(out, x):
+        if out.ndim == 1:
+            out[0] = call_linked(x)
+        else:
+            out[0, 0] = x + 2
+
+    out_1d = np.zeros(1, dtype=np.int32)
+    kernel[1, 1](out_1d, np.int32(41))
+    assert out_1d[0] == 42
+    assert len(setup_calls) == 1
+
+    out_2d = np.zeros((1, 1), dtype=np.int32)
+    kernel[1, 1](out_2d, np.int32(41))
+    assert out_2d[0, 0] == 43
+    assert len(setup_calls) == 1
+
+    cache_impl = MLIRCacheImpl(kernel.py_func)
+    linked_cres = next(cres for sig, cres in kernel.overloads.items() if sig[0].ndim == 1)
+    plain_cres = next(cres for sig, cres in kernel.overloads.items() if sig[0].ndim == 2)
+    assert not cache_impl.check_cachable(linked_cres)
+    assert cache_impl.check_cachable(plain_cres)
+
+
 if __name__ == "__main__":
     test_device_functions()
     test_self_recursion()

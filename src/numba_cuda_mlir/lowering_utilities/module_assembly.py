@@ -151,9 +151,14 @@ class AssemblyUnit:
     def symbols(self) -> dict[str, SymbolEntry]:
         if self._symbols_cache is None:
             resolved: dict[str, SymbolEntry] = {}
-            for scope in self.scopes:
+            for scope_index, scope in enumerate(self.scopes):
+                scope_origin = (
+                    (self._default_origin, scope_index)
+                    if len(self.scopes) > 1
+                    else self._default_origin
+                )
                 for name, op in _collect_scope_symbols(scope).items():
-                    entry = SymbolEntry(name, op, self._origins.get(name, self._default_origin))
+                    entry = SymbolEntry(name, op, self._origins.get(name, scope_origin))
                     resolved[name] = (
                         _reconcile_symbol(resolved[name], entry) if name in resolved else entry
                     )
@@ -186,6 +191,7 @@ class ModuleAssembly:
         self._origin = object()
         self._dependencies: dict[int, AssemblyUnit] = {}
         self._libraries: dict[str, AssemblyUnit] = {}
+        self._placeholders: dict[str, ir.Operation] = {}
         self._unit: AssemblyUnit | None = None
 
     def _require_open(self):
@@ -227,6 +233,7 @@ class ModuleAssembly:
             for attr in _FUNCTION_ABI_ATTRIBUTES:
                 if attr in entry.op.attributes:
                     declaration.attributes[attr] = entry.op.attributes[attr]
+            self._placeholders[symbol] = declaration.operation
         self._add_dependency(unit)
         return FunctionRef(symbol, function_type, unit)
 
@@ -234,7 +241,11 @@ class ModuleAssembly:
         if self._unit is not None:
             return self._unit
         local = _collect_scope_symbols(self.target)
-        resolved = {name: SymbolEntry(name, op, self._origin) for name, op in local.items()}
+        resolved = {
+            name: SymbolEntry(name, op, self._origin)
+            for name, op in local.items()
+            if name not in self._placeholders or op != self._placeholders[name]
+        }
         for unit in self._dependencies.values():
             for name, incoming in unit.symbols().items():
                 resolved[name] = (

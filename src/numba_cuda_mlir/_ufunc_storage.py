@@ -8,7 +8,7 @@ import numbers
 import sys
 import numpy as np
 from cuda.bindings import driver as binding
-from cuda.core import Buffer, DeviceMemoryResource
+from cuda.core import Buffer, Device
 from cuda.core.utils import StridedMemoryView
 from cuda.core._layout import _StridedLayout
 from numba_cuda_mlir import cuda
@@ -79,7 +79,7 @@ class Storage:
     def allocate(self, shape, dtype):
         dtype = np.dtype(dtype)
         if self.resource is None:
-            self.resource = DeviceMemoryResource(self.device_id)
+            self.resource = Device(self.device_id).memory_resource
         buffer = self.resource.allocate(
             max(1, math.prod(shape) * dtype.itemsize), stream=self.stream
         )

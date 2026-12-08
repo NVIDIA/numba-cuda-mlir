@@ -32,7 +32,7 @@ wheel="${wheels[0]}"
 python -m pip install --upgrade pip
 
 
-NVMATH_REF="${NVMATH_REF:-main}"
+NVMATH_REF="${NVMATH_REF:-release/v1.0.0}"
 
 echo "Cloning nvmath-python (${NVMATH_REF})"
 git clone --filter=blob:none "${NVMATH_REPO}" "${NVMATH_CHECKOUT}"
@@ -150,6 +150,7 @@ python -m pytest ./tests/example_tests/device_tests/test_device_samples.py \
   -n auto \
   --junit-xml="${JUNIT_EXAMPLES}" \
   -o addopts= \
+  -o parametrize_long_str_id_strategy=legacy \
   "$@" || true
 
 echo "Collecting nvmath-python device tests (numba-cuda-mlir params)"

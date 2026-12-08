@@ -55,14 +55,18 @@ case "${kind}" in
         [[ -n "${py_tag}" ]] || usage
         build_hash="$(hash_inputs \
             "${SCRIPT_DIR}/build-llvm-modern.sh" \
-            "${SCRIPT_DIR}/../cext/mlir-python/CMakeLists.txt")"
+            "${SCRIPT_DIR}/../cext/mlir-python/CMakeLists.txt" \
+            "${SCRIPT_DIR}/../cext/mlir-python/gen_exports.py" \
+            "${SCRIPT_DIR}/../cext/mlir-python/Registration.cpp" \
+            "${SCRIPT_DIR}/../cext/mlir-python/Registration.h" \
+            "${SCRIPT_DIR}/../cext/mlir-python/SiteInitialize.cpp")"
         echo "llvm-modern-${os_tag}-$(cache_arch "${host_platform}")-${py_tag}-$(cache_version "${LLVM_MODERN_COMMIT}")-${build_hash}"
         ;;
     llvm7)
         [[ $# -eq 2 && "${host_platform}" != win-arm64 ]] || usage
         build_hash="$(hash_inputs \
             "${SCRIPT_DIR}/build-llvm7.sh" \
-            "${SCRIPT_DIR}/tools/gen-llvm-c-exports.py")"
+            "${SCRIPT_DIR}/../cext/mlir-llvm70/llvm7-exports.txt")"
         echo "llvm7-${os_tag}-$(cache_arch "${host_platform}")-$(cache_version "${LLVM7_TAG}")-${build_hash}"
         ;;
     *)

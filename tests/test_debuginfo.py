@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import sys
+
 import numpy as np
 from enum import IntEnum
 from types import SimpleNamespace
@@ -25,6 +27,16 @@ def k_reassigned_local(out, a, b):
     c = a + b
     c = c + 1
     out[0] = c
+
+
+# fmt: off
+def k_paren_rhs_local(out, a, b):
+    c = (
+        a +
+        b
+    )
+    out[0] = c
+# fmt: on
 
 
 def k_loop_accumulator(out, n):
@@ -190,6 +202,23 @@ def test_mlir_di_local_variable_locals():
         CHECK: di_local_variable<{{.*}}name = "c"
         CHECK-NOT: arg =
         CHECK-SAME: type =
+        """,
+        mlir,
+    )
+
+
+def test_mlir_di_local_variable_line_paren_rhs():
+    """A multi-line parenthesised value ending in a bare ``)`` keeps the assignment's line."""
+    mlir = compiler.compile_mlir(
+        k_paren_rhs_local,
+        types.void(types.int32[:], types.int32, types.int32),
+        debug=True,
+        opt=False,
+    )
+    assign_line = k_paren_rhs_local.__code__.co_firstlineno + 1
+    testing.filecheck(
+        f"""
+        CHECK: di_local_variable<{{{{.*}}}}name = "c"{{{{.*}}}}line = {assign_line},
         """,
         mlir,
     )
@@ -867,7 +896,7 @@ def test_mlir_poly_scalar_var():
         CHECK-DAG: #[[INT_MEMBER:di_derived_type[0-9]*]] = #llvm.di_derived_type<tag = DW_TAG_member, name = "_int64"{{.*}}sizeInBits = 64{{.*}}extraData = 2 : i8
         CHECK-DAG: #[[UINT_MEMBER:di_derived_type[0-9]*]] = #llvm.di_derived_type<tag = DW_TAG_member, name = "_uint32"{{.*}}sizeInBits = 32{{.*}}extraData = 3 : i8
         CHECK-DAG: #[[VARIANT_PART:di_composite_type[0-9]*]] = #llvm.di_composite_type<tag = DW_TAG_variant_part, name = "variant_part"{{.*}}discriminator = #[[DISCRIM]]{{.*}}elements = #[[BOOL_MEMBER]], #[[FLOAT_MEMBER]], #[[INT_MEMBER]], #[[UINT_MEMBER]]
-        CHECK-DAG: #[[WRAPPER_TYPE:di_composite_type[0-9]*]] = #llvm.di_composite_type<tag = DW_TAG_structure_type, name = "variant_wrapper_struct"{{.*}}elements = #[[DISCRIM]], #[[VARIANT_PART]]
+        CHECK-DAG: #[[WRAPPER_TYPE:di_composite_type[0-9]*]] = #llvm.di_composite_type<tag = DW_TAG_structure_type, name = "variant_wrapper_struct"{{.*}}elements = #[[VARIANT_PART]]
         CHECK: di_local_variable<{{.*}}name = "x"
         CHECK-SAME: type = #[[WRAPPER_TYPE]]
         CHECK: %[[POLY_SLOT:[0-9]+]] = llvm.alloca
@@ -1026,6 +1055,60 @@ def test_llvm_ir_array_arg_is_parameter_of_descriptor_type():
         CHECK-DAG: !DICompositeType(tag: DW_TAG_array_type,{{.*}}elements: ![[DIMS:[0-9]+]])
         CHECK-DAG: !DISubrange(count: 1)
         CHECK-DAG: !DILocalVariable(name: "output_arr", arg: 2,{{.*}}type: ![[TY]])
+        """,
+        llvm_ir,
+    )
+
+
+# Variant parts need two C++ DIBuilder entry points the LLVM-C API does not
+# cover, which the LLVM70 bridge resolves by Itanium-mangled name. Only the ELF
+# build exports those (cext/mlir-llvm70/llvm7-exports-itanium.txt); MSVC mangles
+# differently, so on Windows the lookup misses and the bridge takes its
+# documented fallback of omitting the variant part. sm_120 is checked
+# everywhere because it does not go through the LLVM70 bridge.
+@pytest.mark.parametrize(
+    "chip",
+    [
+        pytest.param(
+            "sm_80",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32",
+                reason="LLVM-C.dll exports no mangled C++ DIBuilder symbols, "
+                "so variant parts degrade to the fallback there",
+            ),
+        ),
+        "sm_120",
+    ],
+)
+def test_llvm_ir_poly_scalar_var_variant_part(chip):
+    """A polymorphic local keeps its whole variant part in the LLVM IR.
+
+    sm_100+ reaches LLVM through the upstream MLIR translator, everything below
+    goes through the LLVM70 one; both have to describe the variable the same way.
+    """
+
+    def k_poly_scalar_var(out, flag1, flag2):
+        x = np.int64(1)
+        if flag1:
+            x = np.int32(2)
+        elif flag2:
+            x = np.float32(3.5)
+        out[0] = x
+
+    k = cuda.jit(debug=True, opt=False, chip=chip)(k_poly_scalar_var)
+    sig = (types.float64[:], types.boolean, types.boolean)
+    k.compile(types.void(*sig))
+    llvm_ir = k.inspect_llvm(sig)
+
+    testing.filecheck(
+        """
+        CHECK-DAG: ![[DISCRIM:[0-9]+]] = !DIDerivedType(tag: DW_TAG_member, name: "discriminator-float32.float64.int32.int64"{{.*}}size: 8{{.*}}flags: DIFlagArtificial)
+        CHECK-DAG: !DICompositeType(tag: DW_TAG_variant_part, name: "variant_part"{{.*}}elements: ![[VARIANTS:[0-9]+]]{{.*}}discriminator: ![[DISCRIM]])
+        CHECK-DAG: ![[VARIANTS]] = !{![[FLOAT32:[0-9]+]], ![[FLOAT64:[0-9]+]], ![[INT32:[0-9]+]], ![[INT64:[0-9]+]]}
+        CHECK-DAG: ![[FLOAT32]] = !DIDerivedType(tag: DW_TAG_member, name: "_float32"{{.*}}size: 32{{.*}}extraData: i8 0)
+        CHECK-DAG: ![[FLOAT64]] = !DIDerivedType(tag: DW_TAG_member, name: "_float64"{{.*}}size: 64{{.*}}extraData: i8 1)
+        CHECK-DAG: ![[INT32]] = !DIDerivedType(tag: DW_TAG_member, name: "_int32"{{.*}}size: 32{{.*}}extraData: i8 2)
+        CHECK-DAG: ![[INT64]] = !DIDerivedType(tag: DW_TAG_member, name: "_int64"{{.*}}size: 64{{.*}}extraData: i8 3)
         """,
         llvm_ir,
     )

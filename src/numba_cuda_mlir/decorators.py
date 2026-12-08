@@ -358,7 +358,10 @@ def _get_schema() -> tuple[MLIRJITOption, ...]:
             name="launch_bounds",
             types=(tuple, list, int, type(None)),
             default_value=None,
-            help="Launch bounds (max_threads_per_block, min_blocks_per_sm) or just max_threads_per_block as int",
+            help=(
+                "Launch bounds as a tuple or list of (max_threads_per_block, min_blocks_per_sm, max_cluster_rank), "
+                "or just max_threads_per_block as int"
+            ),
             extra_verification=_verify_launch_bounds,
         ),
         MLIRJITOption(

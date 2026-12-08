@@ -68,21 +68,15 @@ def _run_ssa(blocks):
             "Fix SSA violator on var %s",
             varname,
         )
-        # Only blocks that define or use the variable are visited;
-        # other blocks pass through by reference. The label sets stay
-        # valid across both passes: renames touch only this variable
-        # and phi nodes introduce fresh names. The fix pass uses the
-        # union of use and def blocks, otherwise the RHS of an
-        # assignment to itself (e.g. ``x = x + 1``) is excluded.
-        def_labels = {label for _assign, label in defs[varname]}
-        use_labels = uses[varname] | def_labels
+        # Get labels of the variable's assignments and reads
+        labels = uses[varname] | {label for _assign, label in defs[varname]}
         # Fix up the LHS
         # Put fresh variables for all assignments to the variable
-        blocks, defmap = _fresh_vars(blocks, varname, def_labels)
+        blocks, defmap = _fresh_vars(blocks, varname, labels)
         _logger.debug("Replaced assignments: %s", _lazy_pformat(defmap))
         # Fix up the RHS
         # Re-associate the variable uses with the reaching definition
-        blocks = _fix_ssa_vars(blocks, varname, defmap, cfg, df_plus, cache_list_vars, use_labels)
+        blocks = _fix_ssa_vars(blocks, varname, defmap, cfg, df_plus, cache_list_vars, labels)
 
     # Post-condition checks.
     # CFG invariant
@@ -92,7 +86,7 @@ def _run_ssa(blocks):
     return blocks
 
 
-def _fix_ssa_vars(blocks, varname, defmap, cfg, df_plus, cache_list_vars, use_labels):
+def _fix_ssa_vars(blocks, varname, defmap, cfg, df_plus, cache_list_vars, labels):
     """Rewrite all uses to ``varname`` given the definition map"""
     states = _make_states(blocks)
     states["varname"] = varname
@@ -100,16 +94,12 @@ def _fix_ssa_vars(blocks, varname, defmap, cfg, df_plus, cache_list_vars, use_la
     states["phimap"] = phimap = defaultdict(list)
     states["cfg"] = cfg
     states["phi_locations"] = _compute_phi_locations(df_plus, defmap)
-    newblocks = _run_block_rewrite(blocks, states, _FixSSAVars(cache_list_vars), use_labels)
+    newblocks = _run_block_rewrite(blocks, states, _FixSSAVars(cache_list_vars), labels)
     # insert phi nodes
     for label, philist in phimap.items():
         curblk = newblocks[label]
-        # Prepend PHI nodes to the block. Build a fresh block rather
-        # than mutating in place: phi locations include pass-through
-        # blocks, and input block objects must never be mutated.
-        newblk = ir.Block(scope=curblk.scope, loc=curblk.loc)
-        newblk.body = philist + curblk.body
-        newblocks[label] = newblk
+        # Prepend PHI nodes to the block
+        curblk.body = philist + curblk.body
     return newblocks
 
 
@@ -142,12 +132,12 @@ def _compute_phi_locations(iterated_df, defmap):
     return phi_locations
 
 
-def _fresh_vars(blocks, varname, def_labels):
+def _fresh_vars(blocks, varname, labels):
     """Rewrite to put fresh variable names"""
     states = _make_states(blocks)
     states["varname"] = varname
     states["defmap"] = defmap = defaultdict(list)
-    newblocks = _run_block_rewrite(blocks, states, _FreshVarHandler(), def_labels)
+    newblocks = _run_block_rewrite(blocks, states, _FreshVarHandler(), labels)
     return newblocks, defmap
 
 
@@ -160,10 +150,12 @@ def _find_defs_violators(blocks, cfg):
     """
     Returns
     -------
-    res : Tuple[Dict[str, None], Mapping, Mapping]
-        The SSA violators in a dictionary of variable names, the
-        per-variable definition map (name -> [(assign, label)]) and the
-        per-variable use-block map (name -> {label}).
+    violators : dict[str, None]
+        The names of the SSA violators, as dictionary keys.
+    defs : dict[str, list[tuple[ir.Assign, int]]]
+        Each variable's assignments and their block labels.
+    uses : dict[str, set[int]]
+        The labels of the blocks that read each variable outside its own assignments.
     """
     defs = defaultdict(list)
     uses = defaultdict(set)
@@ -215,13 +207,10 @@ def _run_block_analysis(blocks, states, handler):
             pass
 
 
-def _run_block_rewrite(blocks, states, handler, relevant_labels=None):
+def _run_block_rewrite(blocks, states, handler, labels):
     newblocks = {}
     for label, blk in blocks.items():
-        if relevant_labels is not None and label not in relevant_labels:
-            # The handler can only change statements that mention the
-            # variable being processed, so blocks without a def/use
-            # of it pass through unchanged.
+        if label not in labels:
             newblocks[label] = blk
             continue
         _logger.debug("==== SSA block rewrite pass on %s", label)

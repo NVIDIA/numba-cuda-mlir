@@ -295,8 +295,8 @@ a tuple ``(signature, codegen)``, where:
 - The ``signature`` object should be a
   :class:`numba_cuda_mlir.cuda.typing.templates.Signature` object.
 - The ``codegen`` callable has the same signature as a :ref:`lowering function
-  <lowering-functions>` — ``(builder, target, args, kwargs)`` — and is
-  responsible for emitting MLIR for the call.
+  <lowering-functions>` — ``(builder, signature, args)`` — and is responsible
+  for emitting MLIR for the call and returning its result.
 
 An example of an intrinsic:
 
@@ -308,18 +308,17 @@ An example of an intrinsic:
 
    @extending.intrinsic
    def do_nothing(typingctx, x):
-       def codegen(builder, target, args, kwargs):
+       def codegen(builder, signature, args):
            true = arith.constant(result=T.bool(), value=1)
            cf.assert_(true, "This should not be executed")
-           builder.store_var(target, builder.load_var(args[0]))
+           return args[0]
 
        return x(x), codegen
 
 The signature ``x(x)`` constructs a Numba ``Signature`` from the argument
 type ``x`` (the return type) and the parameter types ``(x,)``. Inside the
-``codegen``, ``builder.load_var`` and ``builder.store_var`` are the canonical
-ways to read inputs and write the result; see :ref:`lowering-builder` for the
-full builder API.
+``codegen``, ``args`` holds the lowered operands and the return value becomes
+the result of the call; see :ref:`lowering-builder` for the full builder API.
 
 
 Type inference for callables
@@ -413,7 +412,7 @@ API reference
    Register ``func`` as a compiler intrinsic. ``func`` must accept a typing
    context followed by the argument types, and return a tuple
    ``(signature, codegen)`` where ``codegen`` is a lowering function of the
-   form ``(builder, target, args, kwargs)``.
+   form ``(builder, signature, args)`` returning the lowered result.
 
    ``intrinsic`` is re-exported from
    :py:mod:`numba_cuda_mlir.numba_cuda.extending`. In Numba-CUDA-MLIR, the

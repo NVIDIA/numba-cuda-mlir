@@ -2261,6 +2261,23 @@ extern "C" __global__ void
             return value
         return self.lower_cast(source_type, target_type, value)
 
+    def _cast_call_result(self, return_type, target, result):
+        """Convert a call result to the type its destination was inferred as.
+
+        The implementation produces the signature's return type, which need not
+        be the type the assignment target holds. Only scalar results convert:
+        aggregates and compile-time values reach their destination unchanged
+        because no conversion is defined for them.
+        """
+        if not isinstance(result, ir.Value):
+            return result
+        if return_type in (types.none, types.void):
+            return result
+        destination_type = self.get_numba_type(target.name)
+        if destination_type is None:
+            return result
+        return self._cast_call_value(return_type, destination_type, result)
+
     def _materialize_call_default(self, value, target_type):
         if isinstance(target_type, types.Omitted):
             target_type = self.context.typing_context.resolve_value_type(target_type.value)
@@ -2521,7 +2538,9 @@ extern "C" __global__ void
             else:
                 result = builder(self, implementation_signature, values)
             if store and target is not None:
-                self.store_var(target, result)
+                self.store_var(
+                    target, self._cast_call_result(signature.return_type, target, result)
+                )
             return
         deferred_receiver = None
         self._warn_legacy_lowering(builder)

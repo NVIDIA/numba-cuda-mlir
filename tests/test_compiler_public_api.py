@@ -146,7 +146,7 @@ def test_compile_ptx_target_without_cuda(driver_mode, default_cc):
         err, archs = nvrtc.nvrtcGetSupportedArchs()
         assert err == nvrtc.nvrtcResult.NVRTC_SUCCESS
         lowest_cc = min((arch // 10, arch % 10) for arch in archs)
-        default_cc = max((7, 5), config.CUDA_DEFAULT_PTX_CC, lowest_cc)
+        default_cc = max((7, 0), config.CUDA_DEFAULT_PTX_CC, lowest_cc)
         default_chip = f"sm_{default_cc[0]}{default_cc[1]}"
         for func in (kernel, composed, overloaded):
             ptx, resty = cuda.compile_ptx(func, (types.float32[::1],))

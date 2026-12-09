@@ -374,7 +374,7 @@ def compile_ptx(
     )
 
 
-_MIN_DEFAULT_PTX_CC = (7, 5)
+_MIN_DEFAULT_PTX_CC = (7, 0)
 
 
 def _get_default_ptx_cc():

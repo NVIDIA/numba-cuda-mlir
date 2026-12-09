@@ -1701,9 +1701,9 @@ class RangeObject:
     def get_iterator(self, lower):
         iterator = RangeObject.from_value(self._value, signed=self._signed)
         with lower.alloca_insertion_point():
-            iterator._count_memref = memref.alloca(T.memref(1, T.i64()), [], [])
+            iterator._index_memref = memref.alloca(T.memref(1, T.i64()), [], [])
             iterator._iter_memref = memref.alloca(T.memref(1, self._value.type.body[0]), [], [])
-        memref.store(self.count, iterator._count_memref, [index_of(0)])
+        memref.store(int_of(0, ty=T.i64()), iterator._index_memref, [index_of(0)])
         memref.store(self.start, iterator._iter_memref, [index_of(0)])
         return iterator
 
@@ -1721,9 +1721,11 @@ class RangeObject:
 
     @property
     def count(self) -> ir.Value:
-        if hasattr(self, "_count_memref"):
-            return memref.load(self._count_memref, [index_of(0)])
         return llvm.extractvalue(T.i64(), self._value, [3])
+
+    @property
+    def index(self) -> ir.Value:
+        return memref.load(self._index_memref, [index_of(0)])
 
     @property
     def iter(self) -> ir.Value:
@@ -1733,25 +1735,25 @@ class RangeObject:
         """
         Compute (value, is_valid) and update internal state.
         """
-        zero = int_of(0, T.i64())
         one = int_of(1, T.i64())
 
-        current_count = self.count
-        is_valid = arith.cmpi(predicate=arith.CmpIPredicate.ne, lhs=current_count, rhs=zero)
+        current_index = self.index
+        count = self.count
+        is_valid = arith.cmpi(predicate=arith.CmpIPredicate.ult, lhs=current_index, rhs=count)
         current_value = self.iter
 
         # Compute updated state (predicated without control flow)
-        decremented = arith.subi(lhs=current_count, rhs=one)
+        next_index = arith.addi(lhs=current_index, rhs=one)
         next_value = arith.addi(lhs=current_value, rhs=self.step)
-        updated_count = arith.select(
-            condition=is_valid, true_value=decremented, false_value=current_count
+        updated_index = arith.select(
+            condition=is_valid, true_value=next_index, false_value=current_index
         )
         updated_iter = arith.select(
             condition=is_valid, true_value=next_value, false_value=current_value
         )
 
         # Store updates
-        memref.store(updated_count, self._count_memref, [index_of(0)])
+        memref.store(updated_index, self._index_memref, [index_of(0)])
         memref.store(updated_iter, self._iter_memref, [index_of(0)])
 
         return IterResult(current_value, is_valid)

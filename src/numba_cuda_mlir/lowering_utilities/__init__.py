@@ -1060,7 +1060,13 @@ def guard_zero_division(builder, divisor: ir.Value):
     ``fastmath`` promises finite floating-point operands, so a zero divisor is
     a broken promise rather than an error to report. Integer division carries
     no such promise and stays checked.
+
+    The error code travels to the host in a global owned by the GPU module, so
+    a host compilation has nowhere to record one and is left alone.
     """
+    if builder._mlir_gpu_module is None:
+        return
+
     error_model = getattr(builder.context, "error_model", None)
     if error_model is None or not error_model.raise_on_fp_zero_division:
         return

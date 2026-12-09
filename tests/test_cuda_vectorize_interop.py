@@ -190,12 +190,13 @@ def test_other_device_input_output_and_resource_rejected():
 
 def test_nondefault_producer_and_execution_streams():
     cp = pytest.importorskip("cupy")
+    square = square_ufunc()
     producer = cp.cuda.Stream(non_blocking=True)
+    execution = cuda.stream()
     with producer:
         values = cp.arange(128, dtype=cp.float32)
         values *= 3
-    execution = cuda.stream()
-    result = square_ufunc()(values, stream=execution)
+        result = square(values, stream=execution)
     assert isinstance(result, cp.ndarray)
     execution.synchronize()
     observed = cp.asnumpy(result)

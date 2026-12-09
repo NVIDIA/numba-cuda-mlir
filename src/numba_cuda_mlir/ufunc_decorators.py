@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 from numba_cuda_mlir.decorators import _check_conflicting_annotations
-from numba_cuda_mlir.vectorizers import CUDAUFuncDispatcher
 
 
 def vectorize(ftylist_or_function=(), target="cuda", **kws):
@@ -26,6 +25,8 @@ def vectorize(ftylist_or_function=(), target="cuda", **kws):
     def wrap(func):
         if target != "cuda":
             raise ValueError(f"Unsupported target: {target}")
+        from numba_cuda_mlir.vectorizers import CUDAUFuncDispatcher
+
         dispatcher = CUDAUFuncDispatcher(
             func, identity=identity, cache=cache, targetoptions=kws.copy()
         )

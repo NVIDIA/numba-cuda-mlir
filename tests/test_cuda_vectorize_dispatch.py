@@ -35,6 +35,14 @@ def test_explicit_vectorize_from_cold_process():
     )
 
 
+@pytest.mark.parametrize(
+    "module_name",
+    ["numba_cuda_mlir.ufunc_decorators", "numba_cuda_mlir.vectorizers"],
+)
+def test_vectorize_modules_import_before_cuda(module_name):
+    run_in_subprocess(f"import {module_name}")
+
+
 def test_vectorize_explicit_signature_conflicts_with_annotations():
     def add(a, b):
         return a + b

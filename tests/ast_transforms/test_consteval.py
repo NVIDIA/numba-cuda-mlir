@@ -191,7 +191,21 @@ def test_consteval_type_compared_with_value_raises_343(tmp_path, expr):
         kernel.compile("void(float32[:], int32)")
 
 
-@pytest.mark.parametrize("expr", ["x", "not x", "bool(x)", "x and True", "1 if x else 0"])
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "x",
+        "not x",
+        "bool(x)",
+        "x and True",
+        "1 if x else 0",
+        "False or x",
+        "not (False or x)",
+        "(False or x) and True",
+        "0 if False else x",
+        "not (False or x,)[0]",
+    ],
+)
 def test_consteval_type_as_truth_value_raises_343(tmp_path, expr):
     """A type's truth value says nothing about the runtime value, so it raises."""
     kernel = _kernel_from_source(tmp_path, f"    if consteval({expr}):\n")
@@ -212,6 +226,8 @@ def test_consteval_type_as_truth_value_raises_343(tmp_path, expr):
         "    y = 1 if consteval(x) else 0\n    if y:\n",
         "    y = not consteval(x)\n    if y:\n",
         "    y = consteval(x) or 1\n    if y:\n",
+        "    if consteval(consteval(False or x)):\n",
+        "    y = bool(consteval(x))\n    if y:\n",
     ],
 )
 def test_consteval_type_truth_tested_outside_the_call_raises_343(tmp_path, test_lines):
@@ -237,6 +253,33 @@ def test_consteval_value_truth_tested_outside_the_call_folds_343(tmp_path, test_
     kernel = _kernel_from_source(tmp_path, test_lines)
     source = kernel.compile("void(float32[:], int32)").metadata["transformed_source"]
     assert "consteval" not in source.split("def kernel", 1)[1]
+
+
+_T_IS_INT32 = "    if consteval(t == numba_cuda_mlir.types.int32):\n"
+
+
+@pytest.mark.parametrize(
+    "test_lines",
+    [
+        "    t = consteval(False or x)\n" + _T_IS_INT32,
+        "    t = consteval(True and x)\n" + _T_IS_INT32,
+        "    t = consteval(x if True else 0)\n" + _T_IS_INT32,
+        "    if consteval(True or x):\n",
+        "    if consteval(not (False and x)):\n",
+        "    if consteval(not (False if True else x)):\n",
+    ],
+)
+def test_consteval_type_operand_whose_truth_value_is_unused_folds_343(tmp_path, test_lines):
+    """``and``/``or`` and a conditional expression truth-test only the operands Python uses.
+
+    The final ``and``/``or`` operand is returned without a truth test, and a short-circuited
+    operand or an unselected branch is never evaluated.
+    """
+    kernel = _kernel_from_source(tmp_path, test_lines)
+    source = kernel.compile("void(float32[:], int32)").metadata["transformed_source"]
+    body = source.split("def kernel", 1)[1]
+    assert "consteval(" not in body
+    assert "arr[0] = 1.0" in body
 
 
 def test_consteval_type_checks_still_fold_343():

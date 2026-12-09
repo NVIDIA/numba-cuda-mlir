@@ -114,14 +114,34 @@ class _TypeAsValueChecker(ast.NodeVisitor):
             return _UNSET  # the evaluation proper reports the error
 
     def _type_of(self, node: ast.expr):
-        """The Numba type ``node`` names, for a name or attribute chain such as ``arr.dtype``."""
-        root = node
-        while isinstance(root, ast.Attribute):
-            root = root.value
-        if not isinstance(root, ast.Name):
-            return None
+        """The Numba type ``node`` evaluates to, such as a parameter or ``arr.dtype``, or None."""
         value = self._value(node)
         return value if _is_numba_type(value) else None
+
+    def _truth_value(self, node: ast.expr) -> bool | None:
+        """The truth value of ``node`` at compile time, or None if it is not known."""
+        value = self._value(node)
+        if value is _UNSET or _is_numba_type(value):
+            return None
+        try:
+            return bool(value)
+        except Exception:
+            return None
+
+    def _evaluated_operands(self, node: ast.BoolOp) -> list[ast.expr]:
+        """The ``and``/``or`` operands Python evaluates, up to a known short-circuit."""
+        short_circuit = isinstance(node.op, ast.Or)
+        for i, value in enumerate(node.values[:-1]):
+            if self._truth_value(value) is short_circuit:
+                return node.values[: i + 1]
+        return node.values
+
+    def _evaluated_branches(self, node: ast.IfExp) -> list[ast.expr]:
+        """The branches of a conditional expression that its test can select."""
+        test = self._truth_value(node.test)
+        if test is None:
+            return [node.body, node.orelse]
+        return [node.body if test else node.orelse]
 
     def _error(self, node: ast.expr, numba_type, problem: str) -> ConstevalError:
         name = ast.unparse(node)
@@ -133,6 +153,20 @@ class _TypeAsValueChecker(ast.NodeVisitor):
         )
 
     def _check_truth(self, node: ast.expr) -> None:
+        """Reject a truth test of ``node`` whose truth value would come from a Numba type.
+
+        ``and``/``or`` return an operand and a conditional expression returns a branch, so the
+        truth test reaches the final operand, if it is evaluated, and each branch that can be
+        selected. The other operands are checked where they are visited.
+        """
+        if isinstance(node, ast.BoolOp):
+            if self._evaluated_operands(node)[-1] is node.values[-1]:
+                self._check_truth(node.values[-1])
+            return
+        if isinstance(node, ast.IfExp):
+            for branch in self._evaluated_branches(node):
+                self._check_truth(branch)
+            return
         numba_type = self._type_of(node)
         if numba_type is not None:
             raise self._error(
@@ -163,13 +197,17 @@ class _TypeAsValueChecker(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_BoolOp(self, node: ast.BoolOp) -> None:
-        for value in node.values:
-            self._check_truth(value)
-        self.generic_visit(node)
+        """``and``/``or`` truth-test each evaluated operand but the last, which is the result."""
+        for value in self._evaluated_operands(node):
+            if value is not node.values[-1]:
+                self._check_truth(value)
+            self.visit(value)
 
     def visit_IfExp(self, node: ast.IfExp) -> None:
         self._check_truth(node.test)
-        self.generic_visit(node)
+        self.visit(node.test)
+        for branch in self._evaluated_branches(node):
+            self.visit(branch)
 
     def visit_Call(self, node: ast.Call) -> None:
         func = node.func
@@ -253,8 +291,8 @@ class ConstevalTransformer(ast.NodeTransformer):
         self.targetoptions = targetoptions or {}
         self.argtypes = argtypes or ()
         self.param_type_map = self._build_param_type_map(func, self.argtypes)
-        # consteval arguments in an ``if``/``while`` test, whose truth value picks the branch
-        self._truth_tests: list[ast.expr] = []
+        # consteval calls whose value is truth-tested, such as in an ``if``/``while`` test
+        self._truth_tests: list[ast.Call] = []
 
     def _build_param_type_map(self, func: Callable, argtypes: tuple) -> dict:
         """Build a mapping from parameter names to their Numba types."""
@@ -288,9 +326,11 @@ class ConstevalTransformer(ast.NodeTransformer):
             return node.func.attr in self.CONSTEVAL_NAMES
         return False
 
-    def _eval_expr(self, node: ast.expr) -> any:
-        """Evaluate an AST expression node using the current context."""
-        truth_test = any(node is test for test in self._truth_tests)
+    def _eval_expr(self, node: ast.expr, truth_test: bool = False) -> any:
+        """Evaluate an AST expression node using the current context.
+
+        ``truth_test`` says that the caller uses the value's truth value.
+        """
         # Pre-process: replace current_target_options() calls with context reference
         node = TargetOptionsReplacer().visit(copy.deepcopy(node))
         ast.fix_missing_locations(node)
@@ -325,7 +365,8 @@ class ConstevalTransformer(ast.NodeTransformer):
         if len(node.args) != 1 or node.keywords:
             raise ConstevalError("consteval expects exactly one positional argument")
 
-        value = self._eval_expr(node.args[0])
+        truth_test = any(node is call for call in self._truth_tests)
+        value = self._eval_expr(node.args[0], truth_test)
         self.modified = True
         return ast.copy_location(self._value_expr(value), node)
 
@@ -624,29 +665,30 @@ class ConstevalTransformer(ast.NodeTransformer):
         # Don't process decorators - they're not part of the function body
         return node
 
-    def _truth_tested_args(self, node: ast.expr) -> list[ast.expr]:
-        """Arguments of the ``consteval(...)`` calls whose truth value ``node``'s truth value uses.
+    def _truth_tested_calls(self, node: ast.expr) -> list[ast.Call]:
+        """The ``consteval(...)`` calls whose truth value ``node``'s truth value uses.
 
         That is ``node`` itself, the operand of ``not``, every operand of ``and``/``or``, and both
-        branches of a conditional expression.
+        branches of a conditional expression. Calls are marked rather than their arguments,
+        because visiting a nested ``consteval`` call replaces the enclosing call's argument.
         """
         if self._is_consteval_call(node):
-            return list(node.args[:1]) if len(node.args) == 1 else []
+            return [node]
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            return self._truth_tested_args(node.operand)
+            return self._truth_tested_calls(node.operand)
         if isinstance(node, ast.BoolOp):
-            return [arg for value in node.values for arg in self._truth_tested_args(value)]
+            return [call for value in node.values for call in self._truth_tested_calls(value)]
         if isinstance(node, ast.IfExp):
             return [
-                arg
+                call
                 for part in (node.test, node.body, node.orelse)
-                for arg in self._truth_tested_args(part)
+                for call in self._truth_tested_calls(part)
             ]
         return []
 
     def _visit_truth_tested(self, node: ast.AST, tests: list[ast.expr], visit: Callable):
-        """Visit ``node`` with the consteval arguments that ``tests`` truth-test marked."""
-        marked = [arg for test in tests for arg in self._truth_tested_args(test)]
+        """Visit ``node`` with the consteval calls that ``tests`` truth-test marked."""
+        marked = [call for test in tests for call in self._truth_tested_calls(test)]
         self._truth_tests.extend(marked)
         try:
             return visit(node)
@@ -654,7 +696,7 @@ class ConstevalTransformer(ast.NodeTransformer):
             del self._truth_tests[len(self._truth_tests) - len(marked) :]
 
     def _visit_test(self, test: ast.expr) -> ast.expr:
-        """Visit an ``if``/``while`` test, marking the consteval arguments it truth-tests."""
+        """Visit an ``if``/``while`` test, marking the consteval calls it truth-tests."""
         return self._visit_truth_tested(test, [test], self.visit)
 
     def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.AST:
@@ -692,10 +734,24 @@ class ConstevalTransformer(ast.NodeTransformer):
         node.orelse = self._process_statement_list(node.orelse)
         return node
 
+    def _is_builtin_bool_call(self, node: ast.Call) -> bool:
+        func = node.func
+        return (
+            isinstance(func, ast.Name)
+            and func.id == "bool"
+            and self.context.get("bool", bool) is bool
+            and len(node.args) == 1
+            and not node.keywords
+        )
+
     def visit_Call(self, node: ast.Call) -> ast.AST:
         """Transform consteval calls to constants."""
         # First visit children (for nested calls)
-        node = self.generic_visit(node)
+        if self._is_builtin_bool_call(node):
+            # ``bool(consteval(...))`` truth-tests the consteval value.
+            node = self._visit_truth_tested(node, [node.args[0]], self.generic_visit)
+        else:
+            node = self.generic_visit(node)
 
         if not self._is_consteval_call(node):
             return node

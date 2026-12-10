@@ -3465,6 +3465,15 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         """
         from numba_cuda_mlir import mlir_compiler
         from numba_cuda_mlir.compiler import CompileResult
+        from numba_cuda_mlir.tools import format_arch, resolve_target_options
+
+        targetoptions = self.targetoptions.copy()
+        caller_flags = targetconfig.ConfigStack.top_or_none()
+        caller_cc = getattr(caller_flags, "compute_capability", None)
+        if caller_cc is not None:
+            targetoptions["chip"] = format_arch(caller_cc)
+            targetoptions["_compile_output"] = "ptx"
+        resolve_target_options(targetoptions)
 
         self._ensure_dispatcher_state()
         argtypes, return_type = sigutils.normalize_signature(sig)
@@ -3472,7 +3481,10 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         if argtypes in self.overloads:
             cached = self.overloads[argtypes]
             self._check_cached_device_return(cached, return_type)
-            if abi_name is None or cached.metadata.get("device_callee_abi_name") == abi_name:
+            same_target = cached.metadata["targetoptions"]["chip"] == targetoptions["chip"]
+            if same_target and (
+                abi_name is None or cached.metadata.get("device_callee_abi_name") == abi_name
+            ):
                 if return_type is not None:
                     self._has_declared_return = True
                 return cached
@@ -3481,13 +3493,11 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
 
         if return_type is not None:
             self._has_declared_return = True
-        self._resolve_target_options()
         self._cache_misses[argtypes] += 1
 
         self._is_compiling = True
         try:
             with self._compile_profiler():
-                targetoptions = self.targetoptions.copy()
                 if abi_name is not None:
                     abi_info = dict(targetoptions.get("abi_info") or {})
                     abi_info["abi_name"] = abi_name

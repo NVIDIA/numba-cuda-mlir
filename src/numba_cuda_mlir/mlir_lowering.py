@@ -1981,13 +1981,13 @@ extern "C" __global__ void
         from numba_cuda_mlir.lowering_utilities import link
 
         py_func = overload_disp.py_func
-        cuda_func = cuda.jit(device=True)(py_func)
+        cuda_func = cuda.jit(device=True, chip=self.targetoptions["chip"])(py_func)
         folded_argtypes, call_vars, call_argtypes = self._fold_dispatcher_call_args(
             cuda_func, args, kws
         )
         unique_qualname = f"{py_func.__qualname__}_{id(overload_disp)}"
         func_name = generate_mangled_name(unique_qualname, call_argtypes)
-        cres = cuda_func.compile(folded_argtypes, abi_info={"abi_name": func_name})
+        cres = cuda_func.compile(folded_argtypes, abi_info={"abi_name": func_name}, output="ptx")
         if cres.metadata.get("has_runtime_sized_shared_memory", False):
             self.metadata["has_runtime_sized_shared_memory"] = True
 
@@ -4040,3 +4040,10 @@ class GPULower(MLIRLower):
             max_registers=self.targetoptions.get("max_registers", None),
         )
         return list(self.targetoptions.get("link", []))
+
+    def _create_linker(self, link_plan):
+        gpu_target = resolve_gpu_target(self.targetoptions, for_linking=True)
+        self.metadata["gpu_target"] = gpu_target
+        self._linker_config["cc"] = gpu_target["linker_cc"]
+        self._linker_config["arch"] = gpu_target["linker_arch"]
+        return super()._create_linker(link_plan)

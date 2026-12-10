@@ -525,7 +525,11 @@ extern "C" __global__ void
             chip = 'chip = "' + self.targetoptions["chip"] + '"'
             opt_level = int(self.targetoptions.get("opt_level", 2))
             flags = []
-            if self.targetoptions.get("fastmath", False):
+            from numba_cuda_mlir.fastmath import parse_fastmath
+
+            fastmath = parse_fastmath(self.targetoptions.get("fastmath", False))
+            # The target flag is all-or-nothing; subsets are per-op attributes.
+            if "fast" in fastmath.flags:
                 flags.extend(["fast"])
             features = self.targetoptions.get("features", "")
             if not features or "+ptx" not in features:
@@ -4038,6 +4042,15 @@ class GPULower(MLIRLower):
             lineinfo=self._line_only,
             ptxas_options=self.targetoptions.get("ptxas_options", None),
             max_registers=self.targetoptions.get("max_registers", None),
+        )
+        from numba_cuda_mlir.fastmath import nvvm_fastmath_options
+
+        module_flags = nvvm_fastmath_options(self.targetoptions.get("fastmath", False))
+        self._linker_config.update(
+            ftz=module_flags.get("ftz"),
+            prec_div=module_flags.get("prec_div"),
+            prec_sqrt=module_flags.get("prec_sqrt"),
+            fma=module_flags.get("fma"),
         )
         return list(self.targetoptions.get("link", []))
 

@@ -50,6 +50,8 @@ struct LLVM70Options {
   int nvvmDebugMinor = 0;
   /// Extra .bc files to link (libdevice, runtime BCs)
   llvm::SmallVector<std::string> linkLibs;
+  /// Extra nvvmCompileProgram options (e.g. "-prec-div=0" for fastmath)
+  llvm::SmallVector<std::string> nvvmOptions;
 };
 
 /// Translate a gpu.module (containing LLVM dialect ops) to PTX.
@@ -76,6 +78,12 @@ public:
 
 private:
   LLVM70IRBuilder &b;
+
+  // The LLVM 7 C API cannot set per-instruction fast-math flags, so tagFastmath
+  // names each flagged instruction __fmf.<mask>_<counter>, and the caller
+  // injects the flag keywords into the printed IR by that name.
+  unsigned fmfCounter = 0;
+  void tagFastmath(mlir::Operation *op, LLVMValueRef inst);
 
   // MLIR Value → old LLVMValueRef
   llvm::DenseMap<mlir::Value, LLVMValueRef> valueMap;

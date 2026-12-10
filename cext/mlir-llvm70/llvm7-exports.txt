@@ -127,6 +127,7 @@ LLVMInt32TypeInContext
 LLVMInt64TypeInContext
 LLVMInt8TypeInContext
 LLVMIntTypeInContext
+LLVMIsAInstruction
 LLVMMDNodeInContext
 LLVMMDStringInContext
 LLVMMetadataAsValue

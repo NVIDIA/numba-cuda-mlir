@@ -43,6 +43,9 @@ endif()
 
 if(WIN32)
   list(APPEND LLVM70_COMPILE_DEFINITIONS NOMINMAX WIN32_LEAN_AND_MEAN)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # STB_GNU_UNIQUE bypasses RTLD_LOCAL in glibc.
+  list(APPEND LLVM70_COMPILE_OPTIONS -fno-gnu-unique)
 endif()
 
 function(configure_llvm70_target target)

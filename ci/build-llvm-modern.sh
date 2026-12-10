@@ -77,6 +77,10 @@ cxx_flags="-DMLIR_PYTHON_PACKAGE_PREFIX=numba_cuda_mlir._mlir."
 if [[ "${IS_WINDOWS}" == 1 ]]; then
     # TypeIDs cross DLL boundaries on Windows, so resolve them by name.
     cxx_flags+=" -DMLIR_USE_FALLBACK_TYPE_IDS=1"
+else
+    # STB_GNU_UNIQUE bypasses RTLD_LOCAL in glibc and leaks inline/template
+    # statics to other in-process LLVM/MLIR copies.
+    cxx_flags+=" -fno-gnu-unique"
 fi
 
 cmake_args=(

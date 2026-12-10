@@ -23,15 +23,22 @@ def _preload_mlir_libs_with_deepbind():
     libs_dir = Path(__file__).parent / "_mlir" / "_mlir_libs"
 
     # CAPI first: it has no sibling DT_NEEDED so DEEPBIND applies at
-    # first load; the other libs DT_NEEDED it and reuse the handle.
+    # first load; the other libs and Python extensions DT_NEEDED it and
+    # reuse the handle. Preload the extensions too so their direct PLT
+    # calls to MLIR C API symbols are not preempted by an RTLD_GLOBAL MLIR.
     for name in (
         "libMLIRPythonCAPI-numba_cuda_mlir.so",
+        "libnanobind-numba_cuda_mlir.so",
         "libMLIRPythonSupport-numba_cuda_mlir.so",
         "libMLIRToLLVM70.so",
     ):
         lib = libs_dir / name
         if lib.exists():
             _mlir_deepbind_handles.append(ctypes.CDLL(str(lib), mode=mode))
+    if libs_dir.is_dir():
+        _mlir_deepbind_handles.extend(
+            ctypes.CDLL(str(ext), mode=mode) for ext in sorted(libs_dir.glob("_*.so"))
+        )
 
 
 _preload_mlir_libs_with_deepbind()

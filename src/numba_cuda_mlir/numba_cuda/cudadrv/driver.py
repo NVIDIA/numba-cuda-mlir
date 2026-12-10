@@ -1810,7 +1810,9 @@ class OwnedPointer:
                 mem.refct -= 1
                 assert mem.refct >= 0
                 if mem.refct == 0:
-                    mem.free()
+                    finalizer = getattr(mem, "_finalizer", None)
+                    if finalizer is None or finalizer.alive:
+                        mem.free()
             except ReferenceError:
                 # ignore reference error here
                 pass

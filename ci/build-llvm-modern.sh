@@ -79,8 +79,12 @@ if [[ "${IS_WINDOWS}" == 1 ]]; then
     cxx_flags+=" -DMLIR_USE_FALLBACK_TYPE_IDS=1"
 else
     # STB_GNU_UNIQUE bypasses RTLD_LOCAL in glibc and leaks inline/template
-    # statics to other in-process LLVM/MLIR copies.
-    cxx_flags+=" -fno-gnu-unique"
+    # statics to other in-process LLVM/MLIR copies. Only GCC needs this flag;
+    # Clang already emits STB_WEAK by default and rejects -fno-gnu-unique.
+    read -r -a cxx_cmd <<< "${CXX:-c++}"
+    if "${cxx_cmd[@]}" -fno-gnu-unique -x c++ -c /dev/null -o /dev/null 2>/dev/null; then
+        cxx_flags+=" -fno-gnu-unique"
+    fi
 fi
 
 cmake_args=(

@@ -5,6 +5,7 @@ import operator
 
 from numba_cuda_mlir._mlir import ir
 from numba_cuda_mlir._mlir.dialects import arith, cf, func, math
+from numba_cuda_mlir.argument_packer import ArgPacker
 from numba_cuda_mlir.lowering_utilities import constant, get_or_insert_function
 from numba_cuda_mlir import mlir_lowering
 from numba_cuda_mlir.numba_cuda import types
@@ -16,12 +17,12 @@ from numba_cuda_mlir.tools import generate_mangled_name
 
 class Lower(mlir_lowering.MLIRLower):
     def setup_func_op(self):
-        args = [self.get_mlir_type(arg) for arg in self.fndesc.argtypes]
-        results = (
-            []
-            if isinstance(self.fndesc.restype, types.NoneType)
-            else [self.get_return_type(self.fndesc.restype)]
+        self._arg_packer = self.context.get_arg_packer(self.fndesc.argtypes)
+        self._return_packer = ArgPacker(
+            self.context.data_model_manager, (self.fndesc.restype,), representation="return"
         )
+        args = self._arg_packer.argument_types
+        results = self._return_packer.argument_types
         name = generate_mangled_name(self.fndesc.qualname, self.fndesc.argtypes)
         self.metadata["host_symbol_name"] = name
         with ir.InsertionPoint(self.mlir_module.body):

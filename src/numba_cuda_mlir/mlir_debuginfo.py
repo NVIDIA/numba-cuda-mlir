@@ -402,7 +402,7 @@ def _union_di_type(numba_type):
         "DW_TAG_structure_type",
         name="variant_wrapper_struct",
         size_bits=2 * size_bits,
-        elements=[discriminator, variant_part],
+        elements=[variant_part],
         identifier=f"variant-wrapper-{variant_key}",
     )
 

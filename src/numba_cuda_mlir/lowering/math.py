@@ -220,13 +220,13 @@ def _operator_mapping() -> dict:
             _make_fcmp(arith.CmpFPredicate.OEQ),
             _make_icmp(arith.CmpIPredicate.eq),
             _make_icmp(arith.CmpIPredicate.eq),
-            None,
+            complex_dialect.eq,
         ),
         operator.ne: OpForType(
             _make_fcmp(arith.CmpFPredicate.UNE),
             _make_icmp(arith.CmpIPredicate.ne),
             _make_icmp(arith.CmpIPredicate.ne),
-            None,
+            complex_dialect.neq,
         ),
         operator.rshift: OpForType(
             None,
@@ -291,6 +291,8 @@ def pow_cg(builder, target, args, kwargs):
     target_type = builder.get_numba_type(target.name)
     target_mlir_type = builder.get_mlir_type(target_type)
     lhs, rhs = args
+    lhs_numba_type = builder.get_numba_type(lhs.name)
+    rhs_numba_type = builder.get_numba_type(rhs.name)
     lhs, rhs = builder.load_var(lhs), builder.load_var(rhs)
     lhs_mlir_type, rhs_mlir_type = lhs.type, rhs.type
     match (lhs_mlir_type, rhs_mlir_type):
@@ -305,16 +307,23 @@ def pow_cg(builder, target, args, kwargs):
             if rhs_mlir_type.width != 32:
                 rhs = convert(rhs, T.i32())
             op = math_dialect.fpowi
+        case (ir.IntegerType(), ir.FloatType()):
+            lhs = _convert_operand(lhs, lhs_numba_type, target_type, target_mlir_type)
+            rhs = builder.mlir_convert(rhs, target_mlir_type)
+            op = math_dialect.powf
         case (ir.IntegerType(), ir.IntegerType()):
-            rhs = builder.mlir_convert(rhs, lhs_mlir_type)
-            op = ipowi
-        case (ir.ComplexType(), ir.ComplexType()):
-            op = complex_dialect.pow
-        case (ir.ComplexType(), ir.IntegerType()):
-            op = complex_dialect.powi
-        case (ir.ComplexType(), ir.FloatType()):
+            lhs = _convert_operand(lhs, lhs_numba_type, target_type, target_mlir_type)
+            rhs = _convert_operand(rhs, rhs_numba_type, target_type, target_mlir_type)
+            # Both operands are now at target_type, so that is the exponent's
+            # signedness.
+            op = functools.partial(ipowi, signed=target_type.signed)
+        case (ir.ComplexType(), ir.ComplexType()) | (ir.ComplexType(), ir.FloatType()):
+            lhs = builder.mlir_convert(lhs, target_mlir_type)
             rhs = builder.mlir_convert(rhs, target_mlir_type)
             op = complex_dialect.pow
+        case (ir.ComplexType(), ir.IntegerType()):
+            lhs = builder.mlir_convert(lhs, target_mlir_type)
+            op = complex_dialect.powi
         case _:
             raise ValueError(f"Unsupported types: {lhs_mlir_type} and {rhs_mlir_type}")
 
@@ -414,8 +423,10 @@ def _bin_op_cg(op, builder, target, args, kwargs):
 
     trace("op: %s, target_mlir_type: %s", op, target_mlir_type)
     if found_op := _get_operation_for_op_and_type(op, unified_type, is_unsigned):
-        info, op = found_op
-        assert op is not None, "Expected operation"
+        info, operation = found_op
+        if operation is None:
+            raise ValueError(f"No operation found for {op=} and {unified_type=}")
+        op = operation
         if info.cast_to_return_type:
             lhs = _convert_operand(lhs, lhs_type, target_type, target_mlir_type)
             rhs = _convert_operand(rhs, rhs_type, target_type, target_mlir_type)

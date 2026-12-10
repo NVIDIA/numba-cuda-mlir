@@ -251,3 +251,45 @@ def test_scalar_operand_passes_by_value_without_h2d_transfer(monkeypatch):
     monkeypatch.setattr(driver, "cuMemcpyHtoDAsync", forbid)
     result = add(values, 2.5)
     np.testing.assert_array_equal(from_gpu(result), [3.5, 4.5, 5.5])
+
+
+def test_worker_thread_stream_owner_retained_by_result():
+    import threading
+    import weakref
+
+    from numba_cuda_mlir import _ufunc_storage as storage
+
+    out = {}
+
+    def storage_worker():
+        stream = cuda.stream()
+        out["ref"] = weakref.ref(stream)
+        with storage.Storage(stream=stream) as owner:
+            out["view"] = owner.allocate((4,), np.float32)
+        stream.synchronize()
+
+    thread = threading.Thread(target=storage_worker)
+    thread.start()
+    thread.join()
+
+    gc.collect()
+    if Device().properties.memory_pools_supported:
+        assert out["ref"]() is not None
+    out.pop("view")
+    gc.collect()
+    assert out["ref"]() is None
+
+    square = square_ufunc()
+    values = to_gpu(np.array([2.0, -3.0], dtype=np.float32))
+    result_box = {}
+
+    def ufunc_worker():
+        stream = cuda.stream()
+        result_box["result"] = square(values, stream=stream)
+        stream.synchronize()
+
+    thread = threading.Thread(target=ufunc_worker)
+    thread.start()
+    thread.join()
+    gc.collect()
+    np.testing.assert_array_equal(from_gpu(result_box["result"]), [4.0, 9.0])

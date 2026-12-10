@@ -22,11 +22,12 @@ def is_scalar(obj):
 
 class Storage:
     def __init__(self, stream=0, memory_resource=None):
+        self.device_id = cuda.current_context().device.id
+        Device(self.device_id).set_current()
         self.stream = _to_core_stream(stream)
         self._sync_on_exit = not stream
         # DLPack and CAI use 1 for the legacy default stream; CUDA uses 0.
         self.protocol_stream_ptr = int(self.stream.handle) or 1
-        self.device_id = cuda.current_context().device.id
         self.resource = memory_resource
         self.retained = []
         if memory_resource is not None:

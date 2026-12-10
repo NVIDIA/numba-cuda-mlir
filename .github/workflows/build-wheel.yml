@@ -183,8 +183,8 @@ jobs:
       - name: Build isolation-test libraries
         if: ${{ startsWith(inputs.host-platform, 'linux') }}
         run: |
-          make -C tests/data fake_mlir_shim.so fake_mlir_capi.so fake_gnu_unique.so
-          cp tests/data/fake_mlir_shim.so tests/data/fake_mlir_capi.so tests/data/fake_gnu_unique.so dist/
+          make -C tests/data
+          cp tests/data/*.so dist/
 
       - name: Upload numba-cuda-mlir build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -192,7 +192,5 @@ jobs:
           name: ${{ env.NUMBA_CUDA_MLIR_CUDA_ARTIFACT_NAME }}
           path: |
             dist/*.whl
-            dist/fake_mlir_shim.so
-            dist/fake_mlir_capi.so
-            dist/fake_gnu_unique.so
+            dist/*.so
           if-no-files-found: error

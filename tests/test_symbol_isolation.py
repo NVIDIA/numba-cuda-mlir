@@ -20,6 +20,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 _SHT_DYNSYM = 11
+_STB_LOCAL = 0
 _STB_WEAK = 2
 _STB_GNU_UNIQUE = 10
 _STT_OBJECT = 1
@@ -55,9 +56,12 @@ def _parse_elf64_defined_dynsyms(path: Path) -> list[tuple[str, int, int]]:
             )
             if st_shndx == 0:
                 continue
+            bind = st_info >> 4
+            if bind == _STB_LOCAL:
+                continue
             end = strtab.index(b"\x00", st_name)
             name = strtab[st_name:end].decode("utf-8", errors="replace")
-            result.append((name, st_info >> 4, st_info & 0xF))
+            result.append((name, bind, st_info & 0xF))
     return result
 
 

@@ -248,66 +248,6 @@ class TestCmathSqrt:
         )
 
 
-class TestCmathAcos:
-    def test_acos_f32(self, cmath_module):
-        testing.filecheck(
-            """
-            CHECK-LABEL: func.func private @cmath_acos_type_f32(
-            CHECK-SAME: %{{.*}}: f32, %{{.*}}: f32) -> (f32, f32)
-            CHECK-SAME: attributes {alwaysinline}
-            CHECK: math.isinf %{{.*}} : f32
-            CHECK: math.isnan %{{.*}} : f32
-            CHECK: math.atan2 %{{.*}}, %{{.*}} : f32
-            CHECK: return %{{.*}}, %{{.*}} : f32, f32
-            """,
-            cmath_module,
-        )
-
-    def test_acos_f64(self, cmath_module):
-        testing.filecheck(
-            """
-            CHECK-LABEL: func.func private @cmath_acos_type_f64(
-            CHECK-SAME: %{{.*}}: f64, %{{.*}}: f64) -> (f64, f64)
-            CHECK-SAME: attributes {alwaysinline}
-            CHECK: math.isinf %{{.*}} : f64
-            CHECK: math.isnan %{{.*}} : f64
-            CHECK: math.atan2 %{{.*}}, %{{.*}} : f64
-            CHECK: return %{{.*}}, %{{.*}} : f64, f64
-            """,
-            cmath_module,
-        )
-
-
-class TestCmathAcosh:
-    def test_acosh_f32(self, cmath_module):
-        testing.filecheck(
-            """
-            CHECK-LABEL: func.func private @cmath_acosh_type_f32(
-            CHECK-SAME: %{{.*}}: f32, %{{.*}}: f32) -> (f32, f32)
-            CHECK-SAME: attributes {alwaysinline}
-            CHECK: math.isinf %{{.*}} : f32
-            CHECK: math.isnan %{{.*}} : f32
-            CHECK: math.atan2 %{{.*}}, %{{.*}} : f32
-            CHECK: return %{{.*}}, %{{.*}} : f32, f32
-            """,
-            cmath_module,
-        )
-
-    def test_acosh_f64(self, cmath_module):
-        testing.filecheck(
-            """
-            CHECK-LABEL: func.func private @cmath_acosh_type_f64(
-            CHECK-SAME: %{{.*}}: f64, %{{.*}}: f64) -> (f64, f64)
-            CHECK-SAME: attributes {alwaysinline}
-            CHECK: math.isinf %{{.*}} : f64
-            CHECK: math.isnan %{{.*}} : f64
-            CHECK: math.atan2 %{{.*}}, %{{.*}} : f64
-            CHECK: return %{{.*}}, %{{.*}} : f64, f64
-            """,
-            cmath_module,
-        )
-
-
 class TestCmathAtan:
     def test_atan_f32(self, cmath_module):
         testing.filecheck(
@@ -338,6 +278,36 @@ class TestCmathAtan:
         )
 
 
+class TestCmathAtanh:
+    def test_atanh_f32(self, cmath_module):
+        testing.filecheck(
+            """
+            CHECK-LABEL: func.func private @cmath_atanh_type_f32(
+            CHECK-SAME: %{{.*}}: f32, %{{.*}}: f32) -> (f32, f32)
+            CHECK-SAME: attributes {alwaysinline}
+            CHECK: math.isinf %{{.*}} : f32
+            CHECK: math.isnan %{{.*}} : f32
+            CHECK: math.atan2 %{{.*}}, %{{.*}} : f32
+            CHECK: return %{{.*}}, %{{.*}} : f32, f32
+            """,
+            cmath_module,
+        )
+
+    def test_atanh_f64(self, cmath_module):
+        testing.filecheck(
+            """
+            CHECK-LABEL: func.func private @cmath_atanh_type_f64(
+            CHECK-SAME: %{{.*}}: f64, %{{.*}}: f64) -> (f64, f64)
+            CHECK-SAME: attributes {alwaysinline}
+            CHECK: math.isinf %{{.*}} : f64
+            CHECK: math.isnan %{{.*}} : f64
+            CHECK: math.atan2 %{{.*}}, %{{.*}} : f64
+            CHECK: return %{{.*}}, %{{.*}} : f64, f64
+            """,
+            cmath_module,
+        )
+
+
 class TestAllFunctionsPresent:
     @pytest.mark.parametrize(
         "func_name",
@@ -356,12 +326,14 @@ class TestAllFunctionsPresent:
             "cmath_rect_type_f64",
             "cmath_sqrt_type_f32",
             "cmath_sqrt_type_f64",
-            "cmath_acos_type_f32",
-            "cmath_acos_type_f64",
-            "cmath_acosh_type_f32",
-            "cmath_acosh_type_f64",
+            "cmath_asin_type_f32",
+            "cmath_asin_type_f64",
+            "cmath_asinh_type_f32",
+            "cmath_asinh_type_f64",
             "cmath_atan_type_f32",
             "cmath_atan_type_f64",
+            "cmath_atanh_type_f32",
+            "cmath_atanh_type_f64",
         ],
     )
     def test_function_exists(self, cmath_module, func_name):

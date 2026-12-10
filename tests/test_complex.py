@@ -8,6 +8,7 @@ import pytest
 
 from numba_cuda_mlir.numba_cuda import types
 from numba_cuda_mlir import cuda
+from numba_cuda_mlir.errors import TypingError
 
 
 def test_complex32_signature():
@@ -190,3 +191,82 @@ def test_integer_to_complex_preserves_signedness(conversion, source, expected):
     kernel[1, 1](inp, out)
 
     np.testing.assert_equal(out[0], expected)
+
+
+NAN = float("nan")
+
+# (lhs, rhs, lhs == rhs). The zero and NaN rows distinguish an IEEE comparison
+# of the components from a comparison of their bit patterns.
+EQUALITY_CASES = [
+    (1 + 2j, 1 + 2j, True),
+    (1 + 2j, 3 + 4j, False),
+    (1 + 2j, 3 + 2j, False),
+    (1 + 2j, 1 - 2j, False),
+    (complex(0.0, 0.0), complex(-0.0, 0.0), True),
+    (complex(0.0, 0.0), complex(0.0, -0.0), True),
+    (complex(0.0, 0.0), complex(-0.0, -0.0), True),
+    (complex(NAN, 0.0), complex(NAN, 0.0), False),
+    (complex(1.0, NAN), complex(1.0, NAN), False),
+    (complex(NAN, NAN), complex(NAN, NAN), False),
+    (complex(NAN, 0.0), 1 + 2j, False),
+]
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_complex_equality_comparisons(dtype):
+    @cuda.jit
+    def kernel(lhs, rhs, equal, unequal):
+        i = cuda.grid(1)
+        if i < lhs.size:
+            equal[i] = lhs[i] == rhs[i]
+            unequal[i] = lhs[i] != rhs[i]
+
+    lhs = np.array([case[0] for case in EQUALITY_CASES], dtype=dtype)
+    rhs = np.array([case[1] for case in EQUALITY_CASES], dtype=dtype)
+    expected = np.array([case[2] for case in EQUALITY_CASES], dtype=np.bool_)
+    np.testing.assert_array_equal(expected, lhs == rhs)
+
+    equal = np.zeros(lhs.size, dtype=np.bool_)
+    unequal = np.zeros(lhs.size, dtype=np.bool_)
+    kernel[1, lhs.size](lhs, rhs, equal, unequal)
+
+    np.testing.assert_array_equal(equal, expected)
+    np.testing.assert_array_equal(unequal, ~expected)
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_complex_equality_against_other_numbers(dtype):
+    """Equality promotes a narrower complex or a real operand to a common complex type."""
+
+    @cuda.jit
+    def kernel(value, wide, out):
+        z = value[0]
+        out[0] = z == 0
+        out[1] = z != 0j
+        out[2] = z == 1.0
+        out[3] = z == wide[0]
+
+    value = np.array([1 + 0j], dtype=dtype)
+    wide = np.array([1 + 0j], dtype=np.complex128)
+    out = np.zeros(4, dtype=np.bool_)
+    kernel[1, 1](value, wide, out)
+
+    np.testing.assert_array_equal(out, [False, True, True, True])
+
+
+def test_complex_ordering_is_rejected():
+    """Python defines no ordering on complex values, so typing must refuse it."""
+
+    @cuda.jit
+    def less(a, b, out):
+        out[0] = a[0] < b[0]
+
+    @cuda.jit
+    def less_equal(a, b, out):
+        out[0] = a[0] <= b[0]
+
+    signature = "void(complex128[:], complex128[:], bool_[:])"
+    with pytest.raises(TypingError, match=r"lt\(complex128, complex128\)"):
+        less.compile(signature)
+    with pytest.raises(TypingError, match=r"le\(complex128, complex128\)"):
+        less_equal.compile(signature)

@@ -312,6 +312,7 @@ def compile_mlir(pyfunc, return_type, args, targetoptions: Dict[str, Any], *, fu
 
     # Do not compile to native code
     flags = CUDAFlags()
+    flags.compute_capability = gpu_target["arch_specific_cc"]
     flags.no_compile = True
     flags.no_cpython_wrapper = True
     flags.no_cfunc_wrapper = True
@@ -366,7 +367,7 @@ def compile_mlir(pyfunc, return_type, args, targetoptions: Dict[str, Any], *, fu
 
     cres.metadata.pop(_LAUNCH_CONFIG_TRACKER_METADATA_KEY, None)
     cres.metadata["targetoptions"] = targetoptions
-    cres.metadata["gpu_target"] = gpu_target
+    cres.metadata.setdefault("gpu_target", gpu_target)
     cres.metadata["transformed_source"] = transformed_source
 
     return cres

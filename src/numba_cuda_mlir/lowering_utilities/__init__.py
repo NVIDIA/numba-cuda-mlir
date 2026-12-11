@@ -2302,8 +2302,12 @@ def try_extract_constant(
         case arith.IndexCastUIOp():
             operand = opview.operands[0]
             val = try_extract_constant(operand)
-            if isinstance(val, int) and isinstance(operand.type, ir.IntegerType):
-                return val & ((1 << operand.type.width) - 1)
+            if isinstance(val, int):
+                result_type = opview.results[0].type
+                if isinstance(result_type, ir.IntegerType):
+                    return val & ((1 << result_type.width) - 1)
+                if isinstance(operand.type, ir.IntegerType):
+                    return val & ((1 << operand.type.width) - 1)
             return val
         case (
             arith.IndexCastOp()

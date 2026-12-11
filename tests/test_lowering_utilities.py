@@ -5,6 +5,7 @@ from numba_cuda_mlir._mlir import ir
 from numba_cuda_mlir._mlir.dialects import arith
 from numba_cuda_mlir._mlir.extras import types as T
 from numba_cuda_mlir.lowering_utilities import (
+    convert,
     get_type_size_bytes,
     index_of,
     try_extract_constant,
@@ -34,3 +35,7 @@ def test_index_of_and_try_extract_constant_signedness():
             i1_idx = index_of(c_i1)
             assert isinstance(i1_idx.owner.opview, arith.IndexCastUIOp)
             assert try_extract_constant(i1_idx) == 1
+
+            narrow_i8 = convert(index_of(256), T.i8(), signed=False)
+            assert isinstance(narrow_i8.owner.opview, arith.IndexCastUIOp)
+            assert try_extract_constant(narrow_i8) == 0

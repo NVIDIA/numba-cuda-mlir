@@ -543,7 +543,7 @@ class TestNegativeArrayIndices:
                 dst[k] = out[i]
 
         idx = np.array(vals, dtype=dtype)
-        n = int(np.iinfo(dtype).max) + 1
+        n = int(np.iinfo(dtype).max) + 10
         src = np.arange(n, dtype=np.float64)
         dst = np.zeros(n, dtype=np.float64)
         out = np.zeros(len(vals), dtype=np.float64)
@@ -566,7 +566,7 @@ class TestNegativeArrayIndices:
 
         rows = np.array([1, 128, 200, 255], dtype=np.uint8)
         cols = np.array([0, 128, 199, 255], dtype=np.uint8)
-        src = np.arange(256 * 256, dtype=np.int32).reshape(256, 256)
+        src = np.arange(300 * 300, dtype=np.int32).reshape(300, 300)
         dst = np.zeros_like(src)
         out = np.zeros(rows.size, dtype=np.int32)
         kernel[1, 32](rows, cols, src, dst, out)
@@ -615,10 +615,10 @@ class TestNegativeArrayIndices:
                 out[i] = src[k].x
 
         idx = np.array([1, 128, 200, 255], dtype=np.uint8)
-        src = np.zeros(256, dtype=rec_dtype)
-        src["x"] = np.arange(256, dtype=np.int32)
-        src["y"] = np.arange(256, dtype=np.float32) * 0.5
-        dst = np.zeros(256, dtype=rec_dtype)
+        src = np.zeros(300, dtype=rec_dtype)
+        src["x"] = np.arange(300, dtype=np.int32)
+        src["y"] = np.arange(300, dtype=np.float32) * 0.5
+        dst = np.zeros(300, dtype=rec_dtype)
         out = np.zeros(idx.size, dtype=np.int32)
         record_kernel[1, 32](idx, src, dst, out)
         np.testing.assert_array_equal(out, idx.astype(np.int32))
@@ -630,7 +630,7 @@ class TestNegativeArrayIndices:
             out[0] = s.size
             out[1] = s[0]
 
-        arr = np.arange(256, dtype=np.int32)
+        arr = np.arange(300, dtype=np.int32)
         bounds = np.array([128, 200], dtype=np.uint8)
         slice_out = np.zeros(2, dtype=np.int32)
         slice_kernel[1, 1](arr, bounds, slice_out)

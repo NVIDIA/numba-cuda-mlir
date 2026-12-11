@@ -1036,22 +1036,30 @@ class Slice:
         start: ir.Value,
         stop: ir.Value | None = None,
         step: ir.Value | None = None,
+        *,
+        start_signed: bool | None = None,
+        stop_signed: bool | None = None,
+        step_signed: bool | None = None,
     ):
         # Keep omitted bounds until the step and dimension extent are known.
         if isinstance(start, ir.NoneType):
             start = None
         self.start: ir.Value | None = (
-            lowering_utilities.convert(start, T.index()) if start is not None else None
+            lowering_utilities.convert(start, T.index(), signed=start_signed)
+            if start is not None
+            else None
         )
         # Handle None for stop (e.g., x[2:] has stop=None meaning end of array)
         if isinstance(stop, ir.NoneType):
             stop = None
-        self.stop: ir.Value | None = lowering_utilities.convert(stop, T.index()) if stop else None
+        self.stop: ir.Value | None = (
+            lowering_utilities.convert(stop, T.index(), signed=stop_signed) if stop else None
+        )
         # Handle None for step (default to 1)
         if isinstance(step, ir.NoneType):
             step = None
         self.step: ir.Value = (
-            lowering_utilities.convert(step, T.index())
+            lowering_utilities.convert(step, T.index(), signed=step_signed)
             if step
             else arith.constant(result=T.index(), value=1)
         )
@@ -1070,8 +1078,15 @@ class Slice:
 
 @lower(slice, types.VarArg(types.Any))
 def lower_array_slice(builder, target, args, kwargs):
-    args = map(builder.load_var, args)
-    builder.store_var(target, Slice(*args))
+    values = [builder.load_var(arg) for arg in args]
+    signedness = [
+        get_conversion_signedness(builder.get_numba_type(arg.name), types.intp)
+        if isinstance(arg, numba_ir.Var)
+        else None
+        for arg in args
+    ]
+    kw = dict(zip(("start_signed", "stop_signed", "step_signed"), signedness))
+    builder.store_var(target, Slice(*values, **kw))
 
 
 from numba_cuda_mlir.types import Record
@@ -1099,7 +1114,12 @@ def _lower_record_array_getitem(builder, target, args, kwargs):
     else:
         index = builder.load_var(index_var)
 
-    index = _normalize_negative_index(array, index, 0)
+    index = _normalize_negative_index(
+        array,
+        index,
+        0,
+        None if isinstance(index_var, int) else builder.get_numba_type(index_var.name),
+    )
 
     # Compute the byte pointer using the descriptor's offset and strides
     # and the exact record size.
@@ -1118,9 +1138,14 @@ def _normalize_negative_index(
     array: ir.Value, index: ir.Value | int, dim: int, index_numba_type: types.Type | None = None
 ) -> ir.Value:
     """Wrap signed indices; unsigned indices cannot be negative."""
-    if isinstance(index_numba_type, types.Integer) and not index_numba_type.signed:
-        return index_of(index)
-    index = index_of(index)
+    signed = (
+        get_conversion_signedness(index_numba_type, types.intp)
+        if index_numba_type is not None
+        else None
+    )
+    if signed is False:
+        return index_of(index, signed=False)
+    index = index_of(index, signed=signed)
     zero = index_of(0)
     is_negative = arith.cmpi(arith.CmpIPredicate.slt, index, zero)
     extent = memref.dim(array, index_of(dim))
@@ -1518,7 +1543,12 @@ def lower_uni_tuple_getitem(builder, target, args, kwargs):
     match tup, index:
         case tuple(), ir.Value():
             tup = builder.lower_literal_if_needed(tup)
-            index = index_of(index)
+            index_signed = (
+                get_conversion_signedness(builder.get_numba_type(args[1].name), types.intp)
+                if isinstance(args[1], numba_ir.Var)
+                else None
+            )
+            index = index_of(index, signed=index_signed)
             error_memref = builder._get_or_create_error_global()
             cases = ir.DenseI64ArrayAttr.get(range(len(tup)))
 
@@ -1615,7 +1645,12 @@ def _lower_record_array_setitem(builder, target, args, kwargs):
     index = builder.load_var(index_var)
     src_ptr = builder.load_var(value_var)
 
-    index = _normalize_negative_index(array, index, 0)
+    index = _normalize_negative_index(
+        array,
+        index,
+        0,
+        None if isinstance(index_var, int) else builder.get_numba_type(index_var.name),
+    )
 
     # Compute the byte pointer using the descriptor's offset and strides
     # and the exact record size.
@@ -1648,7 +1683,12 @@ def lower_charseq_array_setitem_string(builder: MLIRLower, target, args, kwargs)
 
     array = builder.load_var(args[0])
     index = builder.load_var(args[1])
-    index = _normalize_negative_index(array, index, 0)
+    index = _normalize_negative_index(
+        array,
+        index,
+        0,
+        None if isinstance(args[1], int) else builder.get_numba_type(args[1].name),
+    )
 
     if isinstance(element_type, types.CharSeq):
         element_size = element_type.count

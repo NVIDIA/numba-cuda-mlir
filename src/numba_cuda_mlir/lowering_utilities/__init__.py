@@ -1280,7 +1280,12 @@ def unverified_basic_mlir_convert(
             trace("value_type == target_type, returning value")
             return value
         case (ir.IndexType(), ir.IntegerType()) | (ir.IntegerType(), ir.IndexType()):
-            return arith.index_cast(out=target_type, in_=value)
+            int_type = value_type if isinstance(value_type, ir.IntegerType) else target_type
+            return (
+                arith.index_cast(out=target_type, in_=value)
+                if use_signed_conversion(int_type.width > 1)
+                else arith.index_castui(out=target_type, in_=value)
+            )
         case (ir.IndexType(), ir.FloatType()) | (ir.FloatType(), ir.IndexType()):
             return convert(int_of(value, T.i64()), target_type)
         case ir.IntegerType() as a, ir.IntegerType() as b:
@@ -1458,12 +1463,12 @@ def unverified_basic_mlir_convert(
             raise NotImplementedError(f"NotImplemented converting {value_type} to {target_type}")
 
 
-def index_of(value: ir.Value | int) -> ir.Value:
+def index_of(value: ir.Value | int, *, signed: bool | None = None) -> ir.Value:
     match value:
         case int():
             return arith.constant(T.index(), value=value)
         case ir.Value():
-            return convert(value, T.index())
+            return convert(value, T.index(), signed=signed)
         case _:
             raise NotImplementedError(f"Not implemented for type {type(value)}")
 
@@ -2233,6 +2238,12 @@ def try_extract_constant(
     match opview:
         case arith.ConstantOp(value=v):
             return v.value
+        case arith.IndexCastUIOp():
+            operand = opview.operands[0]
+            val = try_extract_constant(operand)
+            if isinstance(val, int) and isinstance(operand.type, ir.IntegerType):
+                return val & ((1 << operand.type.width) - 1)
+            return val
         case (
             arith.IndexCastOp()
             | arith.FPToSIOp()

@@ -1829,6 +1829,27 @@ def test_atomic_inc_dec_sign_boundary(operation, dtype):
     np.testing.assert_equal(ary, gold)
 
 
+def test_atomic_unsigned_narrow_index():
+    @cuda.jit
+    def kernel(idx1d, rows, cols, out1d, out2d):
+        i = cuda.grid(1)
+        if i < idx1d.size:
+            cuda.atomic.add(out1d, idx1d[i], np.int32(1))
+            cuda.atomic.add(out2d, (rows[i], cols[i]), np.int32(1))
+
+    idx = np.array([1, 128, 200, 255], dtype=np.uint8)
+    out1d = np.zeros(256, dtype=np.int32)
+    out2d = np.zeros((256, 256), dtype=np.int32)
+    kernel[1, 32](idx, idx, idx, out1d, out2d)
+
+    expected1d = np.zeros(256, dtype=np.int32)
+    expected1d[idx.astype(np.int64)] = 1
+    expected2d = np.zeros((256, 256), dtype=np.int32)
+    expected2d[idx.astype(np.int64), idx.astype(np.int64)] = 1
+    np.testing.assert_array_equal(out1d, expected1d)
+    np.testing.assert_array_equal(out2d, expected2d)
+
+
 if __name__ == "__main__":
     # unittest.main()
     TestCudaAtomics().test_atomic_nanmax_double()

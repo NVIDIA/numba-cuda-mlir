@@ -1910,35 +1910,20 @@ def lower_array_tuple_getitem(builder: MLIRLower, target, args, kwargs):
     n_indexed = len(tuple_indices)
     n_trailing = source_rank - n_indexed
 
-    error_memref = builder._get_or_create_error_global()
-    zero = arith.constant(result=T.index(), value=0)
-    dims = [memref.dim(array, index_of(i)) for i in range(source_rank)]
-
     tuple_numba_type = builder.get_numba_type(args[1].name)
     offsets, sizes, strides, is_scalar = [], [], [], []
     for dim, index in enumerate(tuple_indices):
-        if isinstance(index, slice) and index == slice(None, None, -1):
-            offsets.append(arith.subi(dims[dim], index_of(1)))
-            sizes.append(dims[dim])
-            strides.append(index_of(-1))
-            is_scalar.append(False)
-            continue
         match index:
-            case Slice(start=start, stop=stop, step=step):
+            case Slice() | slice():
                 if not isinstance(target_type, types.Array):
                     raise TypeError(
                         f"Target type {target_type} is not an array, but a slice was used to index it"
                     )
-                start = index_of(0) if start is None else start
+                start, _, step, size = _slice_bounds(builder, array, index, dim=dim)
                 offsets.append(start)
-                end = stop or dims[dim]
-                sizes.append(end - start)
-                strides.append(step or 1)
+                sizes.append(size)
+                strides.append(step)
                 is_scalar.append(False)
-                is_not_positive = arith.cmpi(arith.CmpIPredicate.sle, strides[-1], zero)
-                with scf.if_ctx_manager(is_not_positive):
-                    set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
-                    scf.yield_([])
             case int() | ir.Value() as value:
                 index_type = tuple_numba_type.types[dim]
                 offsets.append(_normalize_negative_index(array, value, dim, index_type))
@@ -1952,7 +1937,9 @@ def lower_array_tuple_getitem(builder: MLIRLower, target, args, kwargs):
 
     # Extend with full-extent entries for unindexed trailing dimensions
     full_offsets = list(offsets) + [index_of(0)] * n_trailing
-    full_sizes = list(sizes) + [dims[n_indexed + i] for i in range(n_trailing)]
+    full_sizes = list(sizes) + [
+        memref.dim(array, index_of(n_indexed + i)) for i in range(n_trailing)
+    ]
     full_strides = list(strides) + [index_of(1)] * n_trailing
     full_is_scalar = list(is_scalar) + [False] * n_trailing
 

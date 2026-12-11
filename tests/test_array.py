@@ -791,6 +791,95 @@ class TestArrayAttributes:
         np.testing.assert_array_equal(dev.copy_to_host(), expected)
 
 
+class TestTupleSliceGetitem:
+    @pytest.mark.parametrize(
+        "start,stop,step",
+        [
+            (None, None, 2),
+            (1, 7, 3),
+            (None, None, -1),
+            (-2, -7, -2),
+            (100, 200, 2),
+            (5, 2, 1),
+            (-6, -1, 2),
+        ],
+    )
+    def test_mixed_tuple_slice_bounds_and_values(self, start, stop, step):
+        omit_start, omit_stop = start is None, stop is None
+
+        @cuda.jit
+        def kernel(src, out, size, runtime_start, runtime_stop, runtime_step):
+            s = None if omit_start else runtime_start
+            e = None if omit_stop else runtime_stop
+            view = src[1, s:e:runtime_step]
+            size[0] = view.size
+            for i in range(view.size):
+                out[i] = view[i]
+
+        src = np.arange(24, dtype=np.int32).reshape(3, 8)
+        expected = src[1, slice(start, stop, step)]
+        out = np.full(8, -1, dtype=np.int32)
+        size = np.zeros(1, dtype=np.int64)
+        kernel[1, 1](src, out, size, start or 0, stop or 0, step)
+        assert int(size[0]) == expected.size
+        np.testing.assert_array_equal(out[: expected.size], expected)
+
+    def test_2d_strided_tuple_slice_shape_and_values(self):
+        @cuda.jit
+        def kernel(src, out, shape):
+            view = src[1:6:2, 7:1:-2]
+            shape[0] = view.shape[0]
+            shape[1] = view.shape[1]
+            for i in range(view.shape[0]):
+                for j in range(view.shape[1]):
+                    out[i, j] = view[i, j]
+
+        src = np.arange(56, dtype=np.int32).reshape(7, 8)
+        expected = src[1:6:2, 7:1:-2]
+        out = np.zeros_like(expected)
+        shape = np.zeros(2, dtype=np.int64)
+        kernel[1, 1](src, out, shape)
+        assert tuple(shape) == expected.shape
+        np.testing.assert_array_equal(out, expected)
+
+    def test_mixed_tuple_slice_unsigned_high_bit_step(self):
+        @cuda.jit
+        def kernel(src, params, out, size):
+            view = src[1, params[0] : params[1] : params[2]]
+            size[0] = view.size
+            for i in range(view.size):
+                out[i] = view[i]
+
+        src = np.arange(600, dtype=np.int32).reshape(2, 300)
+        params = np.array([10, 250, 200], dtype=np.uint8)
+        expected = src[1, 10:250:200]
+        out = np.full(4, -1, dtype=np.int32)
+        size = np.zeros(1, dtype=np.int64)
+        kernel[1, 1](src, params, out, size)
+        assert int(size[0]) == expected.size
+        np.testing.assert_array_equal(out[: expected.size], expected)
+
+    @pytest.mark.parametrize("kind", ["mixed", "2d"])
+    def test_tuple_slice_zero_step_rejected_without_writes(self, kind):
+        @cuda.jit(debug=True, opt=False)
+        def kernel(arr, step):
+            if kind == "mixed":
+                view = arr[0, ::step]
+                for i in range(view.size):
+                    view[i] = 99
+            else:
+                view = arr[:, ::step]
+                for i in range(view.shape[0]):
+                    for j in range(view.shape[1]):
+                        view[i, j] = 99
+
+        host = np.arange(12, dtype=np.int32).reshape(3, 4)
+        dev = cuda.to_device(host)
+        with pytest.raises(ValueError):
+            kernel[1, 1](dev, 0)
+        np.testing.assert_array_equal(dev.copy_to_host(), host)
+
+
 if __name__ == "__main__":
     import logging
 

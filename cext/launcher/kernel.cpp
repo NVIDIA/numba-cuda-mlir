@@ -41,19 +41,10 @@ PyObject* g___dlpack___pyunicode;
 PyObject* g_int64_pyunicode;
 PyObject* g_resolve_cuda_array_interface_dtype;
 PyObject* g__dispatch_token_pyunicode;
+PyObject* g__stream_pyunicode;
 
 PyTypeObject* g_torch_Tensor_type;
-PyTypeObject* g_torch_cuda_Stream_type;
 PyObject* g_torch_to_dlpack_func;
-PyObject* g_torch_cuda_getCurrentRawStream;
-
-PyTypeObject* g_cupy_ndarray_type;
-PyTypeObject* g_cupy_cuda_Stream_type;
-PyObject* g_cupy_cuda_get_current_stream;
-
-PyTypeObject* g_numba_cuda_Stream_type;
-
-PyTypeObject* g_cuda_core_Stream_type;
 
 PyTypeObject* g_enum_Enum_type;
 
@@ -1739,120 +1730,16 @@ Status ensure_numba_context(PyObject* ensure_context_func) {
     return OK;
 }
 
-inline bool has_torch_tensor_input(const std::vector<PyTypeObject*>& pyarg_types) {
-    return std::any_of(pyarg_types.begin(), pyarg_types.end(), [](PyTypeObject* pytype) {
-        return PyType_IsSubtype(pytype, g_torch_Tensor_type);
-    });
-}
-
-inline bool has_cupy_array_input(const std::vector<PyTypeObject*>& pyarg_types) {
-    return std::any_of(pyarg_types.begin(), pyarg_types.end(), [](PyTypeObject* pytype) {
-        return PyType_IsSubtype(pytype, g_cupy_ndarray_type);
-    });
-}
-
-Result<CUstream> parse_stream(PyObject* py_stream) {
-    PyPtr py_raw_stream;
-    if (g_torch_cuda_Stream_type && PyObject_TypeCheck(py_stream, g_torch_cuda_Stream_type)) {
-        py_raw_stream = getattr(py_stream, "cuda_stream");
-        if (!py_raw_stream) return ErrorRaised;
-
-    } else if (g_cupy_cuda_Stream_type && PyObject_TypeCheck(py_stream, g_cupy_cuda_Stream_type)) {
-        py_raw_stream = getattr(py_stream, "ptr");
-        if (!py_raw_stream) return ErrorRaised;
-
-    } else if (g_numba_cuda_Stream_type
-            && PyObject_TypeCheck(py_stream, g_numba_cuda_Stream_type)) {
-        PyPtr py_stream_handle = getattr(py_stream, "handle");
-        if (!py_stream_handle) return ErrorRaised;
-
-        if (py_stream_handle.get() == Py_None)
-            return static_cast<CUstream>(nullptr);
-
-        // cuda.bindings.driver.CUstream supports int() but not .value
-        PyPtr py_stream_int = steal(PyNumber_Long(py_stream_handle.get()));
-        if (!py_stream_int) return ErrorRaised;
-        py_raw_stream = std::move(py_stream_int);
-
-    } else if (g_cuda_core_Stream_type
-            && PyObject_TypeCheck(py_stream, g_cuda_core_Stream_type)) {
-        // cuda.core.Stream has a handle property that returns the raw CUstream
-        PyPtr py_stream_handle = getattr(py_stream, "handle");
-        if (!py_stream_handle) return ErrorRaised;
-
-        if (py_stream_handle.get() == Py_None)
-            return static_cast<CUstream>(nullptr);
-
-        // The handle is a cuda.bindings.driver.CUstream which supports int()
-        PyPtr py_stream_int = steal(PyNumber_Long(py_stream_handle.get()));
-        if (!py_stream_int) return ErrorRaised;
-        py_raw_stream = std::move(py_stream_int);
-
-    } else if (PyLong_Check(py_stream)) {
-        py_raw_stream = newref(py_stream);
-    } else {
-        return raise(PyExc_TypeError, "Unsupported stream type %s.",
+Result<CUstream> parse_stream_ptr(PyObject* py_stream) {
+    if (!PyLong_Check(py_stream)) {
+        return raise(PyExc_TypeError, "Raw stream pointer must be an int, got %s",
                      Py_TYPE(py_stream)->tp_name);
     }
 
-    if (!PyLong_Check(py_raw_stream.get())) {
-        return raise(PyExc_TypeError, "Raw stream pointer must be a long, got %s",
-                     Py_TYPE(py_raw_stream.get())->tp_name);
-    }
-
-    CUstream stream = static_cast<CUstream>(PyLong_AsVoidPtr(py_raw_stream.get()));
+    CUstream stream = static_cast<CUstream>(PyLong_AsVoidPtr(py_stream));
     if (PyErr_Occurred()) return ErrorRaised;
 
     return stream;
-}
-
-Result<CUstream> call_current_stream_function_obj(PyObject* current_stream_func_obj,
-                                                  PyObject* device) {
-    PyPtr py_stream = steal(PyObject_CallFunctionObjArgs(
-        current_stream_func_obj, device, nullptr));
-    if (!py_stream) return ErrorRaised;
-
-    return parse_stream(py_stream.get());
-}
-
-Result<CUstream> get_torch_current_stream() {
-    if (g_torch_cuda_getCurrentRawStream) {
-        // device_index -1 means current device
-        PyPtr device_index = steal(PyLong_FromLong(-1));
-        if (!device_index) return ErrorRaised;
-
-        return call_current_stream_function_obj(
-            g_torch_cuda_getCurrentRawStream, device_index.get());
-    } else {
-        return raise(PyExc_RuntimeError,
-                     "torch._C._cuda_getCurrentRawStream is not available");
-    }
-}
-
-Result<CUstream> get_cupy_current_stream() {
-    if (g_cupy_cuda_get_current_stream) {
-        // device_index -1 means current device
-        PyPtr device_index = steal(PyLong_FromLong(-1));
-        if (!device_index) return ErrorRaised;
-
-        return call_current_stream_function_obj(
-            g_cupy_cuda_get_current_stream, device_index.get());
-    } else {
-        return raise(PyExc_RuntimeError,
-                     "cupy.cuda.get_current_stream is not available");
-    }
-}
-
-Result<CUstream> get_current_stream(const std::vector<PyTypeObject*>& pyarg_types) {
-    if (g_torch_Tensor_type && has_torch_tensor_input(pyarg_types)) {
-        return get_torch_current_stream();
-    } else if (g_cupy_ndarray_type && has_cupy_array_input(pyarg_types)) {
-        return get_cupy_current_stream();
-    } else {
-        // fallback to NULL stream
-        return static_cast<CUstream>(nullptr);
-    }
-    // TODO: support other libraries
 }
 
 struct ContextGuard {
@@ -1959,19 +1846,10 @@ bool try_clarify_launch_out_of_resources_error(CUkernel kernel, const Grid& bloc
 }
 
 Status launch(KernelDispatcher& dispatcher, Grid grid, Grid block, std::optional<Grid> cluster,
-              std::optional<CUstream> stream, int sharedmem, uint64_t dispatch_token,
+              CUstream launch_stream, int sharedmem, uint64_t dispatch_token,
               PyObject* const* pyargs, Py_ssize_t num_pyargs) {
     LaunchHelperPtr helper = launch_helper_get();
     get_pyarg_types(pyargs, num_pyargs, helper->pyarg_types);
-
-    CUstream launch_stream;
-    if (stream.has_value()) {
-        launch_stream = *stream;
-    } else {
-        Result<CUstream> current_stream = get_current_stream(helper->pyarg_types);
-        if (!current_stream.is_ok()) return ErrorRaised;
-        launch_stream = *current_stream;
-    }
 
     PythonArgProfile* profile = dispatcher.arg_profiles.find(helper->pyarg_types);
     if (!profile) {
@@ -2459,27 +2337,58 @@ struct LaunchConfiguration {
     int sharedmem;
 };
 
+Status parse_launch_kwarg(PyObject* key, PyObject* value, uint64_t& dispatch_token,
+                          std::optional<CUstream>& stream_override) {
+    if (key == g__dispatch_token_pyunicode) {
+        dispatch_token = PyLong_AsUnsignedLongLong(value);
+        if (PyErr_Occurred()) return ErrorRaised;
+        return OK;
+    }
+    if (key == g__stream_pyunicode) {
+        Result<CUstream> parsed = parse_stream_ptr(value);
+        if (!parsed.is_ok()) return ErrorRaised;
+        stream_override = *parsed;
+        return OK;
+    }
+    int is_token = PyObject_RichCompareBool(key, g__dispatch_token_pyunicode, Py_EQ);
+    if (is_token < 0) return ErrorRaised;
+    if (is_token == 1) {
+        dispatch_token = PyLong_AsUnsignedLongLong(value);
+        if (PyErr_Occurred()) return ErrorRaised;
+        return OK;
+    }
+    int is_stream = PyObject_RichCompareBool(key, g__stream_pyunicode, Py_EQ);
+    if (is_stream < 0) return ErrorRaised;
+    if (is_stream == 1) {
+        Result<CUstream> parsed = parse_stream_ptr(value);
+        if (!parsed.is_ok()) return ErrorRaised;
+        stream_override = *parsed;
+        return OK;
+    }
+    return raise(PyExc_TypeError, "Only _dispatch_token and _stream keywords are supported");
+}
+
 PyObject* LaunchConfiguration_vectorcall(PyObject* self, PyObject *const *args,
                                              size_t nargsf, PyObject* kwnames) {
     Py_ssize_t num_args = PyVectorcall_NARGS(nargsf);
     uint64_t dispatch_token = 0;
-    if (kwnames && PyTuple_GET_SIZE(kwnames)) {
-        if (PyTuple_GET_SIZE(kwnames) != 1 ||
-                PyObject_RichCompareBool(PyTuple_GET_ITEM(kwnames, 0),
-                                        g__dispatch_token_pyunicode, Py_EQ) != 1) {
-            if (!PyErr_Occurred())
-                PyErr_SetString(PyExc_TypeError, "Only _dispatch_token keyword is supported");
-            return nullptr;
+    std::optional<CUstream> stream_override = std::nullopt;
+    if (kwnames) {
+        Py_ssize_t num_kwargs = PyTuple_GET_SIZE(kwnames);
+        for (Py_ssize_t i = 0; i < num_kwargs; ++i) {
+            if (!parse_launch_kwarg(PyTuple_GET_ITEM(kwnames, i), args[num_args + i],
+                                    dispatch_token, stream_override))
+                return nullptr;
         }
-        dispatch_token = PyLong_AsUnsignedLongLong(args[num_args]);
-        if (PyErr_Occurred()) return nullptr;
     }
 
     LaunchConfiguration& config = py_unwrap<LaunchConfiguration>(self);
-
+    CUstream effective_stream = stream_override.has_value()
+        ? *stream_override
+        : config.stream.value_or(nullptr);
 
     KernelDispatcher& dispatcher = py_unwrap<KernelDispatcher>(config.dispatcher.get());
-    if (!launch(dispatcher, config.grid, config.block, config.cluster, config.stream,
+    if (!launch(dispatcher, config.grid, config.block, config.cluster, effective_stream,
                 config.sharedmem, dispatch_token, args, num_args))
         return nullptr;
 
@@ -2488,25 +2397,28 @@ PyObject* LaunchConfiguration_vectorcall(PyObject* self, PyObject *const *args,
 
 PyObject* LaunchConfiguration_call(PyObject* self, PyObject* args, PyObject* kwargs) {
     uint64_t dispatch_token = 0;
+    std::optional<CUstream> stream_override = std::nullopt;
     if (kwargs && PyDict_Size(kwargs)) {
-        PyObject* value = PyDict_GetItemWithError(kwargs, g__dispatch_token_pyunicode);
-        if (!value || PyDict_Size(kwargs) != 1) {
-            if (!PyErr_Occurred())
-                PyErr_SetString(PyExc_TypeError, "Only _dispatch_token keyword is supported");
-            return nullptr;
+        PyObject* key = nullptr;
+        PyObject* value = nullptr;
+        Py_ssize_t pos = 0;
+        while (PyDict_Next(kwargs, &pos, &key, &value)) {
+            if (!parse_launch_kwarg(key, value, dispatch_token, stream_override))
+                return nullptr;
         }
-        dispatch_token = PyLong_AsUnsignedLongLong(value);
-        if (PyErr_Occurred()) return nullptr;
     }
 
     LaunchConfiguration& config = py_unwrap<LaunchConfiguration>(self);
+    CUstream effective_stream = stream_override.has_value()
+        ? *stream_override
+        : config.stream.value_or(nullptr);
 
     KernelDispatcher& dispatcher = py_unwrap<KernelDispatcher>(config.dispatcher.get());
 
     PyObject** pyargs = &_PyTuple_CAST(args)->ob_item[0];
     Py_ssize_t num_pyargs = PyTuple_GET_SIZE(args);
 
-    if (!launch(dispatcher, config.grid, config.block, config.cluster, config.stream,
+    if (!launch(dispatcher, config.grid, config.block, config.cluster, effective_stream,
                 config.sharedmem, dispatch_token, pyargs, num_pyargs))
         return nullptr;
 
@@ -2541,7 +2453,7 @@ int LaunchConfiguration_init(PyObject* self, PyObject* args, PyObject* kwargs) {
 
     std::optional<CUstream> stream = std::nullopt;
     if (py_stream != Py_None) {
-        Result<CUstream> stream_parsed = parse_stream(py_stream);
+        Result<CUstream> stream_parsed = parse_stream_ptr(py_stream);
         if (!stream_parsed.is_ok()) return -1;
         stream = *stream_parsed;
     }
@@ -2585,71 +2497,9 @@ void try_get_torch_globals() {
             g_torch_Tensor_type = reinterpret_cast<PyTypeObject*>(torch_Tensor.release());
     }
 
-    // Save references to torch.cuda.current_stream, torch.cuda.Stream
-    if (PyPtr torch_cuda = try_getattr(torch, "cuda")) {
-        if (PyPtr torch_cuda_Stream = try_getattr(torch_cuda, "Stream")) {
-            if (PyType_Check(torch_cuda_Stream.get())) {
-                g_torch_cuda_Stream_type = reinterpret_cast<PyTypeObject*>(
-                        torch_cuda_Stream.release());
-            }
-        }
-    }
-
-    // Save references to torch._C._to_dlpack, torch._C._cuda_getCurrentRawStream
+    // Save a reference to torch._C._to_dlpack
     if (PyPtr torch_C = try_getattr(torch, "_C")) {
         g_torch_to_dlpack_func = try_getattr(torch_C, "_to_dlpack").release();
-        g_torch_cuda_getCurrentRawStream = try_getattr(
-                torch_C, "_cuda_getCurrentRawStream").release();
-    }
-}
-
-void try_get_cupy_globals() {
-    PyPtr cupy = try_import("cupy");
-    if (!cupy) return;
-
-    // Save a reference to cupy.ndarray
-    if (PyPtr cupy_ndarray = try_getattr(cupy, "ndarray")) {
-        if (PyType_Check(cupy_ndarray.get()))
-            g_cupy_ndarray_type = reinterpret_cast<PyTypeObject*>(cupy_ndarray.release());
-    }
-
-    // Save references to cupy.cuda.get_current_stream, cupy.cuda.Stream
-    if (PyPtr cupy_cuda = try_getattr(cupy, "cuda")) {
-        g_cupy_cuda_get_current_stream = try_getattr(cupy_cuda, "get_current_stream").release();
-        if (PyPtr cupy_cuda_Stream = try_getattr(cupy_cuda, "Stream")) {
-            if (PyType_Check(cupy_cuda_Stream.get())) {
-                g_cupy_cuda_Stream_type = reinterpret_cast<PyTypeObject*>(
-                        cupy_cuda_Stream.release());
-            }
-        }
-    }
-}
-
-void try_get_numba_globals() {
-    PyPtr numba_cuda = try_import("numba_cuda_mlir.numba_cuda");
-    if (!numba_cuda) return;
-
-    // Save a reference to numba.cuda.driver.Stream
-    if (PyPtr numba_cuda_driver = try_getattr(numba_cuda, "driver")) {
-        if (PyPtr numba_cuda_Stream = try_getattr(numba_cuda_driver, "Stream")) {
-            if (PyType_Check(numba_cuda_Stream.get())) {
-                g_numba_cuda_Stream_type = reinterpret_cast<PyTypeObject*>(
-                        numba_cuda_Stream.release());
-            }
-        }
-    }
-}
-
-void try_get_cuda_core_globals() {
-    PyPtr cuda_core = try_import("cuda.core");
-    if (!cuda_core) return;
-
-    // Save a reference to cuda.core.Stream
-    if (PyPtr cuda_core_Stream = try_getattr(cuda_core, "Stream")) {
-        if (PyType_Check(cuda_core_Stream.get())) {
-            g_cuda_core_Stream_type = reinterpret_cast<PyTypeObject*>(
-                    cuda_core_Stream.release());
-        }
     }
 }
 
@@ -2720,11 +2570,9 @@ Status kernel_init(PyObject* m) {
     INIT_STRING_CONSTANT(__dlpack__);
     INIT_STRING_CONSTANT(int64);
     INIT_STRING_CONSTANT(_dispatch_token);
+    INIT_STRING_CONSTANT(_stream);
 
     try_get_torch_globals();
-    try_get_cupy_globals();
-    try_get_numba_globals();
-    try_get_cuda_core_globals();
     try_get_enum_globals();
     try_get_numpy_globals();
 

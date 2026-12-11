@@ -102,23 +102,6 @@ _FIXED_SCALAR_CLASSES = frozenset(
         np.uint64,
     )
 )
-_DISPATCHER_STATE_ATTRS = (
-    "_launch_config_lock",
-    "_launch_lock",
-    "_launch_config_overloads",
-    "_launch_config_dispatchers",
-    "_dispatch_tokens",
-    "_next_dispatch_token",
-    "_launch_config_generation",
-    "_requires_launch_config",
-    "_literal_arg_positions",
-    "_launch_config_cache_misses",
-    "_launch_config_cache_hits",
-    "_launch_config_cache_notice_emitted",
-    "_old_dispatchers",
-    "_configure_cache",
-    "_configure_cache_inflight",
-)
 
 
 def _new_dispatcher_rlock():

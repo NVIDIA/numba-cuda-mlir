@@ -302,3 +302,194 @@ def test_cuda_array_interface_launch_tracks_string_record_dtype():
         output = cuda.device_array(3, dtype=np.float32)
         configured(records, output)
         np.testing.assert_allclose(output.copy_to_host(), host["f0"] + host["f1"])
+
+
+def test_cai_stream_sync_deduplicates_shared_producer_stream():
+    from unittest.mock import patch
+
+    from numba_cuda_mlir.numba_cuda.testing import ForeignArray
+
+    s1 = cuda.stream()
+    s2 = cuda.stream()
+    a1 = ForeignArray(cuda.device_array(8, dtype=np.float32, stream=s1))
+    a2 = ForeignArray(cuda.device_array(8, dtype=np.float32, stream=s1))
+    b1 = ForeignArray(cuda.device_array(8, dtype=np.float32, stream=s2))
+
+    @cuda.jit
+    def touch(x, y, z):
+        i = cuda.grid(1)
+        if i < x.size:
+            z[i] = x[i] + y[i]
+
+    configured = touch[1, 8]
+    with patch.object(cuda.cudadrv.driver.Stream, "synchronize", return_value=None) as mock_sync:
+        # Cold launch: s1 appears twice and s2 once -> two distinct syncs.
+        configured(a1, a2, b1)
+        assert mock_sync.call_count == 2
+        # Warm cached launch: same deduplication applies.
+        mock_sync.reset_mock()
+        configured(a1, a2, b1)
+        assert mock_sync.call_count == 2
+    cuda.synchronize()
+
+
+def test_cai_stream_sync_skips_matching_explicit_launch_stream():
+    from unittest.mock import patch
+
+    from numba_cuda_mlir.numba_cuda.testing import ForeignArray
+
+    s1 = cuda.stream()
+    s2 = cuda.stream()
+    a1 = ForeignArray(cuda.device_array(8, dtype=np.float32, stream=s1))
+    a2 = ForeignArray(cuda.device_array(8, dtype=np.float32, stream=s1))
+
+    @cuda.jit
+    def nop2(x, y):
+        pass
+
+    same_stream = nop2[1, 8, s1]
+    other_stream = nop2[1, 8, s2]
+
+    with patch.object(cuda.cudadrv.driver.Stream, "synchronize", return_value=None) as mock_sync:
+        # Launching on s1 itself requires no host sync for arguments already on s1.
+        same_stream(a1, a2)
+        same_stream(a1, a2)
+        mock_sync.assert_not_called()
+
+        # Launching on s2 must sync s1, once per launch (not once per argument).
+        other_stream(a1, a2)
+        assert mock_sync.call_count == 1
+        mock_sync.reset_mock()
+        other_stream(a1, a2)
+        assert mock_sync.call_count == 1
+    cuda.synchronize()
+
+
+def test_cai_stream_sync_deduplicates_nested_tuple_args():
+    from unittest.mock import patch
+
+    from numba_cuda_mlir.numba_cuda.testing import ForeignArray
+
+    s1 = cuda.stream()
+    a1 = ForeignArray(cuda.device_array(4, dtype=np.float32, stream=s1))
+    a2 = ForeignArray(cuda.device_array(4, dtype=np.float32, stream=s1))
+
+    @cuda.jit
+    def sum_pair(pair, out):
+        i = cuda.grid(1)
+        if i < out.size:
+            out[i] = pair[0][i] + pair[1][i]
+
+    out = cuda.device_array(4, dtype=np.float32)
+    with patch.object(cuda.cudadrv.driver.Stream, "synchronize", return_value=None) as mock_sync:
+        sum_pair[1, 4]((a1, a2), out)
+        assert mock_sync.call_count == 1
+    cuda.synchronize()
+
+
+def test_cai_stream_sync_masked_array_rejected_even_on_launch_stream():
+    masked = FakeCudaArray(mask=object())
+    masked.__cuda_array_interface__["stream"] = 1
+    configured = _ArgMarshaller(lambda *args: None)
+
+    with pytest.raises(NotImplementedError, match="Masked arrays are not supported"):
+        configured(masked)
+
+
+def test_cai_stream_sync_ptds_does_not_skip_ambiguous_null_stream(monkeypatch):
+    from unittest.mock import patch
+
+    from numba_cuda_mlir.numba_cuda.core import config as cuda_config
+
+    class StreamOneArray:
+        def __init__(self, arr):
+            self._arr = arr
+            cai = dict(arr.__cuda_array_interface__)
+            cai["stream"] = 1
+            self.__cuda_array_interface__ = cai
+
+    a1 = StreamOneArray(cuda.device_array(8, dtype=np.float32))
+    a2 = StreamOneArray(cuda.device_array(8, dtype=np.float32))
+
+    @cuda.jit
+    def nop2(x, y):
+        pass
+
+    monkeypatch.setattr(cuda_config, "CUDA_PER_THREAD_DEFAULT_STREAM", 1)
+    configured = nop2[1, 8]
+    with patch.object(cuda.cudadrv.driver.Stream, "synchronize", return_value=None) as mock_sync:
+        # With PTDS enabled, implicit stream 0 is ambiguous against legacy stream 1:
+        # stay conservative (sync stream 1) while still deduplicating across both args.
+        configured(a1, a2)
+        assert mock_sync.call_count == 1
+        mock_sync.reset_mock()
+        configured(a1, a2)
+        assert mock_sync.call_count == 1
+    cuda.synchronize()
+
+
+def test_cupy_launch_skips_same_stream_sync_and_preserves_cross_stream_order():
+    from unittest.mock import patch
+
+    cp = pytest.importorskip("cupy")
+    import numba_cuda_mlir.type_defs.cupy_types  # noqa: F401
+
+    @cuda.jit
+    def add3(a, b, out):
+        i = cuda.grid(1)
+        if i < out.size:
+            out[i] = a[i] + b[i]
+
+    a = cp.arange(64, dtype=cp.float32)
+    b = cp.full(64, 2.0, dtype=cp.float32)
+    out = cp.zeros(64, dtype=cp.float32)
+
+    configured = add3[1, 64]
+    with patch.object(cuda.cudadrv.driver.Stream, "synchronize", return_value=None) as mock_sync:
+        # Default stream: CuPy reports stream=1, launcher uses CuPy's current stream (0 -> 1).
+        configured(a, b, out)
+        configured(a, b, out)
+        mock_sync.assert_not_called()
+    np.testing.assert_allclose(cp.asnumpy(out), np.arange(64, dtype=np.float32) + 2.0)
+
+    # Non-blocking CuPy stream: launcher uses CuPy's current stream s1 -> no sync.
+    s1 = cp.cuda.Stream(non_blocking=True)
+    s2 = cp.cuda.Stream(non_blocking=True)
+    with s1:
+        a_s1 = cp.arange(64, dtype=cp.float32)
+        b_s1 = cp.full(64, 5.0, dtype=cp.float32)
+        out_s1 = cp.zeros(64, dtype=cp.float32)
+        with patch.object(
+            cuda.cudadrv.driver.Stream, "synchronize", return_value=None
+        ) as mock_sync:
+            configured(a_s1, b_s1, out_s1)
+            configured(a_s1, b_s1, out_s1)
+            mock_sync.assert_not_called()
+    s1.synchronize()
+    np.testing.assert_allclose(cp.asnumpy(out_s1), np.arange(64, dtype=np.float32) + 5.0)
+
+    # Explicit different stream s2 while CuPy's current stream is s1: sync s1 once per launch.
+    on_s2 = add3[1, 64, s2]
+    with s1:
+        with patch.object(
+            cuda.cudadrv.driver.Stream, "synchronize", return_value=None
+        ) as mock_sync:
+            on_s2(a_s1, b_s1, out_s1)
+            assert mock_sync.call_count == 1
+            mock_sync.reset_mock()
+            on_s2(a_s1, b_s1, out_s1)
+            assert mock_sync.call_count == 1
+    s2.synchronize()
+
+    # Real cross-stream GPU dependency (no mocks): produce on s1, consume on s2.
+    n = 1 << 16
+    with s1:
+        src1 = cp.zeros(n, dtype=cp.float32)
+        src2 = cp.zeros(n, dtype=cp.float32)
+        dst = cp.zeros(n, dtype=cp.float32)
+        for _ in range(16):
+            src1 += 1.0
+            src2 += 2.0
+        add3[(n + 255) // 256, 256, s2](src1, src2, dst)
+    s2.synchronize()
+    np.testing.assert_allclose(cp.asnumpy(dst), np.full(n, 48.0, dtype=np.float32))

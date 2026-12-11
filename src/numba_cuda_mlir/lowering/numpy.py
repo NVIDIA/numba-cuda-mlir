@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import functools
 import operator
 from numba_cuda_mlir import lowering_utilities
+from numba_cuda_mlir.array_storage import ArrayStorageLayout
 from numba_cuda_mlir.descriptor import MLIRTargetContext
 from numba_cuda_mlir.extending import overload, overload_method, typing_registry
 from numba_cuda_mlir.errors import InternalCompilerError, ensure_verifies
@@ -114,14 +115,28 @@ def lower_zero_fill_array_method(builder: MLIRLower, target, args, kwargs):
     array_var = args[0]
     array = builder.load_var(array_var)
     array_type = builder.get_numba_type(array_var.name)
-    dst_ptr = lowering_utilities.memref_data_pointer(array)
+    layout = ArrayStorageLayout(array_type)
+    if array_type.layout in ("C", "F"):
+        dst_ptr = lowering_utilities.memref_data_pointer(array, unit_bytes=layout.unit_bytes)
+        nbytes = constant(layout.itemsize, T.i64())
+        for dim in range(array.type.rank):
+            extent = convert(memref_dialect.dim(array, index_of(dim)), T.i64())
+            nbytes = arith.muli(nbytes, extent)
+        llvm.MemsetOp(dst_ptr, constant(0, T.i8()), nbytes, False)
+    else:
 
-    nbytes = constant(storage_itemsize_bytes(array_type.dtype), T.i64())
-    for dim in range(array.type.rank):
-        extent = convert(memref_dialect.dim(array, index_of(dim)), T.i64())
-        nbytes = arith.muli(nbytes, extent)
+        def clear_element(indices):
+            ptr = lowering_utilities.memref_to_llvm_ptr(
+                array, indices, unit_bytes=layout.unit_bytes
+            )
+            llvm.MemsetOp(
+                ptr,
+                constant(0, T.i8()),
+                constant(layout.itemsize, T.i64()),
+                False,
+            )
 
-    llvm.MemsetOp(dst_ptr, constant(0, T.i8()), nbytes, False)
+        lowering_utilities.for_each_array_index(array, clear_element)
     if target is not None:
         builder.store_var(target, ir.NoneType.get())
 
@@ -187,7 +202,9 @@ def _lower_array_complex_real_imag(builder, target, array_var, attr):
     array_type = complex_array.type
     rank = array_type.rank
     array_numba_type = builder.get_numba_type(array_var.name)
-    float_type = builder.get_storage_type(array_numba_type.dtype.underlying_float)
+    source_layout = ArrayStorageLayout(array_numba_type)
+    target_layout = ArrayStorageLayout(builder.get_numba_type(target.name))
+    float_type = target_layout.element_type
 
     dyn = ir.ShapedType.get_dynamic_size()
     dyn_s = ir.ShapedType.get_dynamic_stride_or_offset()
@@ -207,11 +224,13 @@ def _lower_array_complex_real_imag(builder, target, array_var, attr):
     strides = list(md[2 + rank : 2 + 2 * rank])
 
     # Each complex element spans 2 floats in memory.
-    two = index_of(2)
-    new_offset = arith.muli(src_offset, two)
+    scale = index_of(source_layout.unit_bytes // target_layout.unit_bytes)
+    new_offset = arith.muli(src_offset, scale)
     if attr == "imag":
-        new_offset = arith.addi(new_offset, index_of(1))
-    new_strides = [arith.muli(s, two) for s in strides]
+        new_offset = arith.addi(
+            new_offset, index_of(source_layout.itemsize // 2 // target_layout.unit_bytes)
+        )
+    new_strides = [arith.muli(s, scale) for s in strides]
 
     result = memref_dialect.reinterpret_cast(
         target_mr_type,
@@ -379,8 +398,9 @@ def _bool_storage_literal(builder, target_type, value):
 def _store_first_output_value(builder, output_arg, output_memref, value):
     output_array_type = builder.get_numba_type(output_arg.name)
     value = lowering_utilities.convert(value, builder.get_value_type(output_array_type.dtype))
-    value = lowering_utilities.value_to_storage(output_array_type.dtype, value)
-    memref.store(value, output_memref, [index_of(0)])
+    lowering_utilities.array_element_value_store(
+        output_array_type, output_memref, [index_of(0)], value
+    )
 
 
 def _bool_to_value_type(result, value_type):
@@ -619,10 +639,116 @@ def np_mean_cg(builder, target, args, kwargs):
     builder.store_var(target, mean)
 
 
+def _reshape_byte_array(builder, target, array, shape):
+    """Reshape logical extents without resetting the byte stride to one."""
+    target_type = builder.get_numba_type(target)
+    result_type = builder.get_mlir_type(target_type)
+    result_type = ir.MemRefType.get(
+        result_type.shape,
+        result_type.element_type,
+        layout=result_type.layout,
+        memory_space=array.type.memory_space,
+    )
+    sizes = [index_of(extent) for extent in shape]
+    metadata = memref_dialect.extract_strided_metadata(array)
+    source_rank = array.type.rank
+    source_sizes = list(metadata[2 : 2 + source_rank])
+    source_strides = list(metadata[2 + source_rank : 2 + 2 * source_rank])
+    zero, one, minus_one = index_of(0), index_of(1), index_of(-1)
+    count = one
+    for extent in source_sizes:
+        count = arith.muli(count, extent)
+
+    inferred_count, known_count = zero, one
+    valid = arith.cmpi(arith.CmpIPredicate.eq, one, one)
+    for extent in sizes:
+        inferred = arith.cmpi(arith.CmpIPredicate.eq, extent, minus_one)
+        inferred_count = arith.addi(inferred_count, arith.select(inferred, one, zero))
+        valid = arith.andi(valid, arith.cmpi(arith.CmpIPredicate.sge, extent, minus_one))
+        known_count = arith.muli(known_count, arith.select(inferred, one, extent))
+    infer = arith.cmpi(arith.CmpIPredicate.eq, inferred_count, one)
+    positive = arith.cmpi(arith.CmpIPredicate.sgt, known_count, zero)
+    divisor = arith.select(positive, known_count, one)
+    inferred_size = arith.divsi(count, divisor)
+    divisible = arith.cmpi(arith.CmpIPredicate.eq, arith.remsi(count, divisor), zero)
+    exact = arith.cmpi(arith.CmpIPredicate.eq, known_count, count)
+    valid = arith.andi(
+        valid,
+        arith.select(
+            infer,
+            arith.andi(positive, divisible),
+            arith.andi(arith.cmpi(arith.CmpIPredicate.eq, inferred_count, zero), exact),
+        ),
+    )
+    sizes = [
+        arith.select(arith.cmpi(arith.CmpIPredicate.eq, extent, minus_one), inferred_size, extent)
+        for extent in sizes
+    ]
+    same_shape = arith.cmpi(arith.CmpIPredicate.eq, zero, one)
+    if len(sizes) == source_rank:
+        same_shape = arith.cmpi(arith.CmpIPredicate.eq, one, one)
+        for extent, source_extent in zip(sizes, source_sizes):
+            same_shape = arith.andi(
+                same_shape, arith.cmpi(arith.CmpIPredicate.eq, extent, source_extent)
+            )
+
+    # A descriptor-only reshape must preserve the source's C-order sequence.
+    stride = index_of(ArrayStorageLayout(target_type).itemsize)
+    for extent, source_stride in zip(source_sizes, source_strides):
+        nonsingleton = arith.cmpi(arith.CmpIPredicate.sgt, extent, one)
+        stride = arith.select(nonsingleton, source_stride, stride)
+    expected_stride = stride
+    compatible = arith.cmpi(arith.CmpIPredicate.eq, one, one)
+    for extent, source_stride in zip(reversed(source_sizes), reversed(source_strides)):
+        singleton = arith.cmpi(arith.CmpIPredicate.sle, extent, one)
+        matches = arith.cmpi(arith.CmpIPredicate.eq, source_stride, expected_stride)
+        compatible = arith.andi(compatible, arith.ori(singleton, matches))
+        expected_stride = arith.select(
+            singleton, expected_stride, arith.muli(expected_stride, extent)
+        )
+    empty = arith.cmpi(arith.CmpIPredicate.eq, count, zero)
+    valid = arith.andi(valid, arith.ori(same_shape, arith.ori(empty, compatible)))
+    error_memref = builder._get_or_create_error_global()
+    with scf.if_ctx_manager(arith.xori(valid, arith.cmpi(arith.CmpIPredicate.eq, one, one))):
+        set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
+        scf.yield_([])
+
+    # Keep failed descriptors bounded until the launcher reports ValueError.
+    sizes = [arith.select(valid, extent, zero) for extent in sizes]
+    stride = arith.select(valid, stride, zero)
+    strides = []
+    for extent in reversed(sizes):
+        strides.insert(0, stride)
+        stride = arith.muli(stride, extent)
+    if len(sizes) == source_rank:
+        strides = [
+            arith.select(same_shape, source_stride, result_stride)
+            for source_stride, result_stride in zip(source_strides, strides)
+        ]
+    return memref_dialect.reinterpret_cast(
+        result_type,
+        array,
+        offsets=[metadata[1]],
+        sizes=sizes,
+        strides=strides,
+        static_offsets=[ir.ShapedType.get_dynamic_stride_or_offset()],
+        static_sizes=[ir.ShapedType.get_dynamic_size()] * len(sizes),
+        static_strides=[ir.ShapedType.get_dynamic_stride_or_offset()] * len(strides),
+    )
+
+
 def np_dynamic_reshape_cg(builder, target, args, kwargs):
     to_type = builder.get_mlir_type(builder.get_numba_type(target))
     array = builder.load_var(args[0])
     shape = builder.load_var(args[1])
+    if ArrayStorageLayout(builder.get_numba_type(args[0])).byte_addressed:
+        shape_type = builder.get_numba_type(args[1])
+        sizes = [
+            lowering_utilities.array_element_value_load(shape_type, shape, [index_of(i)])
+            for i in range(to_type.rank)
+        ]
+        builder.store_var(target, _reshape_byte_array(builder, target, array, sizes))
+        return
     shty = T.memref(to_type.rank, shape.type.element_type)
     shape = memref.cast(shty, shape)
     reshaped = memref.reshape(
@@ -640,6 +766,10 @@ def np_reshape_cg(builder, target, args, kwargs):
 
     # Handle tuple shapes (e.g., out.shape which is a Python tuple of MLIR values)
     if isinstance(shape, (list, tuple)):
+        array = builder.load_var(args[0])
+        if ArrayStorageLayout(builder.get_numba_type(args[0])).byte_addressed:
+            builder.store_var(target, _reshape_byte_array(builder, target, array, shape))
+            return
         # Convert tuple of shape values to a memref for memref.reshape
         shape_numba_ty = builder.get_numba_type(args[1].name)
         ndim = len(shape)
@@ -708,10 +838,20 @@ def _array_item_cg(builder, target, args, kwargs):
             f"array.item() with positional indices is not implemented; got {len(args) - 1} indices"
         )
     array_var = args[0]
-    array = builder.load_var(array_var)
-    rank = array.type.rank
-    indices = [index_of(0)] * rank
-    value = memref.load(array, indices)
+    array_numba_type = builder.get_numba_type(array_var.name)
+    from numba_cuda_mlir.types import Record
+
+    if isinstance(array_numba_type.dtype, Record):
+        array = builder.load_var(array_var)
+        # Record arrays lower to a pointer to element storage; the
+        # offset/stride-aware element pointer at index 0 is the record value.
+        value = lowering_utilities.memref_to_llvm_ptr(array, [index_of(0)] * array.type.rank)
+        value = llvm.addrspacecast(builder.get_mlir_type(array_numba_type.dtype), value)
+    else:
+        array = builder.load_var(array_var)
+        value = lowering_utilities.array_element_value_load(
+            array_numba_type, array, [index_of(0)] * array.type.rank
+        )
     builder.store_var(target, value)
 
 
@@ -765,6 +905,7 @@ def _array_ravel_cg(builder, target, args, kwargs):
         for s in src_sizes[1:]:
             total_size = arith.muli(total_size, s)
 
+    layout = ArrayStorageLayout(array_ty)
     result_type = builder.get_mlir_type(builder.get_numba_type(target))
     dyn = ir.ShapedType.get_dynamic_size()
     dyn_s = ir.ShapedType.get_dynamic_stride_or_offset()
@@ -773,7 +914,7 @@ def _array_ravel_cg(builder, target, args, kwargs):
         src,
         offsets=[src_offset],
         sizes=[total_size],
-        strides=[index_of(1)],
+        strides=[index_of(layout.itemsize // layout.unit_bytes)],
         static_offsets=[dyn_s],
         static_sizes=[dyn],
         static_strides=[dyn_s],
@@ -896,13 +1037,11 @@ class Slice:
         stop: ir.Value | None = None,
         step: ir.Value | None = None,
     ):
-        # Handle None for start (e.g., x[:5] has start=None meaning 0)
+        # Keep omitted bounds until the step and dimension extent are known.
         if isinstance(start, ir.NoneType):
             start = None
-        self.start: ir.Value = (
-            lowering_utilities.convert(start, T.index())
-            if start is not None
-            else arith.index_cast(arith.constant(result=T.i64(), value=0), to=T.index())
+        self.start: ir.Value | None = (
+            lowering_utilities.convert(start, T.index()) if start is not None else None
         )
         # Handle None for stop (e.g., x[2:] has stop=None meaning end of array)
         if isinstance(stop, ir.NoneType):
@@ -942,120 +1081,37 @@ def _lower_record_array_getitem(builder, target, args, kwargs):
     """
     Handle array[index] where array.dtype is Record.
 
-    For record arrays, we compute a byte offset and return an llvm.ptr
-    to the record's storage within the array.
+    Returns an llvm.ptr to the record's storage within the array, computed
+    from the memref descriptor's offset and strides (in record units).
     """
     array_var = args[0]
     index_var = args[1]
 
     array_numba_type = builder.get_numba_type(array_var.name)
     record_type = array_numba_type.dtype
-    record_size = record_type.size
 
-    trace("Record array getitem: record_size=%s", record_size)
+    trace("Record array getitem: record_size=%s", record_type.size)
 
-    # Load the array (memref<?xi8>) and index
     array = builder.load_var(array_var)
     # Handle both variable and constant indices
     if isinstance(index_var, int):
-        # Static/constant index - create constant directly
         index = arith_dialect.constant(T.i64(), index_var)
     else:
         index = builder.load_var(index_var)
 
-    # For Record arrays, the memref is memref<?xi8> with byte strides:
-    # element pointer = data_ptr + index * record_size (assumes contiguous layout).
-    byte_offset = arith.muli(convert(index, T.i64()), arith_dialect.constant(T.i64(), record_size))
-    result_ptr = lowering_utilities.llvm_ptr_add_bytes(
-        lowering_utilities.memref_data_pointer(array), byte_offset
+    index = _normalize_negative_index(array, index, 0)
+
+    # Compute the byte pointer using the descriptor's offset and strides
+    # and the exact record size.
+    result_ptr = lowering_utilities.memref_to_llvm_ptr(
+        array,
+        [convert(index, T.index())],
     )
+    # Record values use generic pointers, including across device calls.
+    result_ptr = llvm.addrspacecast(builder.get_mlir_type(record_type), result_ptr)
 
     builder.store_var(target, result_ptr)
     trace("Record array getitem: stored ptr to %s", target.name)
-
-
-def _get_memref_strides(memref_type: ir.MemRefType) -> list[int]:
-    """Extract static strides from a memref's layout, computing C-contiguous
-    strides when the layout is the default identity map."""
-    dyn = ir.ShapedType.get_dynamic_stride_or_offset()
-    dyn_size = ir.ShapedType.get_dynamic_size()
-    layout = memref_type.layout
-    if isinstance(layout, ir.StridedLayoutAttr):
-        return list(layout.strides)
-    source_shape = list(memref_type.shape)
-    result = []
-    for i in range(memref_type.rank):
-        suffix = source_shape[i + 1 :]
-        if all(d != dyn_size for d in suffix):
-            stride = 1
-            for d in suffix:
-                stride *= d
-            result.append(stride)
-        else:
-            result.append(dyn)
-    return result
-
-
-def _rank_reducing_subview(
-    array: ir.Value,
-    sv_offsets: list[ir.Value],
-    sv_sizes: list[ir.Value],
-    sv_strides: list[ir.Value],
-    dims_to_drop: list[bool],
-) -> ir.Value:
-    """Create a memref.subview that drops dimensions marked in *dims_to_drop*,
-    then collapse_shape to produce the rank-reduced result.  This is used for
-    both ``arr[i]`` and ``arr[(i, j)]`` style indexing where scalar indices
-    reduce the array rank."""
-    array_type: ir.MemRefType = array.type
-    source_rank = array_type.rank
-    dyn = ir.ShapedType.get_dynamic_stride_or_offset()
-    dyn_size = ir.ShapedType.get_dynamic_size()
-
-    subview_shape = [1 if dims_to_drop[i] else dyn_size for i in range(source_rank)]
-    source_strides = _get_memref_strides(array_type)
-
-    subview_type = ir.MemRefType.get(
-        subview_shape,
-        array_type.element_type,
-        layout=ir.StridedLayoutAttr.get(dyn, source_strides),
-        memory_space=array_type.memory_space,
-    )
-    subview = memref.subview(array, sv_offsets, sv_sizes, sv_strides, result_type=subview_type)
-
-    # Build reassociation: group each dropped dim with the next kept dim.
-    reassociation: list[list[int]] = []
-    pending: list[int] = []
-    for i in range(source_rank):
-        pending.append(i)
-        if not dims_to_drop[i]:
-            reassociation.append(pending)
-            pending = []
-    if pending:
-        if reassociation:
-            reassociation[-1].extend(pending)
-        else:
-            reassociation.append(pending)
-
-    # Compute result strides for the collapsed memref. A dimension group
-    # requires a dynamic stride if any source dimension in the group has a
-    # dynamic stride OR a dynamic size (since the product of sizes affects
-    # the effective stride after collapsing).
-    result_strides = []
-    for group in reassociation:
-        needs_dyn = any(source_strides[d] == dyn or subview_shape[d] == dyn_size for d in group)
-        if needs_dyn:
-            result_strides.append(dyn)
-        else:
-            result_strides.append(source_strides[group[-1]])
-    n_kept = len(result_strides)
-    result_type = ir.MemRefType.get(
-        [dyn_size] * n_kept,
-        array_type.element_type,
-        layout=ir.StridedLayoutAttr.get(dyn, result_strides),
-        memory_space=array_type.memory_space,
-    )
-    return memref.collapse_shape(result_type, subview, reassociation)
 
 
 def _normalize_negative_index(
@@ -1119,7 +1175,9 @@ def lower_array_getitem(builder, target, args, kwargs):
         sv_sizes = [index_of(1)] + [memref.dim(array, index_of(i)) for i in range(1, rank)]
         sv_strides = [index_of(1)] * rank
         dims_to_drop = [True] + [False] * (rank - 1)
-        value = _rank_reducing_subview(array, sv_offsets, sv_sizes, sv_strides, dims_to_drop)
+        value = lowering_utilities.strided_view(
+            array, sv_offsets, sv_sizes, sv_strides, dims_to_drop
+        )
 
     builder.store_var(target, value)
 
@@ -1225,45 +1283,66 @@ def slice_memref(mr: ir.Value, mrs: MemRefSlices) -> ir.Value:
     return value
 
 
+def _slice_bounds(builder, array, slice_value, dim=0):
+    start, stop, step = slice_value.start, slice_value.stop, slice_value.step
+    step = index_of(1) if step is None else index_of(step)
+    zero, one = index_of(0), index_of(1)
+    zero_step = arith.cmpi(arith.CmpIPredicate.eq, step, zero)
+    error_memref = builder._get_or_create_error_global()
+    with scf.if_ctx_manager(zero_step):
+        set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
+        scf.yield_([])
+    # Use a safe divisor and empty bounds while the launcher reports the error.
+    step = arith.select(zero_step, one, step)
+    extent = memref.dim(array, index_of(dim))
+    negative = arith.cmpi(arith.CmpIPredicate.slt, step, zero)
+    lower_bound = arith.select(negative, index_of(-1), zero)
+    upper_bound = arith.select(negative, arith.subi(extent, one), extent)
+
+    def normalize(bound):
+        bound = index_of(bound)
+        bound = arith.select(
+            arith.cmpi(arith.CmpIPredicate.slt, bound, zero),
+            arith.addi(bound, extent),
+            bound,
+        )
+        return arith.minsi(arith.maxsi(bound, lower_bound), upper_bound)
+
+    if start is None:
+        start = arith.select(negative, arith.subi(extent, one), zero)
+    else:
+        start = normalize(start)
+    if stop is None:
+        stop = arith.select(negative, index_of(-1), extent)
+    else:
+        stop = normalize(stop)
+    distance = arith.select(negative, arith.subi(start, stop), arith.subi(stop, start))
+    distance = arith.maxsi(distance, zero)
+    # Unsigned magnitude represents abs(INT64_MIN) without signed overflow.
+    magnitude = arith.select(negative, arith.subi(zero, step), step)
+    nonempty = arith.cmpi(arith.CmpIPredicate.sgt, distance, zero)
+    numerator = arith.select(nonempty, arith.subi(distance, one), zero)
+    rounded_size = arith.addi(arith.divui(numerator, magnitude), one)
+    size = arith.select(nonempty, rounded_size, zero)
+    return (
+        arith.select(zero_step, zero, start),
+        arith.select(zero_step, zero, stop),
+        step,
+        arith.select(zero_step, zero, size),
+    )
+
+
 @lower(operator.getitem, types.Array, types.SliceType)
 def lower_array_slice_getitem(builder, target, args, kwargs):
     trace()
     mr = builder.load_var(args[0])
-    mr_type = mr.type
-    dtype = mr_type.element_type
-    rank = mr_type.rank
+    rank = mr.type.rank
     slice = builder.load_var(args[1])
-    start, stop, step = slice.start, slice.stop, slice.step
-    if start is None:
-        start = arith.index_cast(arith.constant(result=T.i64(), value=0), to=T.index())
-    if stop is None:
-        stop = memref.dim(mr, index_of(0))
-    if step is None:
-        step = index_of(1)
-    starts, stops, steps = [start], [stop], [step]
-    for i in range(1, rank):
-        starts.append(index_of(0))
-        stops.append(memref.dim(mr, index_of(i)))
-        steps.append(index_of(1))
-
-    dyn = ir.ShapedType.get_dynamic_stride_or_offset()
-    source_strides, _ = mr_type.get_strides_and_offset()
-    result_strides = []
-    for src_stride, step in zip(source_strides, steps):
-        step_val = try_extract_constant(step)
-        if step_val is not None and src_stride != dyn:
-            result_strides.append(src_stride * step_val)
-        else:
-            result_strides.append(dyn)
-    layout = ir.StridedLayoutAttr.get(offset=dyn, strides=result_strides)
-    mrt = ir.MemRefType.get(
-        element_type=dtype,
-        shape=[dyn for _ in range(rank)],
-        layout=layout,
-        memory_space=mr_type.memory_space,
-    )
-    sizes = [(stop - start) // step for start, stop, step in zip(starts, stops, steps)]
-    mr = memref.subview(mr, offsets=starts, sizes=sizes, strides=steps, result_type=mrt)
+    start, _, step, first_size = _slice_bounds(builder, mr, slice)
+    offsets = [start] + [index_of(0)] * (rank - 1)
+    sizes = [first_size] + [memref.dim(mr, index_of(i)) for i in range(1, rank)]
+    strides = [step] + [index_of(1)] * (rank - 1)
+    mr = lowering_utilities.strided_view(mr, offsets, sizes, strides)
     builder.store_var(target, mr)
 
 
@@ -1277,21 +1356,19 @@ def _view_transform_axis(
     axis: int,
     old_size: int,
     new_size: int,
+    source_unit_bytes: int,
+    target_unit_bytes: int,
 ) -> tuple[list[ir.Value], list[ir.Value]]:
     new_sizes = list(sizes)
     new_strides = list(strides)
-    if new_size < old_size:
-        ratio = old_size // new_size
-        new_sizes[axis] = arith.muli(sizes[axis], _idx_c(ratio))
-    else:
-        bytelen = arith.muli(sizes[axis], _idx_c(old_size))
-        new_sizes[axis] = arith.divsi(bytelen, _idx_c(new_size))
+    bytelen = arith.muli(sizes[axis], _idx_c(old_size))
+    new_sizes[axis] = arith.divsi(bytelen, _idx_c(new_size))
     for j in range(len(strides)):
         if j == axis:
-            new_strides[j] = _idx_c(1)
+            new_strides[j] = _idx_c(new_size // target_unit_bytes)
         else:
-            byte_stride = arith.muli(strides[j], _idx_c(old_size))
-            new_strides[j] = arith.divsi(byte_stride, _idx_c(new_size))
+            byte_stride = arith.muli(strides[j], _idx_c(source_unit_bytes))
+            new_strides[j] = arith.divsi(byte_stride, _idx_c(target_unit_bytes))
     return new_sizes, new_strides
 
 
@@ -1300,21 +1377,22 @@ def lower_array_view_cg(builder, target, args, kwargs):
     mr_ty: ir.MemRefType = _self.type
     assert mr_ty.has_rank, "NYI: unranked memrefs"
 
-    new_dtype = lowering_utilities.to_mlir_type(dtype)
-    old_dtype = mr_ty.element_type
+    source_ty = builder.get_numba_type(args[0].name)
+    target_ty = builder.get_numba_type(target.name)
+    source_layout = ArrayStorageLayout(source_ty)
+    target_layout = ArrayStorageLayout(target_ty)
 
-    if old_dtype == new_dtype:
+    if source_ty.dtype == target_ty.dtype:
         builder.store_var(target, _self)
         return
 
-    new_dtype_bytes = lowering_utilities.get_type_width(new_dtype) // 8
-    old_dtype_bytes = lowering_utilities.get_type_width(old_dtype) // 8
+    new_dtype_bytes = target_layout.itemsize
+    old_dtype_bytes = source_layout.itemsize
 
     rank = mr_ty.rank
     if rank == 0:
         raise ValueError(f"Cannot .view() a 0-d array (target {target.name!r})")
 
-    target_ty = builder.get_numba_type(target.name)
     target_mr = builder.get_mlir_type(target_ty)
     layout = target_ty.layout
 
@@ -1328,7 +1406,10 @@ def lower_array_view_cg(builder, target, args, kwargs):
     retyped = builtin.unrealized_conversion_cast([target_mr], [_self])
 
     if old_dtype_bytes == new_dtype_bytes:
-        builder.store_var(target, retyped)
+        result = lowering_utilities.convert_array_storage(
+            _self, target_mr, target_ty.dtype, src_dtype=source_ty.dtype
+        )
+        builder.store_var(target, result)
         return
 
     md = memref_dialect.extract_strided_metadata(_self)
@@ -1337,8 +1418,8 @@ def lower_array_view_cg(builder, target, args, kwargs):
     strides = list(md[2 + rank : 2 + 2 * rank])
 
     new_offset = arith.divsi(
-        arith.muli(offset_e, _idx_c(old_dtype_bytes)),
-        _idx_c(new_dtype_bytes),
+        arith.muli(offset_e, _idx_c(source_layout.unit_bytes)),
+        _idx_c(target_layout.unit_bytes),
     )
 
     def _reinterpret(axis: int) -> ir.Value:
@@ -1348,6 +1429,8 @@ def lower_array_view_cg(builder, target, args, kwargs):
             axis,
             old_dtype_bytes,
             new_dtype_bytes,
+            source_layout.unit_bytes,
+            target_layout.unit_bytes,
         )
 
         dyn = ir.ShapedType.get_dynamic_size()
@@ -1367,24 +1450,32 @@ def lower_array_view_cg(builder, target, args, kwargs):
     # "C", "F" and "A" with rank 1 layouts
     # ====================
 
-    if layout in ("C", "F") or rank == 1:
-        axis = (rank - 1) if (layout == "C" or rank == 1) else 0
+    if layout in ("C", "F"):
+        axis = (rank - 1) if layout == "C" else 0
         builder.store_var(target, _reinterpret(axis))
         return
 
     # ====================
-    # "A" layout with rank >= 2
+    # "A" layout, including noncontiguous rank-one fields
     # ====================
 
     error_memref = builder._get_or_create_error_global()
-    one_idx = _idx_c(1)
+    contiguous_stride = _idx_c(old_dtype_bytes // source_layout.unit_bytes)
 
     def _dispatch(axis_idx: int) -> ir.Value:
         if axis_idx < 0:
-            if error_memref is not None:
-                set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
-            return retyped
-        is_contig = arith.cmpi(arith.CmpIPredicate.eq, strides[axis_idx], one_idx)
+            set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
+            return memref_dialect.reinterpret_cast(
+                target_mr,
+                retyped,
+                offsets=[new_offset],
+                sizes=[index_of(0)] * rank,
+                strides=[index_of(0)] * rank,
+                static_offsets=[ir.ShapedType.get_dynamic_stride_or_offset()],
+                static_sizes=[ir.ShapedType.get_dynamic_size()] * rank,
+                static_strides=[ir.ShapedType.get_dynamic_stride_or_offset()] * rank,
+            )
+        is_contig = arith.cmpi(arith.CmpIPredicate.eq, strides[axis_idx], contiguous_stride)
         if_op = scf.IfOp(is_contig, results_=[target_mr], has_else=True)
         with ir.InsertionPoint(if_op.then_block):
             scf.yield_([_reinterpret(axis_idx)])
@@ -1431,25 +1522,24 @@ def lower_uni_tuple_getitem(builder, target, args, kwargs):
             error_memref = builder._get_or_create_error_global()
             cases = ir.DenseI64ArrayAttr.get(range(len(tup)))
 
-            if error_memref is not None:
-                # The bounds check lives in its own zero-result switch
-                # so that selections with no leaf switches (empty-tuple
-                # elements) are still checked; the leaf switches below
-                # only select.
-                def oob_default(op):
-                    set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[IndexError])
-                    scf.yield_([])
+            # The bounds check lives in its own zero-result switch
+            # so that selections with no leaf switches (empty-tuple
+            # elements) are still checked; the leaf switches below
+            # only select.
+            def oob_default(op):
+                set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[IndexError])
+                scf.yield_([])
 
-                def oob_case(op, case_index, case_value):
-                    scf.yield_([])
+            def oob_case(op, case_index, case_value):
+                scf.yield_([])
 
-                scf.index_switch(
-                    results=[],
-                    arg=index,
-                    cases=cases,
-                    default_body_builder=oob_default,
-                    case_body_builder=oob_case,
-                )
+            scf.index_switch(
+                results=[],
+                arg=index,
+                cases=cases,
+                default_body_builder=oob_default,
+                case_body_builder=oob_case,
+            )
 
             def select(candidates, element_type):
                 # candidates[i] is the value this selection yields when the
@@ -1525,11 +1615,13 @@ def _lower_record_array_setitem(builder, target, args, kwargs):
     index = builder.load_var(index_var)
     src_ptr = builder.load_var(value_var)
 
-    # Destination pointer = data_ptr + index * record_size (assumes contiguous layout)
-    index_i64 = lowering_utilities.convert(index, T.i64())
-    byte_offset = arith.muli(index_i64, arith_dialect.constant(T.i64(), record_size))
-    dest_ptr = lowering_utilities.llvm_ptr_add_bytes(
-        lowering_utilities.memref_data_pointer(array), byte_offset
+    index = _normalize_negative_index(array, index, 0)
+
+    # Compute the byte pointer using the descriptor's offset and strides
+    # and the exact record size.
+    dest_ptr = lowering_utilities.memref_to_llvm_ptr(
+        array,
+        [lowering_utilities.convert(index, T.index())],
     )
 
     # Copy record_size bytes from src to dest using llvm.memcpy
@@ -1556,7 +1648,7 @@ def lower_charseq_array_setitem_string(builder: MLIRLower, target, args, kwargs)
 
     array = builder.load_var(args[0])
     index = builder.load_var(args[1])
-    index_i64 = convert(index, T.i64())
+    index = _normalize_negative_index(array, index, 0)
 
     if isinstance(element_type, types.CharSeq):
         element_size = element_type.count
@@ -1573,10 +1665,7 @@ def lower_charseq_array_setitem_string(builder: MLIRLower, target, args, kwargs)
             f"String literal assignment not supported for array dtype {element_type}"
         )
 
-    byte_offset = arith.muli(index_i64, constant(element_size, T.i64()))
-    dst_ptr = lowering_utilities.llvm_ptr_add_bytes(
-        lowering_utilities.memref_data_pointer(array), byte_offset
-    )
+    dst_ptr = lowering_utilities.memref_to_llvm_ptr(array, [index])
 
     zero = constant(0, T.i8())
     size_val = constant(element_size, T.i64())
@@ -1598,6 +1687,7 @@ def lower_charseq_array_setitem_string(builder: MLIRLower, target, args, kwargs)
         llvm.store(byte_const, byte_ptr)
 
 
+@lower(operator.setitem, types.Array, types.Integer, types.EnumMember)
 @lower(operator.setitem, types.Array, types.Integer, types.Boolean)
 @lower(operator.setitem, types.Array, types.Integer, types.Number)
 @lower(operator.setitem, types.Array, types.Integer, types.NPDatetime)
@@ -1729,28 +1819,16 @@ def lower_array_slice_setitem(builder, target, args, kwargs):
     mr_type = array.type
     rank = mr_type.rank
 
-    # Parse slice bounds for dimension 0
-    start, stop, step = slice_val.start, slice_val.stop, slice_val.step
-    if start is None:
-        start = index_of(0)
-    else:
-        start = index_of(start)
-    if stop is None:
-        stop = memref.dim(array, index_of(0))
-    else:
-        stop = index_of(stop)
-    if step is None:
-        step = index_of(1)
-    else:
-        step = index_of(step)
+    start, stop, step, size = _slice_bounds(builder, array, slice_val)
 
-    # Build bounds for all dimensions - first dim uses slice, rest use full range
-    starts = [start] + [index_of(0)] * (rank - 1)
-    stops = [stop] + [memref.dim(array, index_of(i + 1)) for i in range(rank - 1)]
-    steps = [step] + [index_of(1)] * (rank - 1)
+    # Iterate logical positions with a positive loop step, even for reverse slices.
+    starts = [index_of(0)] * rank
+    stops = [size] + [memref.dim(array, index_of(i + 1)) for i in range(rank - 1)]
+    steps = [index_of(1)] * rank
 
     @scf.forall_(starts, stops, steps)
     def fill_all(*indices):
+        indices = [arith.addi(start, arith.muli(indices[0], step))] + list(indices[1:])
         lowering_utilities.array_element_value_store(
             array_numba_type,
             array,
@@ -1811,16 +1889,16 @@ def lower_array_tuple_getitem(builder: MLIRLower, target, args, kwargs):
                     raise TypeError(
                         f"Target type {target_type} is not an array, but a slice was used to index it"
                     )
+                start = index_of(0) if start is None else start
                 offsets.append(start)
                 end = stop or dims[dim]
                 sizes.append(end - start)
                 strides.append(step or 1)
                 is_scalar.append(False)
-                if error_memref is not None:
-                    is_not_positive = arith.cmpi(arith.CmpIPredicate.sle, strides[-1], zero)
-                    with scf.if_ctx_manager(is_not_positive):
-                        set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
-                        scf.yield_([])
+                is_not_positive = arith.cmpi(arith.CmpIPredicate.sle, strides[-1], zero)
+                with scf.if_ctx_manager(is_not_positive):
+                    set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
+                    scf.yield_([])
             case int() | ir.Value() as value:
                 index_type = tuple_numba_type.types[dim]
                 offsets.append(_normalize_negative_index(array, value, dim, index_type))
@@ -1845,11 +1923,11 @@ def lower_array_tuple_getitem(builder: MLIRLower, target, args, kwargs):
                 raise InternalCompilerError(
                     f"Result rank {n_kept} does not match target type ndim {target_type.ndim}"
                 )
-            value = _rank_reducing_subview(
+            value = lowering_utilities.strided_view(
                 array, full_offsets, full_sizes, full_strides, full_is_scalar
             )
             builder.store_var(target, value)
-        case types.Number() | types.Boolean():
+        case types.Number() | types.Boolean() | types.NPDatetime() | types.NPTimedelta():
             value = lowering_utilities.array_element_value_load(
                 array_numba_type,
                 array,
@@ -2711,25 +2789,7 @@ def _allocate_array(builder, target, args):
     # Convert shape values to index type
     shape_vals = [builder.mlir_convert(s, T.index()) for s in shape_vals]
 
-    # Get the storage element type from target
-    element_type = builder.get_storage_type(target_type.dtype)
-
-    # Create a simple contiguous memref type for allocation (no strided layout)
-    # This produces a row-major/C-contiguous array
-    dyn = ir.MemRefType.get_dynamic_size()
-    alloca_memref_type = ir.MemRefType.get([dyn] * ndim, element_type)
-
-    # For dynamic allocations, create alloca at current point (not entry block)
-    # because the size values may not be defined at entry block yet
-    # Static allocations could use alloca_insertion_point() but for simplicity
-    # we always create at current point since MLIR handles this fine
-    alloca_op = memref_dialect.AllocaOp(
-        memref=alloca_memref_type,
-        dynamicSizes=shape_vals,
-        symbolOperands=[],
-    )
-
-    return alloca_op.memref
+    return lowering_utilities.array_alloca(target_type, shape_vals)
 
 
 @lower(np.empty, types.UniTuple, types.DTypeSpec)
@@ -2742,6 +2802,18 @@ def np_empty_lower(builder, target, args, kwargs):
     """Lower np.empty to memref.alloc"""
     result_memref = _allocate_array(builder, target, args)
     builder.store_var(target, result_memref)
+
+
+def _fill_array_storage(array_type, array, storage_value):
+    if not ArrayStorageLayout(array_type).byte_addressed:
+        linalg.fill(storage_value, outs=[array])
+        return
+    value = lowering_utilities.storage_to_value(array_type.dtype, storage_value)
+
+    def fill(indices):
+        lowering_utilities.array_element_value_store(array_type, array, indices, value)
+
+    lowering_utilities.for_each_array_index(array, fill)
 
 
 @lower(np.zeros, types.UniTuple, types.DTypeSpec)
@@ -2762,11 +2834,8 @@ def np_zeros_lower(builder, target, args, kwargs):
         )
         zero = builder.as_storage(target_type.dtype, zero)
 
-    array_tensor = memref_to_tensor(array_memref)
-    filled_tensor = linalg.fill(zero, outs=[array_tensor])
-    result_memref = tensor_to_memref(filled_tensor)
-
-    builder.store_var(target, result_memref)
+    _fill_array_storage(target_type, array_memref, zero)
+    builder.store_var(target, array_memref)
 
 
 @lower(np.ones, types.UniTuple, types.DTypeSpec)
@@ -2787,11 +2856,8 @@ def np_ones_lower(builder, target, args, kwargs):
         )
         one = builder.as_storage(target_type.dtype, one)
 
-    array_tensor = memref_to_tensor(array_memref)
-    filled_tensor = linalg.fill(one, outs=[array_tensor])
-    result_memref = tensor_to_memref(filled_tensor)
-
-    builder.store_var(target, result_memref)
+    _fill_array_storage(target_type, array_memref, one)
+    builder.store_var(target, array_memref)
 
 
 @lower(np.full, types.UniTuple, types.Number, types.DTypeSpec)
@@ -2818,11 +2884,8 @@ def np_full_lower(builder, target, args, kwargs):
     fill_value = builder.as_storage(target_type.dtype, fill_value)
 
     # Fill the array
-    array_tensor = memref_to_tensor(array_memref)
-    filled_tensor = linalg.fill(fill_value, outs=[array_tensor])
-    result_memref = tensor_to_memref(filled_tensor)
-
-    builder.store_var(target, result_memref)
+    _fill_array_storage(target_type, array_memref, fill_value)
+    builder.store_var(target, array_memref)
 
 
 @lower(np.add, types.Number, types.Number)
@@ -2900,16 +2963,25 @@ def np_divide_scalar_lower(builder, target, args, kwargs):
 
     lhs = builder.load_var(args[0])
     rhs = builder.load_var(args[1])
+    lhs_type = builder.get_numba_type(args[0].name)
+    rhs_type = builder.get_numba_type(args[1].name)
     target_type = builder.get_numba_type(target.name)
 
     if isinstance(target_type, types.Float):
         # Convert operands to the target type so mixed-type calls like
         # ``np.divide(float64, int64)`` provide float operands as required by
-        # ``arith.divf``.
+        # ``arith.divf``. MLIR integers are signless, so the conversion has to
+        # be told which it is; its default is sign extension.
         target_mlir_type = builder.get_mlir_type(target_type)
-        lhs = convert(lhs, target_mlir_type)
-        rhs = convert(rhs, target_mlir_type)
+        lhs = convert(
+            lhs, target_mlir_type, signed=get_conversion_signedness(lhs_type, target_type)
+        )
+        rhs = convert(
+            rhs, target_mlir_type, signed=get_conversion_signedness(rhs_type, target_type)
+        )
         result = arith.divf(lhs, rhs)
+    elif isinstance(target_type, types.Integer) and not target_type.signed:
+        result = arith.divui(lhs, rhs)
     else:
         result = arith.divsi(lhs, rhs)
 
@@ -2937,11 +3009,15 @@ def np_absolute_scalar_lower(builder, target, args, kwargs):
     """Lower np.absolute for scalars"""
     assert len(args) == 1, "np.absolute expects 1 argument"
     value = builder.load_var(args[0])
-    result = (
-        math_dialect.absf(value)
-        if isinstance(builder.get_numba_type(args[0].name), types.Float)
-        else math_dialect.absi(value)
-    )
+    value_type = builder.get_numba_type(args[0].name)
+    if isinstance(value_type, types.Float):
+        result = math_dialect.absf(value)
+    elif isinstance(value_type, types.Integer) and not value_type.signed:
+        # Already non-negative. math.absi would read the operand as signed and
+        # negate everything above the sign boundary.
+        result = value
+    else:
+        result = math_dialect.absi(value)
     builder.store_var(target, result)
 
 
@@ -3110,6 +3186,73 @@ def np_transpose_lower(builder, target, args, kwargs):
     lower_transpose(builder, target, args[0])
 
 
+def _array_transpose_cg(builder, target, args, kwargs):
+    array = builder.load_var(args[0])
+    rank = array.type.rank
+    axes = builder.load_vars(args[1:])
+    if not axes or (len(axes) == 1 and isinstance(axes[0], ir.NoneType)):
+        axes = list(reversed(range(rank)))
+    elif len(axes) == 1 and isinstance(axes[0], (tuple, list)):
+        axes = list(axes[0])
+    if len(axes) != rank:
+        raise errors.TypingError("transpose axes must match the array rank")
+
+    metadata = memref_dialect.extract_strided_metadata(array)
+    source_sizes = list(metadata[2 : 2 + rank])
+    source_strides = list(metadata[2 + rank : 2 + 2 * rank])
+    zero = index_of(0)
+    valid = arith.cmpi(arith.CmpIPredicate.eq, zero, zero)
+    normalized_axes = []
+    sizes, strides = [], []
+    for axis in axes:
+        axis = index_of(axis)
+        axis = arith.select(
+            arith.cmpi(arith.CmpIPredicate.slt, axis, zero), axis + index_of(rank), axis
+        )
+        valid = arith.andi(
+            valid,
+            arith.andi(
+                arith.cmpi(arith.CmpIPredicate.sge, axis, zero),
+                arith.cmpi(arith.CmpIPredicate.slt, axis, index_of(rank)),
+            ),
+        )
+        for previous in normalized_axes:
+            valid = arith.andi(valid, arith.cmpi(arith.CmpIPredicate.ne, axis, previous))
+        normalized_axes.append(axis)
+        size, stride = zero, zero
+        for i in range(rank):
+            selected = arith.cmpi(arith.CmpIPredicate.eq, axis, index_of(i))
+            size = arith.select(selected, source_sizes[i], size)
+            stride = arith.select(selected, source_strides[i], stride)
+        sizes.append(size)
+        strides.append(stride)
+
+    error_memref = builder._get_or_create_error_global()
+    with scf.if_ctx_manager(arith.xori(valid, arith.cmpi(arith.CmpIPredicate.eq, zero, zero))):
+        set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
+        scf.yield_([])
+    result_type = builder.get_mlir_type(builder.get_numba_type(target))
+    result_type = ir.MemRefType.get(
+        result_type.shape, result_type.element_type, result_type.layout, array.type.memory_space
+    )
+    result = memref_dialect.reinterpret_cast(
+        result_type,
+        array,
+        offsets=[metadata[1]],
+        sizes=[arith.select(valid, size, zero) for size in sizes],
+        strides=[arith.select(valid, stride, zero) for stride in strides],
+        static_offsets=[ir.ShapedType.get_dynamic_stride_or_offset()],
+        static_sizes=[ir.ShapedType.get_dynamic_size()] * rank,
+        static_strides=[ir.ShapedType.get_dynamic_stride_or_offset()] * rank,
+    )
+    builder.store_var(target, result)
+
+
+@lower_getattr(types.Array, "transpose")
+def lower_array_transpose_getattr(_, builder, target, array):
+    builder.store_var(target, DeferredMethodCall(array, _array_transpose_cg))
+
+
 def create_elementwise_op_with_output(builder, target, args, math_fn):
     """
     Helper for element-wise operations that write to an output array.
@@ -3129,7 +3272,13 @@ def create_elementwise_op_with_output(builder, target, args, math_fn):
     output_memref = builder.load_var(output_arg)
 
     input_tensor = lowering_utilities.memref_to_value_tensor(input_array_type, input_memref)
-    output_tensor = memref_to_tensor(output_memref)
+    if ArrayStorageLayout(output_array_type).byte_addressed:
+        output_tensor = tensor.empty(
+            [memref.dim(output_memref, index_of(i)) for i in range(output_memref.type.rank)],
+            builder.get_storage_type(output_array_type.dtype),
+        )
+    else:
+        output_tensor = memref_to_tensor(output_memref)
     output_storage_elem_type = output_tensor.type.element_type
 
     rank = input_tensor.type.rank
@@ -3165,7 +3314,7 @@ def create_elementwise_op_with_output(builder, target, args, math_fn):
     map_result = next(iter(cast(Any, generic_op.operation.results)))
     result_memref = tensor_to_memref(map_result)
     # Copy result back to the original output memref (in-place semantics)
-    memref.copy(result_memref, output_memref)
+    lowering_utilities.copy_array_storage(output_array_type, result_memref, output_memref)
     builder.store_var(target, output_memref)
 
 
@@ -3941,7 +4090,13 @@ def create_binary_elementwise_op_with_output(
 
     in1_tensor = lowering_utilities.memref_to_value_tensor(in1_array_type, in1_memref)
     in2_tensor = lowering_utilities.memref_to_value_tensor(in2_array_type, in2_memref)
-    output_tensor = memref_to_tensor(output_memref)
+    if ArrayStorageLayout(output_array_type).byte_addressed:
+        output_tensor = tensor.empty(
+            [memref.dim(output_memref, index_of(i)) for i in range(output_memref.type.rank)],
+            builder.get_storage_type(output_array_type.dtype),
+        )
+    else:
+        output_tensor = memref_to_tensor(output_memref)
     output_storage_elem_type = output_tensor.type.element_type
 
     rank = in1_tensor.type.rank
@@ -3981,7 +4136,7 @@ def create_binary_elementwise_op_with_output(
     map_result = next(iter(cast(Any, generic_op.operation.results)))
     result_memref = tensor_to_memref(map_result)
     # Copy result back to the original output memref (in-place semantics)
-    memref.copy(result_memref, output_memref)
+    lowering_utilities.copy_array_storage(output_array_type, result_memref, output_memref)
     builder.store_var(target, output_memref)
 
 
@@ -5115,7 +5270,13 @@ def create_complex_elementwise_op_with_output(builder, target, args, math_fn):
     output_memref = builder.load_var(output_arg)
 
     input_tensor = lowering_utilities.memref_to_value_tensor(input_array_type, input_memref)
-    output_tensor = memref_to_tensor(output_memref)
+    if ArrayStorageLayout(output_array_type).byte_addressed:
+        output_tensor = tensor.empty(
+            [memref.dim(output_memref, index_of(i)) for i in range(output_memref.type.rank)],
+            builder.get_storage_type(output_array_type.dtype),
+        )
+    else:
+        output_tensor = memref_to_tensor(output_memref)
     output_storage_elem_type = output_tensor.type.element_type
 
     rank = input_tensor.type.rank
@@ -5147,7 +5308,7 @@ def create_complex_elementwise_op_with_output(builder, target, args, math_fn):
 
     map_result = next(iter(cast(Any, generic_op.operation.results)))
     result_memref = tensor_to_memref(map_result)
-    memref.copy(result_memref, output_memref)
+    lowering_utilities.copy_array_storage(output_array_type, result_memref, output_memref)
     builder.store_var(target, output_memref)
 
 
@@ -5256,10 +5417,18 @@ def np_log10_complex_scalar_to_array_cg(builder, target, args, kwargs):
     create_complex_scalar_to_output_array(builder, target, args, _complex_log10, "np.log10")
 
 
+@lower(np.empty_like, types.Array)
+@lower(np.empty_like, types.Array, types.Any)
+def np_empty_like_lower(builder, target, args, kwargs):
+    # Allocate in the caller: returning an alloca from the overload's device
+    # function would restore its stack before the result can be consumed.
+    numpy_empty_like_nd_lower(builder, target, args, kwargs)
+
+
 @lower(numpy_empty_like_nd, types.Array, types.DTypeSpec, types.TypeRef)
 @lower(numpy_empty_like_nd, types.Array, types.NoneType, types.TypeRef)
 def numpy_empty_like_nd_lower(builder, target, args, kwargs):
-    """Allocate an array with the prototype's shape and the typed result layout."""
+    """Allocate caller-local storage with the prototype's logical shape."""
     prototype_arg = args[0]
     target_type = builder.get_numba_type(target.name)
 
@@ -5276,13 +5445,14 @@ def numpy_empty_like_nd_lower(builder, target, args, kwargs):
         )
 
     # Extract shape from prototype
-    shape_vals = []
-    for i in range(ndim):
-        dim = memref.dim(prototype, index_of(i))
-        shape_vals.append(dim)
-
-    result = _intrinsic_alloc(builder, target, shape_vals)
-    builder.store_var(target, memref.cast(builder.get_mlir_type(target_type), result))
+    shape_vals = [
+        (tensor.dim if isinstance(prototype_type, ir.RankedTensorType) else memref.dim)(
+            prototype, index_of(i)
+        )
+        for i in range(ndim)
+    ]
+    array = lowering_utilities.array_alloca(target_type, shape_vals)
+    builder.store_var(target, array)
 
 
 @lower(_make_dtype_object, types.StringLiteral)
@@ -5430,10 +5600,10 @@ def _intrinsic_axis(builder, arg, rank):
         axis,
     )
     invalid = arith.cmpi(arith.CmpIPredicate.uge, axis, index_of(rank))
-    if error_memref := builder._get_or_create_error_global():
-        with scf.if_ctx_manager(invalid):
-            set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
-            scf.yield_([])
+    error_memref = builder._get_or_create_error_global()
+    with scf.if_ctx_manager(invalid):
+        set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
+        scf.yield_([])
     return axis
 
 
@@ -5480,16 +5650,16 @@ def _intrinsic_concat(builder, target, arrays, axis):
             total = arith.addi(total, member[dim])
         is_axis = arith.cmpi(arith.CmpIPredicate.eq, axis, index_of(dim))
         shape.append(arith.select(is_axis, total, sizes[0][dim]))
-        if error_memref := builder._get_or_create_error_global():
-            for member in sizes[1:]:
-                mismatch = arith.cmpi(arith.CmpIPredicate.ne, member[dim], sizes[0][dim])
-                invalid = arith.andi(
-                    mismatch,
-                    arith.xori(is_axis, arith.constant(result=T.bool(), value=1)),
-                )
-                with scf.if_ctx_manager(invalid):
-                    set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
-                    scf.yield_([])
+        error_memref = builder._get_or_create_error_global()
+        for member in sizes[1:]:
+            mismatch = arith.cmpi(arith.CmpIPredicate.ne, member[dim], sizes[0][dim])
+            invalid = arith.andi(
+                mismatch,
+                arith.xori(is_axis, arith.constant(result=T.bool(), value=1)),
+            )
+            with scf.if_ctx_manager(invalid):
+                set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
+                scf.yield_([])
 
     result = _intrinsic_alloc(builder, target, shape)
     offset = index_of(0)
@@ -5538,13 +5708,13 @@ def _intrinsic_select_axis(axis, candidates):
 def _intrinsic_stack(builder, target, arrays, axis, leading_units=0, trailing_units=0):
     rank = arrays[0].type.rank
     input_sizes = [[memref.dim(array, index_of(i)) for i in range(rank)] for array in arrays]
-    if error_memref := builder._get_or_create_error_global():
-        for member in input_sizes[1:]:
-            for left, right in zip(input_sizes[0], member):
-                mismatch = arith.cmpi(arith.CmpIPredicate.ne, left, right)
-                with scf.if_ctx_manager(mismatch):
-                    set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
-                    scf.yield_([])
+    error_memref = builder._get_or_create_error_global()
+    for member in input_sizes[1:]:
+        for left, right in zip(input_sizes[0], member):
+            mismatch = arith.cmpi(arith.CmpIPredicate.ne, left, right)
+            with scf.if_ctx_manager(mismatch):
+                set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
+                scf.yield_([])
 
     candidate_shapes = []
     for insertion_axis in range(rank + 1):

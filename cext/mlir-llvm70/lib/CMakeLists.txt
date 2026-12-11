@@ -39,7 +39,7 @@ target_link_libraries(LLVM70Translate
 install(TARGETS LLVM70Translate DESTINATION lib)
 
 # Shared library with C API for in-process use from Python.
-# Set LLVM70_MLIR_PYTHON_CAPI to the path of libMLIRPythonCAPI.so to link
+# Set LLVM70_MLIR_PYTHON_CAPI to the path of the MLIR Python CAPI library to link
 # against it and share TypeIDs with the Python MLIR bindings, enabling
 # raw Operation* passing without text roundtrip.
 add_library(MLIRToLLVM70 SHARED CAPI.cpp)
@@ -63,7 +63,7 @@ if(MSVC AND LLVM70_MLIR_PYTHON_CAPI)
     LLVM70Translate
     ${CMAKE_DL_LIBS}
   )
-  # MLIRPythonCAPI.dll exports MLIR support symbols that are also present in
+  # The MLIR Python CAPI DLL exports MLIR support symbols that are also present in
   # the static MLIR libraries pulled in by the C++ bridge.
   target_link_options(MLIRToLLVM70 PRIVATE /FORCE:MULTIPLE)
 else()
@@ -73,6 +73,19 @@ endif()
 if(LLVM70_MLIR_PYTHON_CAPI AND NOT MSVC)
   message(STATUS "MLIRToLLVM70: linking against ${LLVM70_MLIR_PYTHON_CAPI}")
   target_link_libraries(MLIRToLLVM70 PRIVATE ${LLVM70_MLIR_PYTHON_CAPI})
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(_llvm70_export_map "${CMAKE_CURRENT_SOURCE_DIR}/MLIRToLLVM70.map")
+  target_link_options(MLIRToLLVM70 PRIVATE
+    "LINKER:--version-script=${_llvm70_export_map}"
+    "LINKER:--no-undefined-version"
+  )
+  set_property(TARGET MLIRToLLVM70 APPEND PROPERTY LINK_DEPENDS "${_llvm70_export_map}")
+  set_target_properties(MLIRToLLVM70 PROPERTIES
+    BUILD_WITH_INSTALL_RPATH ON
+    INSTALL_RPATH "$ORIGIN"
+  )
 endif()
 
 install(TARGETS MLIRToLLVM70 DESTINATION lib)

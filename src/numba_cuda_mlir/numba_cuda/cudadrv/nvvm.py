@@ -383,7 +383,15 @@ class CompilationUnit:
         if self.log:
             warnings.warn(self.log, category=NvvmWarning)
 
-        return output_buffer[:]
+        result = output_buffer[:]
+        # nvvmGetCompiledResultSize counts the NUL terminator, so text output
+        # ends with one. The PTX reaches users through inspect_asm() and gets
+        # handed to ptxas; ptxas 13 rejects a trailing NUL as "Unexpected EOF".
+        # Drop exactly that one byte, and only for text: LTO-IR is binary and
+        # may legitimately end in zeroes. LibNVVMCompiler.cpp does the same.
+        if b"-gen-lto" not in self.options and result.endswith(b"\x00"):
+            result = result[:-1]
+        return result
 
     def _try_error(self, err, msg):
         self.driver.check_error(err, "%s\n%s" % (msg, self.get_log()))

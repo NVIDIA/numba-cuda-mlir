@@ -493,3 +493,66 @@ def test_cupy_launch_skips_same_stream_sync_and_preserves_cross_stream_order():
         add3[(n + 255) // 256, 256, s2](src1, src2, dst)
     s2.synchronize()
     np.testing.assert_allclose(cp.asnumpy(dst), np.full(n, 48.0, dtype=np.float32))
+
+
+def test_python_stream_parsing_and_single_implicit_stream_lookup(monkeypatch):
+    from unittest.mock import patch
+
+    cp = pytest.importorskip("cupy")
+    import numba_cuda_mlir.type_defs.cupy_types  # noqa: F401
+    from numba_cuda_mlir.numba_cuda.core import config as cuda_config
+
+    @cuda.jit
+    def add_one(x):
+        i = cuda.grid(1)
+        if i < x.size:
+            x[i] += 1.0
+
+    # Unsupported explicit stream types fail eagerly at configure() time.
+    with pytest.raises(TypeError, match="Unsupported stream type"):
+        add_one[1, 32, "not-a-stream"]
+
+    # Explicit __cuda_stream__ protocol objects and cuda.core.Stream are accepted.
+    s = cp.cuda.Stream(non_blocking=True)
+
+    class ProtoStream:
+        def __cuda_stream__(self):
+            return (0, s.ptr)
+
+    arr = cp.zeros(32, dtype=cp.float32)
+    add_one[1, 32, ProtoStream()](arr)
+    s.synchronize()
+    np.testing.assert_allclose(cp.asnumpy(arr), np.ones(32, dtype=np.float32))
+
+    from cuda.core import Device
+
+    dev = Device()
+    dev.set_current()
+    cc_stream = dev.create_stream()
+    try:
+        add_one[1, 32, cc_stream](arr)
+        cc_stream.sync()
+        np.testing.assert_allclose(cp.asnumpy(arr), np.full(32, 2.0, dtype=np.float32))
+    finally:
+        cc_stream.close()
+
+    # With stream=None, cupy.cuda.get_current_stream is queried once per launch
+    # (in Python only — not a second time in C++), even when CAI sync is disabled.
+    configured = add_one[1, 32]
+    monkeypatch.setattr(cuda_config, "CUDA_ARRAY_INTERFACE_SYNC", 0)
+    with s:
+        with patch.object(
+            cp.cuda, "get_current_stream", wraps=cp.cuda.get_current_stream
+        ) as spy_get:
+            configured(arr)
+            assert spy_get.call_count == 1
+            spy_get.reset_mock()
+            configured(arr)
+            assert spy_get.call_count == 1
+        # Prove the implicit launch actually ran on `s` (not stream 0) via graph capture.
+        s.begin_capture()
+        configured(arr)
+        graph = s.end_capture()
+        graph.launch(stream=s)
+    s.synchronize()
+    np.testing.assert_allclose(cp.asnumpy(arr), np.full(32, 5.0, dtype=np.float32))

@@ -233,35 +233,63 @@ def _canonical_stream_ptr(ptr, *, for_launch=False):
     return None
 
 
-def _extract_launch_stream_ptr(launch_stream):
-    """Return the raw integer CUstream handle for an explicit launch stream, or None."""
-    if launch_stream is None:
-        return None
-    if isinstance(launch_stream, int) and not isinstance(launch_stream, bool):
-        return launch_stream
-    # Mirror cext/launcher/kernel.cpp:parse_stream() handle conventions.
-    cuda_stream = getattr(launch_stream, "cuda_stream", None)
-    if isinstance(cuda_stream, int) and not isinstance(cuda_stream, bool):
-        return cuda_stream
-    ptr = getattr(launch_stream, "ptr", None)
-    if isinstance(ptr, int) and not isinstance(ptr, bool):
-        return ptr
-    handle = getattr(launch_stream, "handle", _MISSING)
-    if handle is not _MISSING:
-        if handle is None:
-            return 0
-        try:
-            return int(handle)
-        except (TypeError, ValueError):
-            return None
-    return None
+def _parse_launch_stream(stream):
+    """Extract ``(stream_ref, raw_handle)`` for an explicit launch stream.
+
+    ``stream_ref`` keeps a Python stream wrapper alive alongside the integer
+    handle passed to ``LaunchConfiguration``. Raises ``TypeError`` for
+    unsupported stream objects.
+    """
+    if stream is None:
+        return None, None
+    if isinstance(stream, int) and not isinstance(stream, bool):
+        return None, stream
+    if isinstance(stream, numba_cuda_driver.Stream):
+        handle = stream.handle
+        return stream, 0 if handle is None else int(handle)
+
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        torch_cuda = getattr(torch_mod, "cuda", None)
+        torch_stream_cls = getattr(torch_cuda, "Stream", None)
+        if isinstance(torch_stream_cls, type) and isinstance(stream, torch_stream_cls):
+            raw = stream.cuda_stream
+            if not isinstance(raw, int):
+                raise TypeError(f"Raw stream pointer must be an int, got {type(raw).__name__}")
+            return stream, raw
+
+    cupy_mod = sys.modules.get("cupy")
+    if cupy_mod is not None:
+        cupy_cuda = getattr(cupy_mod, "cuda", None)
+        cupy_stream_cls = getattr(cupy_cuda, "Stream", None)
+        if isinstance(cupy_stream_cls, type) and isinstance(stream, cupy_stream_cls):
+            raw = stream.ptr
+            if not isinstance(raw, int):
+                raise TypeError(f"Raw stream pointer must be an int, got {type(raw).__name__}")
+            return stream, raw
+
+    cuda_core_mod = sys.modules.get("cuda.core")
+    if cuda_core_mod is not None:
+        cc_stream_cls = getattr(cuda_core_mod, "Stream", None)
+        if isinstance(cc_stream_cls, type) and isinstance(stream, cc_stream_cls):
+            handle = stream.handle
+            return stream, 0 if handle is None else int(handle)
+
+    proto = getattr(stream, "__cuda_stream__", None)
+    if callable(proto):
+        _, raw = proto()
+        if not isinstance(raw, int):
+            raise TypeError(f"Raw stream pointer must be an int, got {type(raw).__name__}")
+        return stream, raw
+
+    raise TypeError(f"Unsupported stream type {type(stream).__name__}.")
 
 
 def _classify_implicit_stream_source(arg_types):
     """Return which library supplies the implicit launch stream for *arg_types*.
 
-    Mirrors cext/launcher/kernel.cpp:get_current_stream() precedence:
-    torch.Tensor > cupy.ndarray > NULL stream. Never imports torch or cupy.
+    Precedence: torch.Tensor > cupy.ndarray > NULL stream. Never imports torch
+    or cupy.
     """
     torch_mod = sys.modules.get("torch")
     if torch_mod is not None:
@@ -282,22 +310,16 @@ def _current_implicit_stream_ptr(source):
         torch_mod = sys.modules.get("torch")
         torch_c = getattr(torch_mod, "_C", None)
         get_stream = getattr(torch_c, "_cuda_getCurrentRawStream", None)
-        if get_stream is not None:
-            try:
-                return int(get_stream(-1))
-            except Exception:
-                return None
-        return None
+        if get_stream is None:
+            raise RuntimeError("torch._C._cuda_getCurrentRawStream is not available")
+        return int(get_stream(-1))
     if source == "cupy":
         cupy_mod = sys.modules.get("cupy")
         cupy_cuda = getattr(cupy_mod, "cuda", None)
         get_stream = getattr(cupy_cuda, "get_current_stream", None)
-        if get_stream is not None:
-            try:
-                return int(get_stream(-1).ptr)
-            except Exception:
-                return None
-        return None
+        if get_stream is None:
+            raise RuntimeError("cupy.cuda.get_current_stream is not available")
+        return int(get_stream(-1).ptr)
     return 0
 
 
@@ -584,9 +606,9 @@ class _ArgMarshaller:
         )
         self._kernel_dispatcher = kernel_dispatcher
         self._launch_config_generation = launch_config_generation
-        self._stream_ref = stream_ref
-        self._launch_stream = launch_stream
-        self._launch_stream_ptr = _extract_launch_stream_ptr(launch_stream)
+        parsed_ref, parsed_stream = _parse_launch_stream(launch_stream)
+        self._stream_ref = stream_ref if stream_ref is not None else parsed_ref
+        self._launch_stream = parsed_stream
         self._dispatch_token_for = dispatch_token_for
         self._adjusted_launcher_key = None
         self._adjusted_launcher = None
@@ -594,28 +616,22 @@ class _ArgMarshaller:
         self._array_sig_cache = {}  # {type_key: [(argtypes, ((idx, array_key), ...))]}
         self._implicit_stream_source = {}  # {type_key: "torch" | "cupy" | "null"}
 
-    def _resolve_launch_stream_ptr(self, *, type_key=None, flat_args=None):
-        """Return the canonical CUstream handle this call will launch on, or None."""
-        raw = self._launch_stream_ptr
-        if raw is None:
-            if self._launch_stream is not None:
-                # Explicit stream whose raw handle couldn't be extracted; stay conservative.
-                return None
-            if type_key is not None:
-                source = self._implicit_stream_source.get(type_key)
-                if source is None:
-                    source = _classify_implicit_stream_source(type_key)
-                    self._implicit_stream_source[type_key] = source
-            elif flat_args is not None:
-                source = _classify_implicit_stream_source(tuple(type(a) for a in flat_args))
-            else:
-                source = "null"
-            raw = _current_implicit_stream_ptr(source)
-        return _canonical_stream_ptr(raw, for_launch=True)
+    def _resolve_implicit_stream_ptr(self, *, type_key=None, flat_args=None):
+        """Return the raw CUstream handle for an unconfigured (stream=None) launch."""
+        if type_key is not None:
+            source = self._implicit_stream_source.get(type_key)
+            if source is None:
+                source = _classify_implicit_stream_source(type_key)
+                self._implicit_stream_source[type_key] = source
+        elif flat_args is not None:
+            source = _classify_implicit_stream_source(tuple(type(a) for a in flat_args))
+        else:
+            source = "null"
+        return 0 if source == "null" else _current_implicit_stream_ptr(source)
 
-    def _sync_stream_ptrs(self, stream_ptrs, *, type_key=None, flat_args=None):
-        """Synchronize each distinct producer stream that differs from the launch stream."""
-        synced = self._resolve_launch_stream_ptr(type_key=type_key, flat_args=flat_args)
+    def _sync_stream_ptrs(self, stream_ptrs, raw_launch_stream):
+        """Synchronize each distinct producer stream that differs from *raw_launch_stream*."""
+        synced = _canonical_stream_ptr(raw_launch_stream, for_launch=True)
         synced_set = None
         for stream_ptr in stream_ptrs:
             canon = _canonical_stream_ptr(stream_ptr)
@@ -633,7 +649,18 @@ class _ArgMarshaller:
                 synced_set.add(canon)
 
     def _sync_cached_array_streams(self, args, array_checks, type_key):
-        """Validate CAI masks and sync each distinct foreign producer stream once."""
+        """Validate CAI masks, sync distinct foreign producer streams, and return stream override."""
+        raw_launch_stream = self._launch_stream
+        if raw_launch_stream is None:
+            source = self._implicit_stream_source.get(type_key)
+            if source is None:
+                source = _classify_implicit_stream_source(type_key)
+                self._implicit_stream_source[type_key] = source
+            raw_launch_stream = 0 if source == "null" else _current_implicit_stream_ptr(source)
+            stream_override = raw_launch_stream if raw_launch_stream else None
+        else:
+            stream_override = None
+
         sync_enabled = cuda_config.CUDA_ARRAY_INTERFACE_SYNC
         synced = _MISSING
         synced_set = None
@@ -652,13 +679,10 @@ class _ArgMarshaller:
             if stream_ptr is None:
                 continue
             if synced is _MISSING:
-                raw = self._launch_stream_ptr
-                if raw is None:
-                    synced = self._resolve_launch_stream_ptr(type_key=type_key)
-                elif raw == 0:
+                if raw_launch_stream == 0:
                     synced = None if _ptds_enabled() else _CUDA_STREAM_LEGACY
                 else:
-                    synced = raw
+                    synced = raw_launch_stream
             if type(stream_ptr) is int:
                 canon = (
                     (0 if _ptds_enabled() else _CUDA_STREAM_LEGACY)
@@ -678,6 +702,7 @@ class _ArgMarshaller:
                     synced_set = {synced, canon}
                 else:
                     synced_set.add(canon)
+        return stream_override
 
     def _maybe_copy_to_device_item(self, arg, pending_streams=None):
         if isinstance(arg, DeviceNDArrayBase):
@@ -835,7 +860,7 @@ class _ArgMarshaller:
                 coerced_types.append(runtime_type)
         return coerced_args, coerced_types
 
-    def _launch(self, argtypes, launch_args, launch_values=None):
+    def _launch(self, argtypes, launch_args, launch_values=None, stream_override=None):
         """Set compile arg types and invoke the C++ launcher with error handling."""
         # Preserve existing thread-local state for nested launches triggered by
         # compile-time helpers.
@@ -972,7 +997,12 @@ class _ArgMarshaller:
             elif hasattr(_compile_arg_types, "launch_config"):
                 delattr(_compile_arg_types, "launch_config")
             if self._dispatch_token_for is not None:
-                return launcher(*launch_args, _dispatch_token=self._dispatch_token_for(argtypes))
+                token = self._dispatch_token_for(argtypes)
+                if stream_override:
+                    return launcher(*launch_args, _dispatch_token=token, _stream=stream_override)
+                return launcher(*launch_args, _dispatch_token=token)
+            if stream_override:
+                return launcher(*launch_args, _stream=stream_override)
             return launcher(*launch_args)
         except UserFacingInternalCompilerError as e:
             if os.environ.get("NUMBA_CUDA_MLIR_ICE_FULL_TB", "0").strip() == "1":
@@ -1054,8 +1084,12 @@ class _ArgMarshaller:
                                 ok = False
                                 break
                         if ok:
-                            self._sync_cached_array_streams(args, array_checks, type_key)
-                            return self._launch(cached_argtypes, args)
+                            stream_override = self._sync_cached_array_streams(
+                                args, array_checks, type_key
+                            )
+                            return self._launch(
+                                cached_argtypes, args, stream_override=stream_override
+                            )
 
         reversed_ext = self._extensions[::-1] if has_ext else None
         copy_item = self._maybe_copy_to_device_item
@@ -1106,9 +1140,17 @@ class _ArgMarshaller:
         for arg in coerced_args:
             _flatten_arg(arg, flat_args)
         try:
+            if self._launch_stream is None:
+                raw_launch_stream = self._resolve_implicit_stream_ptr(flat_args=flat_args)
+                stream_override = raw_launch_stream if raw_launch_stream else None
+            else:
+                raw_launch_stream = self._launch_stream
+                stream_override = None
             if pending_streams:
-                self._sync_stream_ptrs(pending_streams, flat_args=flat_args)
-            result = self._launch(coerced_types, flat_args, coerced_args)
+                self._sync_stream_ptrs(pending_streams, raw_launch_stream)
+            result = self._launch(
+                coerced_types, flat_args, coerced_args, stream_override=stream_override
+            )
         except BaseException:
             # A launch that raised produced no results worth copying, and the
             # staged closures hold this call's host arrays. Leaving them queued
@@ -2387,11 +2429,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         }
         kernel_dispatcher = self._c
         launch_config_generation = None
-        stream_ref = None
-        launch_stream = stream
-        if isinstance(stream, numba_cuda_driver.Stream):
-            stream_ref = stream
-            launch_stream = int(stream.handle)
+        stream_ref, launch_stream = _parse_launch_stream(stream)
         if launch_config_enabled:
             launch_config = available_launch_config
             (

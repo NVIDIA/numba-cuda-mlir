@@ -12,6 +12,7 @@ from numba_cuda_mlir.lowering_utilities import (
     get_or_insert_function,
 )
 from numba_cuda_mlir.logging import trace
+from numba_cuda_mlir.lowering.shift import shift_fn
 from numba_cuda_mlir.lowering_registry import LoweringRegistry
 
 registry = LoweringRegistry()
@@ -1007,7 +1008,9 @@ def lshift_cg(builder, target, args, kwargs):
     lhs, rhs = args
     lhs = _load_and_convert_operand(builder, lhs, target_type, target_mlir_type)
     rhs = _load_and_convert_operand(builder, rhs, target_type, target_mlir_type)
-    result = arith.shli(lhs, rhs)
+    # A count at or beyond the bit width gives 0, as in NumPy; MLIR's shift gives
+    # poison there.
+    result = shift_fn(left=True, signed=target_type.signed)(lhs, rhs)
     builder.store_var(target, result)
 
 
@@ -1021,11 +1024,9 @@ def rshift_cg(builder, target, args, kwargs):
     lhs, rhs = args
     lhs = _load_and_convert_operand(builder, lhs, target_type, target_mlir_type)
     rhs = _load_and_convert_operand(builder, rhs, target_type, target_mlir_type)
-    # Use unsigned right shift for unsigned types, signed for signed types
-    if target_type.signed:
-        result = arith.shrsi(lhs, rhs)
-    else:
-        result = arith.shrui(lhs, rhs)
+    # A count at or beyond the bit width gives 0, or -1 for a signed shift of a
+    # negative value, as in NumPy; MLIR's shifts give poison there.
+    result = shift_fn(left=False, signed=target_type.signed)(lhs, rhs)
     builder.store_var(target, result)
 
 

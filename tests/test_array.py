@@ -526,6 +526,127 @@ class TestNegativeArrayIndices:
             "negative-index wrap selects survived NVVM optimization in loop"
         )
 
+    @pytest.mark.parametrize(
+        "dtype,vals",
+        [
+            (np.uint8, [1, 127, 128, 200, 255]),
+            (np.uint16, [1, 32767, 32768, 40000, 65535]),
+        ],
+    )
+    def test_unsigned_narrow_array_indices_zero_extend(self, dtype, vals):
+        @cuda.jit
+        def kernel(idx, src, dst, out):
+            i = cuda.grid(1)
+            if i < idx.size:
+                k = idx[i]
+                out[i] = src[k]
+                dst[k] = out[i]
+
+        idx = np.array(vals, dtype=dtype)
+        n = int(np.iinfo(dtype).max) + 10
+        src = np.arange(n, dtype=np.float64)
+        dst = np.zeros(n, dtype=np.float64)
+        out = np.zeros(len(vals), dtype=np.float64)
+        kernel[1, 32](idx, src, dst, out)
+
+        expected = src[idx.astype(np.int64)]
+        np.testing.assert_array_equal(out, expected)
+        np.testing.assert_array_equal(dst[idx.astype(np.int64)], expected)
+
+    def test_unsigned_narrow_2d_tuple_indices_zero_extend(self):
+        @cuda.jit
+        def kernel(rows, cols, src, dst, out):
+            i = cuda.grid(1)
+            if i < rows.size:
+                r = rows[i]
+                c = cols[i]
+                val = src[r, c]
+                out[i] = val
+                dst[r, c] = val
+
+        rows = np.array([1, 128, 200, 255], dtype=np.uint8)
+        cols = np.array([0, 128, 199, 255], dtype=np.uint8)
+        src = np.arange(300 * 300, dtype=np.int32).reshape(300, 300)
+        dst = np.zeros_like(src)
+        out = np.zeros(rows.size, dtype=np.int32)
+        kernel[1, 32](rows, cols, src, dst, out)
+
+        expected = src[rows.astype(np.int64), cols.astype(np.int64)]
+        np.testing.assert_array_equal(out, expected)
+        np.testing.assert_array_equal(dst[rows.astype(np.int64), cols.astype(np.int64)], expected)
+
+    def test_uint32_index_zero_extends_in_ir_and_ptx(self):
+        import re
+
+        from numba_cuda_mlir import types
+        from numba_cuda_mlir.mlir_optimization import get_llvmir
+
+        @cuda.jit
+        def gather(idx, src, out):
+            out[0] = src[idx[0]]
+
+        idx = np.array([2], dtype=np.uint32)
+        src = np.arange(4, dtype=np.float64)
+        out = np.zeros(1, dtype=np.float64)
+        gather[1, 1](idx, src, out)
+        np.testing.assert_array_equal(out, [2.0])
+
+        llvm_ir = get_llvmir(list(gather.overloads.values())[0])
+        assert re.search(r"zext i32 .* to i64", llvm_ir)
+        assert not re.search(r"sext i32 .* to i64", llvm_ir)
+
+        ptx, _ = cuda.compile_ptx(
+            gather.py_func,
+            (types.uint32[::1], types.float64[::1], types.float64[::1]),
+            cc=(8, 0),
+        )
+        assert "ld.global.u32" in ptx
+        assert "ld.global.s32" not in ptx
+
+    def test_unsigned_narrow_record_slice_and_tuple_indices(self):
+        rec_dtype = np.dtype([("x", np.int32), ("y", np.float32)], align=True)
+
+        @cuda.jit
+        def record_kernel(idx, src, dst, out):
+            i = cuda.grid(1)
+            if i < idx.size:
+                k = idx[i]
+                dst[k] = src[k]
+                out[i] = src[k].x
+
+        idx = np.array([1, 128, 200, 255], dtype=np.uint8)
+        src = np.zeros(300, dtype=rec_dtype)
+        src["x"] = np.arange(300, dtype=np.int32)
+        src["y"] = np.arange(300, dtype=np.float32) * 0.5
+        dst = np.zeros(300, dtype=rec_dtype)
+        out = np.zeros(idx.size, dtype=np.int32)
+        record_kernel[1, 32](idx, src, dst, out)
+        np.testing.assert_array_equal(out, idx.astype(np.int32))
+        np.testing.assert_array_equal(dst[idx.astype(np.int64)], src[idx.astype(np.int64)])
+
+        @cuda.jit
+        def slice_kernel(arr, bounds, out):
+            s = arr[bounds[0] : bounds[1]]
+            out[0] = s.size
+            out[1] = s[0]
+
+        arr = np.arange(300, dtype=np.int32)
+        bounds = np.array([128, 200], dtype=np.uint8)
+        slice_out = np.zeros(2, dtype=np.int32)
+        slice_kernel[1, 1](arr, bounds, slice_out)
+        np.testing.assert_array_equal(slice_out, [72, 128])
+
+        tup_vals = tuple(range(130))
+
+        @cuda.jit
+        def tuple_kernel(idx, out):
+            out[0] = tup_vals[idx[0]]
+
+        tup_idx = np.array([128], dtype=np.uint8)
+        tup_out = np.zeros(1, dtype=np.int64)
+        tuple_kernel[1, 1](tup_idx, tup_out)
+        np.testing.assert_array_equal(tup_out, [128])
+
 
 class TestArrayStrides:
     @staticmethod
@@ -668,6 +789,95 @@ class TestArrayAttributes:
         expected.T[1, 0] = 99
         assert out[0] == arr[0, 1]
         np.testing.assert_array_equal(dev.copy_to_host(), expected)
+
+
+class TestTupleSliceGetitem:
+    @pytest.mark.parametrize(
+        "start,stop,step",
+        [
+            (None, None, 2),
+            (1, 7, 3),
+            (None, None, -1),
+            (-2, -7, -2),
+            (100, 200, 2),
+            (5, 2, 1),
+            (-6, -1, 2),
+        ],
+    )
+    def test_mixed_tuple_slice_bounds_and_values(self, start, stop, step):
+        omit_start, omit_stop = start is None, stop is None
+
+        @cuda.jit
+        def kernel(src, out, size, runtime_start, runtime_stop, runtime_step):
+            s = None if omit_start else runtime_start
+            e = None if omit_stop else runtime_stop
+            view = src[1, s:e:runtime_step]
+            size[0] = view.size
+            for i in range(view.size):
+                out[i] = view[i]
+
+        src = np.arange(24, dtype=np.int32).reshape(3, 8)
+        expected = src[1, slice(start, stop, step)]
+        out = np.full(8, -1, dtype=np.int32)
+        size = np.zeros(1, dtype=np.int64)
+        kernel[1, 1](src, out, size, start or 0, stop or 0, step)
+        assert int(size[0]) == expected.size
+        np.testing.assert_array_equal(out[: expected.size], expected)
+
+    def test_2d_strided_tuple_slice_shape_and_values(self):
+        @cuda.jit
+        def kernel(src, out, shape):
+            view = src[1:6:2, 7:1:-2]
+            shape[0] = view.shape[0]
+            shape[1] = view.shape[1]
+            for i in range(view.shape[0]):
+                for j in range(view.shape[1]):
+                    out[i, j] = view[i, j]
+
+        src = np.arange(56, dtype=np.int32).reshape(7, 8)
+        expected = src[1:6:2, 7:1:-2]
+        out = np.zeros_like(expected)
+        shape = np.zeros(2, dtype=np.int64)
+        kernel[1, 1](src, out, shape)
+        assert tuple(shape) == expected.shape
+        np.testing.assert_array_equal(out, expected)
+
+    def test_mixed_tuple_slice_unsigned_high_bit_step(self):
+        @cuda.jit
+        def kernel(src, params, out, size):
+            view = src[1, params[0] : params[1] : params[2]]
+            size[0] = view.size
+            for i in range(view.size):
+                out[i] = view[i]
+
+        src = np.arange(600, dtype=np.int32).reshape(2, 300)
+        params = np.array([10, 250, 200], dtype=np.uint8)
+        expected = src[1, 10:250:200]
+        out = np.full(4, -1, dtype=np.int32)
+        size = np.zeros(1, dtype=np.int64)
+        kernel[1, 1](src, params, out, size)
+        assert int(size[0]) == expected.size
+        np.testing.assert_array_equal(out[: expected.size], expected)
+
+    @pytest.mark.parametrize("kind", ["mixed", "2d"])
+    def test_tuple_slice_zero_step_rejected_without_writes(self, kind):
+        @cuda.jit(debug=True, opt=False)
+        def kernel(arr, step):
+            if kind == "mixed":
+                view = arr[0, ::step]
+                for i in range(view.size):
+                    view[i] = 99
+            else:
+                view = arr[:, ::step]
+                for i in range(view.shape[0]):
+                    for j in range(view.shape[1]):
+                        view[i, j] = 99
+
+        host = np.arange(12, dtype=np.int32).reshape(3, 4)
+        dev = cuda.to_device(host)
+        with pytest.raises(ValueError):
+            kernel[1, 1](dev, 0)
+        np.testing.assert_array_equal(dev.copy_to_host(), host)
 
 
 if __name__ == "__main__":

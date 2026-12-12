@@ -9,6 +9,7 @@ from numba_cuda_mlir.lowering_utilities import (
     index_of,
     memref_to_llvm_ptr,
     convert,
+    get_conversion_signedness,
     get_type_width,
     array_element_value_load,
     array_element_value_store,
@@ -197,6 +198,16 @@ def _value_vector_to_storage(
     return convert(value, storage_vec_type)
 
 
+def _lower_vector_indices(lower: MLIRLower, index_arg, indices) -> list[ir.Value]:
+    index_type = lower.get_numba_type(index_arg.name)
+    if isinstance(index_type, types.BaseTuple):
+        return [
+            index_of(i, signed=get_conversion_signedness(ty, types.intp))
+            for i, ty in zip(indices, index_type.types)
+        ]
+    return [index_of(indices, signed=get_conversion_signedness(index_type, types.intp))]
+
+
 # =============================================================================
 # Unaligned Vector Load (3-arg) - uses vector.transfer_read
 # =============================================================================
@@ -208,24 +219,23 @@ def _value_vector_to_storage(
 def vector_load_1d_index(lower: MLIRLower, target, args: list[Any], kwargs):
     """Unaligned vector load."""
     array = lower.load_var(args[0])
-    index = lower.load_var(args[1])
+    indices = _lower_vector_indices(lower, args[1], lower.load_var(args[1]))
 
     target_type = lower.get_numba_type(target.name)
     value_vec_type = lower.get_mlir_type(target_type)
     array_type = lower.get_numba_type(args[0].name)
     if ArrayStorageLayout(array_type).byte_addressed:
-        result = _byte_array_vector_load(array_type, array, [index_of(index)], value_vec_type)
+        result = _byte_array_vector_load(array_type, array, indices, value_vec_type)
         lower.store_var(target, result)
         return
     vec_type = _array_storage_vector_type(array, value_vec_type)
     vec_rank = len(value_vec_type.shape)
     memref_rank = array.type.rank
 
-    index = index_of(index)
     padding = _get_padding_value(vec_type.element_type)
     perm_map = _get_permutation_map(memref_rank, vec_rank)
     in_bounds = ir.ArrayAttr.get([ir.BoolAttr.get(True)] * vec_rank)
-    result = vector.transfer_read(vec_type, array, [index], perm_map, padding, in_bounds)
+    result = vector.transfer_read(vec_type, array, indices, perm_map, padding, in_bounds)
     lower.store_var(target, _storage_vector_to_value(target_type, result, value_vec_type))
 
 
@@ -238,22 +248,19 @@ def vector_load_1d_index(lower: MLIRLower, target, args: list[Any], kwargs):
 def vector_load_nd_index(lower: MLIRLower, target, args: list[Any], kwargs):
     """Unaligned vector load."""
     array = lower.load_var(args[0])
-    indices = lower.load_var(args[1])
+    indices = _lower_vector_indices(lower, args[1], lower.load_var(args[1]))
 
     target_type = lower.get_numba_type(target.name)
     value_vec_type = lower.get_mlir_type(target_type)
     array_type = lower.get_numba_type(args[0].name)
     if ArrayStorageLayout(array_type).byte_addressed:
-        result = _byte_array_vector_load(
-            array_type, array, [index_of(i) for i in indices], value_vec_type
-        )
+        result = _byte_array_vector_load(array_type, array, indices, value_vec_type)
         lower.store_var(target, result)
         return
     vec_type = _array_storage_vector_type(array, value_vec_type)
     vec_rank = len(value_vec_type.shape)
     memref_rank = array.type.rank
 
-    indices = [index_of(i) for i in indices]
     padding = _get_padding_value(vec_type.element_type)
     perm_map = _get_permutation_map(memref_rank, vec_rank)
     in_bounds = ir.ArrayAttr.get([ir.BoolAttr.get(True)] * vec_rank)
@@ -278,15 +285,14 @@ def vector_load_nd_index(lower: MLIRLower, target, args: list[Any], kwargs):
 def vector_load_1d_index_aligned(lower: MLIRLower, target, args: list[Any], kwargs):
     """Aligned vector load using llvm.load (1D index)."""
     array = lower.load_var(args[0])
-    index = lower.load_var(args[1])
+    indices = _lower_vector_indices(lower, args[1], lower.load_var(args[1]))
 
     target_type = lower.get_numba_type(target.name)
     value_vec_type = lower.get_mlir_type(target_type)
     vec_type = _aligned_array_storage_vector_type(lower, args, array, value_vec_type)
-    index = index_of(index)
 
     # Convert memref to LLVM pointer
-    ptr = memref_to_llvm_ptr(array, [index])
+    ptr = memref_to_llvm_ptr(array, indices)
 
     # Use llvm.load with alignment
     alignment = _get_alignment(lower, args, kwargs)
@@ -321,12 +327,11 @@ def vector_load_1d_index_aligned(lower: MLIRLower, target, args: list[Any], kwar
 def vector_load_nd_index_aligned(lower: MLIRLower, target, args: list[Any], kwargs):
     """Aligned vector load using llvm.load (N-D index)."""
     array = lower.load_var(args[0])
-    indices = lower.load_var(args[1])
+    indices = _lower_vector_indices(lower, args[1], lower.load_var(args[1]))
 
     target_type = lower.get_numba_type(target.name)
     value_vec_type = lower.get_mlir_type(target_type)
     vec_type = _aligned_array_storage_vector_type(lower, args, array, value_vec_type)
-    indices = [index_of(i) for i in indices]
 
     # Convert memref to LLVM pointer
     ptr = memref_to_llvm_ptr(array, indices)
@@ -346,13 +351,13 @@ def vector_load_nd_index_aligned(lower: MLIRLower, target, args: list[Any], kwar
 def vector_store_1d_index(lower: MLIRLower, target, args: list[Any], kwargs):
     """Unaligned vector store."""
     array = lower.load_var(args[0])
-    index = lower.load_var(args[1])
+    indices = _lower_vector_indices(lower, args[1], lower.load_var(args[1]))
     vec = lower.load_var(args[2])
 
     vec_numba_type = lower.get_numba_type(args[2].name)
     array_type = lower.get_numba_type(args[0].name)
     if ArrayStorageLayout(array_type).byte_addressed:
-        _byte_array_vector_store(array_type, array, [index_of(index)], vec, vec_numba_type)
+        _byte_array_vector_store(array_type, array, indices, vec, vec_numba_type)
         lower.store_var(target, None)
         return
     vec_type = _array_storage_vector_type(array, lower.get_mlir_type(vec_numba_type))
@@ -360,10 +365,9 @@ def vector_store_1d_index(lower: MLIRLower, target, args: list[Any], kwargs):
     vec_rank = len(vec_type.shape)
     memref_rank = array.type.rank
 
-    index = index_of(index)
     perm_map = _get_permutation_map(memref_rank, vec_rank)
     in_bounds = ir.ArrayAttr.get([ir.BoolAttr.get(True)] * vec_rank)
-    vector.transfer_write(None, vec, array, [index], perm_map, in_bounds)
+    vector.transfer_write(None, vec, array, indices, perm_map, in_bounds)
     lower.store_var(target, None)
 
 
@@ -372,15 +376,13 @@ def vector_store_1d_index(lower: MLIRLower, target, args: list[Any], kwargs):
 def vector_store_nd_index(lower: MLIRLower, target, args: list[Any], kwargs):
     """Unaligned vector store."""
     array = lower.load_var(args[0])
-    indices = lower.load_var(args[1])
+    indices = _lower_vector_indices(lower, args[1], lower.load_var(args[1]))
     vec = lower.load_var(args[2])
 
     vec_numba_type = lower.get_numba_type(args[2].name)
     array_type = lower.get_numba_type(args[0].name)
     if ArrayStorageLayout(array_type).byte_addressed:
-        _byte_array_vector_store(
-            array_type, array, [index_of(i) for i in indices], vec, vec_numba_type
-        )
+        _byte_array_vector_store(array_type, array, indices, vec, vec_numba_type)
         lower.store_var(target, None)
         return
     vec_type = _array_storage_vector_type(array, lower.get_mlir_type(vec_numba_type))
@@ -388,7 +390,6 @@ def vector_store_nd_index(lower: MLIRLower, target, args: list[Any], kwargs):
     vec_rank = len(vec_type.shape)
     memref_rank = array.type.rank
 
-    indices = [index_of(i) for i in indices]
     perm_map = _get_permutation_map(memref_rank, vec_rank)
     in_bounds = ir.ArrayAttr.get([ir.BoolAttr.get(True)] * vec_rank)
     vector.transfer_write(None, vec, array, indices, perm_map, in_bounds)
@@ -404,9 +405,8 @@ def vector_store_nd_index(lower: MLIRLower, target, args: list[Any], kwargs):
 def vector_store_1d_index_aligned(lower: MLIRLower, target, args: list[Any], kwargs):
     """Aligned vector store using llvm.store (1D index)."""
     array = lower.load_var(args[0])
-    index = lower.load_var(args[1])
+    indices = _lower_vector_indices(lower, args[1], lower.load_var(args[1]))
     vec = lower.load_var(args[2])
-    index = index_of(index)
 
     vec_numba_type = lower.get_numba_type(args[2].name)
     vec_type = _aligned_array_storage_vector_type(
@@ -415,7 +415,7 @@ def vector_store_1d_index_aligned(lower: MLIRLower, target, args: list[Any], kwa
     vec = _value_vector_to_storage(vec_numba_type, vec, vec_type)
 
     # Convert memref to LLVM pointer
-    ptr = memref_to_llvm_ptr(array, [index])
+    ptr = memref_to_llvm_ptr(array, indices)
 
     # Use llvm.store with alignment
     alignment = _get_alignment(lower, args, kwargs)
@@ -428,9 +428,8 @@ def vector_store_1d_index_aligned(lower: MLIRLower, target, args: list[Any], kwa
 def vector_store_nd_index_aligned(lower: MLIRLower, target, args: list[Any], kwargs):
     """Aligned vector store using llvm.store (N-D index)."""
     array = lower.load_var(args[0])
-    indices = lower.load_var(args[1])
+    indices = _lower_vector_indices(lower, args[1], lower.load_var(args[1]))
     vec = lower.load_var(args[2])
-    indices = [index_of(i) for i in indices]
 
     vec_numba_type = lower.get_numba_type(args[2].name)
     vec_type = _aligned_array_storage_vector_type(

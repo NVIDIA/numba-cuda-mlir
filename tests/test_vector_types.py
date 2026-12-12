@@ -940,3 +940,27 @@ def test_runtime_vector_store_matches_constant(vec_type, dtype, values):
     cuda.synchronize()
 
     np.testing.assert_allclose(out.tolist(), values)
+
+
+def test_vector_load_store_unsigned_narrow_index():
+    @cuda.jit
+    def kernel(idx, src, dst_unaligned, dst_aligned):
+        i = cuda.grid(1)
+        if i < idx.size:
+            k = idx[i]
+            v = cuda.vector.load(src, k, 4)
+            cuda.vector.store(dst_unaligned, k, v)
+            va = cuda.vector.load(src, k, 4, 16)
+            cuda.vector.store(dst_aligned, k, va, 16)
+
+    idx = np.array([128, 200, 252], dtype=np.uint8)
+    src = np.arange(256, dtype=np.float32)
+    dst_unaligned = np.zeros(256, dtype=np.float32)
+    dst_aligned = np.zeros(256, dtype=np.float32)
+    kernel[1, 32](idx, src, dst_unaligned, dst_aligned)
+
+    expected = np.zeros(256, dtype=np.float32)
+    for k in idx.astype(np.int64):
+        expected[k : k + 4] = src[k : k + 4]
+    np.testing.assert_array_equal(dst_unaligned, expected)
+    np.testing.assert_array_equal(dst_aligned, expected)

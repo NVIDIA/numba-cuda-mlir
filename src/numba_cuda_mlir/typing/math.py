@@ -10,6 +10,7 @@ from numba_cuda_mlir.numba_cuda.typing.templates import (
 )
 from numba_cuda_mlir.numba_cuda import types
 from numba_cuda_mlir.numba_cuda.types.ext_types import Bfloat16
+from numba_cuda_mlir.type_defs.float_types import SpecialFloatType
 
 registry = Registry()
 
@@ -25,6 +26,23 @@ def _real_result_type(arg_type):
     truncates the value as soon as it is used in another expression.
     """
     return types.float64 if isinstance(arg_type, types.Integer) else arg_type
+
+
+def _binary_real_result_type(lhs, rhs):
+    """The promoted floating-point return type for a binary math function.
+
+    Integer operands map to float64 first, then distinct float operands are
+    promoted to match lowering's ``numpy_implicit_type_promotion`` rule:
+    float32 when the wider operand is 32-bit, otherwise float64.
+    """
+    lhs, rhs = _real_result_type(lhs), _real_result_type(rhs)
+    if lhs == rhs:
+        return lhs
+    if isinstance(lhs, (types.Float, Bfloat16, SpecialFloatType)) and isinstance(
+        rhs, (types.Float, Bfloat16, SpecialFloatType)
+    ):
+        return types.float32 if max(lhs.bitwidth, rhs.bitwidth) == 32 else types.float64
+    return types.float64
 
 
 def _make_unary_math_template(key, return_type_fn=None):
@@ -128,8 +146,7 @@ def _make_binary_math_template(key, return_type_fn=None):
                 if return_type_fn:
                     return_type = return_type_fn(args[0], args[1])
                 else:
-                    lhs, rhs = _real_result_type(args[0]), _real_result_type(args[1])
-                    return_type = lhs if lhs == rhs else types.float64
+                    return_type = _binary_real_result_type(args[0], args[1])
                 return signature(return_type, args[0], args[1])
 
     BinaryMathTemplate.key = key

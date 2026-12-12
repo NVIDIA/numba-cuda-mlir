@@ -148,3 +148,49 @@ def test_floor_ceil_trunc_of_an_integer_keep_the_value(func, dtype):
     out = cuda.device_array(1, dtype=np.int64)
     kernel[1, 1](out, cuda.to_device(np.array([value], dtype=dtype)))
     assert int(out.copy_to_host()[0]) == value
+
+
+@pytest.mark.parametrize(
+    ("lhs_type", "rhs_type", "expected_type"),
+    [
+        ("float32", "float16", "float32"),
+        ("float16", "float32", "float32"),
+        ("float32", "float64", "float64"),
+        ("float16", "float64", "float64"),
+        ("int32", "float32", "float64"),
+        ("float32", "int32", "float64"),
+        ("float16", "float16", "float16"),
+        ("float32", "float32", "float32"),
+        ("float64", "float64", "float64"),
+    ],
+)
+def test_binary_math_mixed_operand_typing_matches_lowering(lhs_type, rhs_type, expected_type):
+    from numba_cuda_mlir.descriptor import mlir_target
+    from numba_cuda_mlir.numba_cuda import types
+
+    typingctx = mlir_target.typing_context
+    fn_type = typingctx.resolve_value_type(math.nextafter)
+    lhs = getattr(types, lhs_type)
+    rhs = getattr(types, rhs_type)
+    expected = getattr(types, expected_type)
+    sig = fn_type.get_call_type(typingctx, (lhs, rhs), {})
+    assert sig.return_type == expected
+
+
+@pytest.mark.parametrize(
+    ("lhs_dtype", "rhs_dtype"),
+    [(np.float32, np.float16), (np.float16, np.float32)],
+)
+def test_mixed_float32_float16_nextafter_computes_in_float32(lhs_dtype, rhs_dtype):
+    @cuda.jit
+    def kernel(out, x, y):
+        out[0] = math.nextafter(x[0], y[0])
+
+    out = cuda.device_array(1, dtype=np.float64)
+    kernel[1, 1](
+        out,
+        cuda.to_device(np.array([1.0], dtype=lhs_dtype)),
+        cuda.to_device(np.array([2.0], dtype=rhs_dtype)),
+    )
+    expected = float(np.nextafter(np.float32(1.0), np.float32(2.0)))
+    assert float(out.copy_to_host()[0]) == expected

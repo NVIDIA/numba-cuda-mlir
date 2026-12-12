@@ -148,6 +148,7 @@ class StructModel(DataModel):
         self._models = tuple([self._dmm.lookup(t) for t in self._members])
         self._value_type = None
         self._data_type = None
+        self._stack_slot_type = None
         self.be_type = self.get_value_type()
 
     def get_member_fe_type(self, name):
@@ -168,6 +169,13 @@ class StructModel(DataModel):
             )
         return self._data_type
 
+    def get_stack_slot_type(self):
+        if self._stack_slot_type is None:
+            self._stack_slot_type = llvm.StructType.get_literal(
+                [model.get_stack_slot_type() for model in self._models]
+            )
+        return self._stack_slot_type
+
     def get_argument_type(self):
         return self.get_data_type()
 
@@ -182,10 +190,10 @@ class StructModel(DataModel):
             out = llvm.insertvalue(out, converted, [i])
         return out
 
-    def _from(self, methname, builder, value):
+    def _from(self, methname, builder, value, in_type):
         out = llvm.UndefOp(self.get_value_type()).result
         for i, model in enumerate(self._models):
-            field = llvm.extractvalue(model.get_data_type(), value, [i])
+            field = llvm.extractvalue(in_type.body[i], value, [i])
             converted = getattr(model, methname)(builder, field)
             out = llvm.insertvalue(out, converted, [i])
         return out
@@ -200,13 +208,19 @@ class StructModel(DataModel):
         return self.as_data(builder, value)
 
     def from_data(self, builder, value):
-        return self._from("from_data", builder, value)
+        return self._from("from_data", builder, value, self.get_data_type())
 
     def from_argument(self, builder, value):
         return self.from_data(builder, value)
 
     def from_return(self, builder, value):
         return self.from_data(builder, value)
+
+    def as_stack_slot(self, builder, value):
+        return self._as("as_stack_slot", builder, value, self.get_stack_slot_type())
+
+    def from_stack_slot(self, builder, value):
+        return self._from("from_stack_slot", builder, value, self.get_stack_slot_type())
 
     def get_field_position(self, field):
         try:
@@ -269,6 +283,19 @@ class StoragePrimitiveModel(PrimitiveModel):
 
     def from_return(self, builder, value):
         return self.from_data(builder, value)
+
+    def get_stack_slot_type(self):
+        return self.get_value_type()
+
+    def as_stack_slot(self, builder, value):
+        from numba_cuda_mlir.lowering_utilities import convert
+
+        return convert(value, self.get_value_type())
+
+    def from_stack_slot(self, builder, value):
+        from numba_cuda_mlir.lowering_utilities import convert
+
+        return convert(value, self.get_value_type())
 
 
 @register_model(types.DTypeSpec)

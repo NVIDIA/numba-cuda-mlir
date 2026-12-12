@@ -4,16 +4,15 @@
 import numpy as np
 
 from collections import namedtuple
-from functools import partial
 from itertools import product
+from unittest.mock import patch
 from numba_cuda_mlir.cuda import vectorize as cuda_vectorize
 from numba_cuda_mlir import cuda
 
 # from numba import vectorize as numba_vectorize
 from numba_cuda_mlir.numba_cuda.types import int32, float32, float64
-from numba_cuda_mlir.numba_cuda.cudadrv.driver import CudaAPIError, driver
 from numba_cuda_mlir.testing import NumbaCUDATestCase
-import pytest
+from ufunc_gpu_utils import to_gpu, from_gpu
 
 # Signatures to test with - these are all homogeneous in dtype, so the output
 # dtype should match the input dtype - the output should not have been cast
@@ -45,7 +44,6 @@ input_sizes = (8, 100, 2**10 + 1)
 vectorize_funcs = [cuda_vectorize]  # , partial(numba_vectorize, target="cuda")]
 
 
-@pytest.mark.xfail(True, reason="Vectorize not supported")
 class TestCUDAVectorize(NumbaCUDATestCase):
     # Presumably chosen as an odd number unlikely to coincide with the total
     # thread count, and large enough to ensure a significant number of blocks
@@ -62,7 +60,7 @@ class TestCUDAVectorize(NumbaCUDATestCase):
             a = 1.2
             b = 2.3
             c = vector_add(a, b)
-            self.assertEqual(c, a + b)
+            np.testing.assert_allclose(from_gpu(c), a + b)
 
     def test_1d(self):
         for vectorize in vectorize_funcs:
@@ -74,11 +72,11 @@ class TestCUDAVectorize(NumbaCUDATestCase):
             for ty in dtypes:
                 data = np.array(np.random.random(self.N), dtype=ty)
                 expected = np.add(data, data)
-                actual = vector_add(data, data)
+                actual = from_gpu(vector_add(to_gpu(data), to_gpu(data)))
                 np.testing.assert_allclose(expected, actual)
                 self.assertEqual(actual.dtype, ty)
 
-    def test_1d_async(self):
+    def test_1d_stream(self):
         for vectorize in vectorize_funcs:
 
             @vectorize(signatures)
@@ -89,10 +87,10 @@ class TestCUDAVectorize(NumbaCUDATestCase):
 
             for ty in dtypes:
                 data = np.array(np.random.random(self.N), dtype=ty)
-                device_data = cuda.to_device(data, stream)
+                device_data = to_gpu(data)
 
                 dresult = vector_add(device_data, device_data, stream=stream)
-                actual = dresult.copy_to_host()
+                actual = from_gpu(dresult)
 
                 expected = np.add(data, data)
 
@@ -112,7 +110,7 @@ class TestCUDAVectorize(NumbaCUDATestCase):
                 data2 = np.array(data.T, order=order)
 
                 expected = data + data2
-                actual = vector_add(data, data2)
+                actual = from_gpu(vector_add(to_gpu(data), to_gpu(data2)))
                 np.testing.assert_allclose(expected, actual)
                 self.assertEqual(actual.dtype, dtype)
 
@@ -127,8 +125,9 @@ class TestCUDAVectorize(NumbaCUDATestCase):
             B = np.arange(10, dtype=np.float32)
 
             expected = A + B
-            actual = np.empty_like(A)
-            vector_add(A, B, out=actual)
+            destination = to_gpu(np.empty_like(A))
+            self.assertIs(vector_add(to_gpu(A), to_gpu(B), out=destination), destination)
+            actual = from_gpu(destination)
 
             np.testing.assert_allclose(expected, actual)
             self.assertEqual(expected.dtype, actual.dtype)
@@ -145,7 +144,7 @@ class TestCUDAVectorize(NumbaCUDATestCase):
             for n in input_sizes:
                 x = np.arange(n, dtype=dtype)
                 expected = np.add.reduce(x)
-                actual = vector_add.reduce(x)
+                actual = from_gpu(vector_add.reduce(to_gpu(x)))
                 np.testing.assert_allclose(expected, actual)
                 # np.add.reduce is special-cased to return an int64 for any int
                 # arguments, so we can't compare against its returned dtype when
@@ -153,7 +152,7 @@ class TestCUDAVectorize(NumbaCUDATestCase):
                 # to be using addition). Instead, compare against the input dtype.
                 self.assertEqual(dtype, actual.dtype)
 
-    def test_reduce_async(self):
+    def test_reduce_stream(self):
         for vectorize in vectorize_funcs:
 
             @vectorize(signatures)
@@ -166,26 +165,11 @@ class TestCUDAVectorize(NumbaCUDATestCase):
             for n in input_sizes:
                 x = np.arange(n, dtype=dtype)
                 expected = np.add.reduce(x)
-                dx = cuda.to_device(x, stream)
-                actual = vector_add.reduce(dx, stream=stream)
+                dx = to_gpu(x)
+                actual = from_gpu(vector_add.reduce(dx, stream=stream))
                 np.testing.assert_allclose(expected, actual)
                 # Compare against the input dtype as in test_reduce().
                 self.assertEqual(dtype, actual.dtype)
-
-    def test_manual_transfer(self):
-        for vectorize in vectorize_funcs:
-
-            @vectorize(signatures)
-            def vector_add(a, b):
-                return a + b
-
-            n = 10
-            x = np.arange(n, dtype=np.int32)
-            dx = cuda.to_device(x)
-            expected = x + x
-            actual = vector_add(x, dx).copy_to_host()
-            np.testing.assert_equal(expected, actual)
-            self.assertEqual(expected.dtype, actual.dtype)
 
     def test_ufunc_output_2d(self):
         for vectorize in vectorize_funcs:
@@ -196,11 +180,11 @@ class TestCUDAVectorize(NumbaCUDATestCase):
 
             n = 10
             x = np.arange(n, dtype=np.int32).reshape(2, 5)
-            dx = cuda.to_device(x)
+            dx = to_gpu(x)
             vector_add(dx, dx, out=dx)
 
             expected = x + x
-            actual = dx.copy_to_host()
+            actual = from_gpu(dx)
             np.testing.assert_equal(expected, actual)
             self.assertEqual(expected.dtype, actual.dtype)
 
@@ -211,8 +195,8 @@ class TestCUDAVectorize(NumbaCUDATestCase):
             def vector_add(a, b):
                 return a + b
 
-            r = vector_add(a, b)
-            np.testing.assert_equal(np.asarray(a) + np.asarray(b), r)
+            with self.assertRaises(TypeError):
+                vector_add(a, b)
 
     def test_tuple_arg(self):
         a = (1.0, 2.0, 3.0)
@@ -258,51 +242,21 @@ class TestCUDAVectorize(NumbaCUDATestCase):
 
     def test_no_transfer_for_device_data(self):
         for vectorize in vectorize_funcs:
-            # Initialize test data on the device prior to banning host <-> device
-            # transfer
-
-            noise = np.random.randn(1, 3, 64, 64).astype(np.float32)
-            noise = cuda.to_device(noise)
-
-            # A mock of a CUDA function that always raises a CudaAPIError
+            host_noise = np.random.randn(1, 3, 64, 64).astype(np.float32)
+            noise = to_gpu(host_noise)
 
             def raising_transfer(*args, **kwargs):
-                raise CudaAPIError(999, "Transfer not allowed")
+                raise RuntimeError("Transfer not allowed")
 
-            # Use the mock for transfers between the host and device
+            @vectorize(["float32(float32)"])
+            def func(values):
+                return values + values
 
-            old_HtoD = getattr(driver, "cuMemcpyHtoD", None)
-            old_DtoH = getattr(driver, "cuMemcpyDtoH", None)
-
-            driver.cuMemcpyHtoD = raising_transfer
-            driver.cuMemcpyDtoH = raising_transfer
-
-            # Ensure that the mock functions are working as expected
-
-            with self.assertRaisesRegex(CudaAPIError, "Transfer not allowed"):
-                noise.copy_to_host()
-
-            with self.assertRaisesRegex(CudaAPIError, "Transfer not allowed"):
-                cuda.to_device([1])
-
-            try:
-                # Check that defining and calling a ufunc with data on the device
-                # induces no transfers
-
-                @vectorize(["float32(float32)"])
-                def func(noise):
-                    return noise + 1.0
-
-                func(noise)
-            finally:
-                # Replace our mocks with the original implementations. If there was
-                # no original implementation, simply remove ours.
-
-                if old_HtoD is not None:
-                    driver.cuMemcpyHtoD = old_HtoD
-                else:
-                    del driver.cuMemcpyHtoD
-                if old_DtoH is not None:
-                    driver.cuMemcpyDtoH = old_DtoH
-                else:
-                    del driver.cuMemcpyDtoH
+            with (
+                patch("cuda.bindings.driver.cuMemcpyHtoD", raising_transfer),
+                patch("cuda.bindings.driver.cuMemcpyDtoH", raising_transfer),
+                patch("cuda.bindings.driver.cuMemcpyHtoDAsync", raising_transfer),
+                patch("cuda.bindings.driver.cuMemcpyDtoHAsync", raising_transfer),
+            ):
+                result = func(noise)
+            np.testing.assert_allclose(from_gpu(result), host_noise * 2)

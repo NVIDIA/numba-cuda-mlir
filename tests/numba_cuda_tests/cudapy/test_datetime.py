@@ -8,6 +8,7 @@ from numba_cuda_mlir import cuda
 from numba_cuda_mlir.cuda import vectorize, guvectorize
 from numba_cuda_mlir.numba_cuda.np.numpy_support import from_dtype
 from numba_cuda_mlir.testing import NumbaCUDATestCase
+from ufunc_gpu_utils import to_gpu, from_gpu
 
 import pytest
 
@@ -46,7 +47,6 @@ class TestCudaDateTime(NumbaCUDATestCase):
         self.assertEqual(list(where), [5])
         self.assertPreciseEqual(outdelta, arr1 - delta)
 
-    @pytest.mark.xfail(True, reason="Vectorize not supported")
     def test_ufunc(self):
         datetime_t = from_dtype(np.dtype("datetime64[D]"))
 
@@ -57,7 +57,7 @@ class TestCudaDateTime(NumbaCUDATestCase):
         arr1 = np.arange("2005-02", "2006-02", dtype="datetime64[D]")
         arr2 = arr1 + np.random.randint(0, 10000, arr1.size)
 
-        delta = timediff(arr1, arr2)
+        delta = from_gpu(timediff(to_gpu(arr1), to_gpu(arr2)))
 
         self.assertPreciseEqual(delta, arr2 - arr1)
 

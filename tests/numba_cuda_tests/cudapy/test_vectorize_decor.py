@@ -4,12 +4,11 @@
 import numpy as np
 import math
 
-import numba_cuda_mlir
-from numba_cuda_mlir import cuda
 from numba_cuda_mlir.cuda import vectorize
 from numba_cuda_mlir.numba_cuda.types import int32, uint32, float32, float64
 from numba_cuda_mlir.testing import NumbaCUDATestCase
-import pytest
+from numba_cuda_mlir.numba_cuda.tests.support import CheckWarningsMixin
+from ufunc_gpu_utils import to_gpu, from_gpu
 
 pi = math.pi
 
@@ -47,7 +46,9 @@ class BaseVectorizeDecor:
             func = cls.wrapper(func)
         numba_func = vectorize(sig, target=cls.target)(func)
         numpy_func = np.vectorize(func)
-        result = numba_func(A, *args)
+        result = from_gpu(
+            numba_func(to_gpu(A), *(to_gpu(x) if isinstance(x, np.ndarray) else x for x in args))
+        )
         gold = numpy_func(A, *args)
         np.testing.assert_allclose(result, gold, **kwargs)
 
@@ -88,7 +89,7 @@ class BaseVectorizeDecor:
         self._run_and_compare(func, sig, A, A)
 
 
-class BaseVectorizeNopythonArg(NumbaCUDATestCase):
+class BaseVectorizeNopythonArg(NumbaCUDATestCase, CheckWarningsMixin):
     """
     Test passing the nopython argument to the vectorize decorator.
     """
@@ -100,7 +101,7 @@ class BaseVectorizeNopythonArg(NumbaCUDATestCase):
         args = with_sig and [sig] or []
         with self.check_warnings(warnings):
             f = vectorize(*args, target=target, nopython=True)(vector_add)
-            f(a, b)
+            f(to_gpu(a), to_gpu(b))
 
 
 class BaseVectorizeUnrecognizedArg(NumbaCUDATestCase):
@@ -115,11 +116,10 @@ class BaseVectorizeUnrecognizedArg(NumbaCUDATestCase):
         args = with_sig and [sig] or []
         with self.assertRaises(KeyError) as raises:
             f = vectorize(*args, target=target, nonexistent=2)(vector_add)
-            f(a, b)
+            f(to_gpu(a), to_gpu(b))
         self.assertIn("Unrecognized options", str(raises.exception))
 
 
-@pytest.mark.xfail(True, reason="Vectorize not supported")
 class TestVectorizeDecor(NumbaCUDATestCase, BaseVectorizeDecor):
     """
     Runs the tests from BaseVectorizeDecor with the CUDA target.
@@ -128,7 +128,6 @@ class TestVectorizeDecor(NumbaCUDATestCase, BaseVectorizeDecor):
     target = "cuda"
 
 
-@pytest.mark.xfail(True, reason="Vectorize not supported")
 class TestGPUVectorizeBroadcast(NumbaCUDATestCase):
     def test_broadcast(self):
         a = np.random.randn(100, 3, 1)
@@ -142,37 +141,16 @@ class TestGPUVectorizeBroadcast(NumbaCUDATestCase):
             return a - b
 
         expect = fn(a, b)
-        got = fngpu(a, b)
+        got = from_gpu(fngpu(to_gpu(a), to_gpu(b)))
         np.testing.assert_almost_equal(expect, got)
 
-    def test_device_broadcast(self):
-        """
-        Same test as .test_broadcast() but with device array as inputs
-        """
 
-        a = np.random.randn(100, 3, 1)
-        b = a.transpose(2, 1, 0)
-
-        def fn(a, b):
-            return a - b
-
-        @vectorize(["float64(float64,float64)"], target="cuda")
-        def fngpu(a, b):
-            return a - b
-
-        expect = fn(a, b)
-        got = fngpu(cuda.to_device(a), cuda.to_device(b))
-        np.testing.assert_almost_equal(expect, got.copy_to_host())
-
-
-@pytest.mark.xfail(True, reason="Vectorize not supported")
 class TestVectorizeNopythonArg(BaseVectorizeNopythonArg):
     def test_target_cuda_nopython(self):
         warnings = ["nopython kwarg for cuda target is redundant"]
         self._test_target_nopython("cuda", warnings)
 
 
-@pytest.mark.xfail(True, reason="Vectorize not supported")
 class TestVectorizeUnrecognizedArg(BaseVectorizeUnrecognizedArg):
     def test_target_cuda_unrecognized_arg(self):
         self._test_target_unrecognized_arg("cuda")

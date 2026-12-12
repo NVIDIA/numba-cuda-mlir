@@ -9,6 +9,7 @@ from numba_cuda_mlir.cuda import vectorize
 from numba_cuda_mlir.numba_cuda import types
 from numba_cuda_mlir.testing import NumbaCUDATestCase
 from numba_cuda_mlir.numba_cuda.np import numpy_support
+from ufunc_gpu_utils import to_gpu, from_gpu
 import pytest
 
 
@@ -63,7 +64,6 @@ class TestPickle(NumbaCUDATestCase):
 
         self.check_call(foo)
 
-    @pytest.mark.xfail(True, reason="Vectorize not supported")
     def test_pickling_vectorize(self):
         @vectorize(["intp(intp)", "float64(float64)"], target="cuda")
         def cuda_vect(x):
@@ -73,14 +73,28 @@ class TestPickle(NumbaCUDATestCase):
         npty = numpy_support.as_dtype(types.intp)
         # get expected result
         ary = np.arange(10, dtype=npty)
-        expected = cuda_vect(ary)
+        device_ary = to_gpu(ary)
+        expected = from_gpu(cuda_vect(device_ary))
         # first pickle
         foo1 = pickle.loads(pickle.dumps(cuda_vect))
         del cuda_vect
-        got1 = foo1(ary)
+        got1 = from_gpu(foo1(device_ary))
         np.testing.assert_equal(expected, got1)
         # second pickle
         foo2 = pickle.loads(pickle.dumps(foo1))
         del foo1
-        got2 = foo2(ary)
+        got2 = from_gpu(foo2(device_ary))
         np.testing.assert_equal(expected, got2)
+
+    def test_pickling_vectorize_declared_return(self):
+        @vectorize([types.int32(types.int32, types.int32)], target="cuda")
+        def add(a, b):
+            return a + b
+
+        values = np.array([2**31 - 1], dtype=np.int32)
+        device_values = to_gpu(values)
+        rebuilt = pickle.loads(pickle.dumps(add))
+        expected = np.array([-(2**31)], dtype=np.int32)
+        np.testing.assert_equal(
+            from_gpu(rebuilt(device_values, to_gpu(np.ones(1, dtype=np.int32)))), expected
+        )

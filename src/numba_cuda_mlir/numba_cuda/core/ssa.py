@@ -58,7 +58,7 @@ def _run_ssa(blocks):
     cfg = compute_cfg_from_blocks(blocks)
     df_plus = _iterated_domfronts(cfg)
     # Find SSA violators
-    violators = _find_defs_violators(blocks, cfg)
+    violators, defs, uses = _find_defs_violators(blocks, cfg)
     # Make cache for .list_vars()
     cache_list_vars = _CacheListVars()
 
@@ -68,13 +68,15 @@ def _run_ssa(blocks):
             "Fix SSA violator on var %s",
             varname,
         )
+        # Get labels of the variable's assignments and reads
+        labels = uses[varname] | {label for _assign, label in defs[varname]}
         # Fix up the LHS
         # Put fresh variables for all assignments to the variable
-        blocks, defmap = _fresh_vars(blocks, varname)
+        blocks, defmap = _fresh_vars(blocks, varname, labels)
         _logger.debug("Replaced assignments: %s", _lazy_pformat(defmap))
         # Fix up the RHS
         # Re-associate the variable uses with the reaching definition
-        blocks = _fix_ssa_vars(blocks, varname, defmap, cfg, df_plus, cache_list_vars)
+        blocks = _fix_ssa_vars(blocks, varname, defmap, cfg, df_plus, cache_list_vars, labels)
 
     # Post-condition checks.
     # CFG invariant
@@ -84,7 +86,7 @@ def _run_ssa(blocks):
     return blocks
 
 
-def _fix_ssa_vars(blocks, varname, defmap, cfg, df_plus, cache_list_vars):
+def _fix_ssa_vars(blocks, varname, defmap, cfg, df_plus, cache_list_vars, labels):
     """Rewrite all uses to ``varname`` given the definition map"""
     states = _make_states(blocks)
     states["varname"] = varname
@@ -92,7 +94,7 @@ def _fix_ssa_vars(blocks, varname, defmap, cfg, df_plus, cache_list_vars):
     states["phimap"] = phimap = defaultdict(list)
     states["cfg"] = cfg
     states["phi_locations"] = _compute_phi_locations(df_plus, defmap)
-    newblocks = _run_block_rewrite(blocks, states, _FixSSAVars(cache_list_vars))
+    newblocks = _run_block_rewrite(blocks, states, _FixSSAVars(cache_list_vars), labels)
     # insert phi nodes
     for label, philist in phimap.items():
         curblk = newblocks[label]
@@ -130,12 +132,12 @@ def _compute_phi_locations(iterated_df, defmap):
     return phi_locations
 
 
-def _fresh_vars(blocks, varname):
+def _fresh_vars(blocks, varname, labels):
     """Rewrite to put fresh variable names"""
     states = _make_states(blocks)
     states["varname"] = varname
     states["defmap"] = defmap = defaultdict(list)
-    newblocks = _run_block_rewrite(blocks, states, _FreshVarHandler())
+    newblocks = _run_block_rewrite(blocks, states, _FreshVarHandler(), labels)
     return newblocks, defmap
 
 
@@ -148,8 +150,12 @@ def _find_defs_violators(blocks, cfg):
     """
     Returns
     -------
-    res : Set[str]
-        The SSA violators in a dictionary of variable names.
+    violators : dict[str, None]
+        The names of the SSA violators, as dictionary keys.
+    defs : dict[str, list[tuple[ir.Assign, int]]]
+        Each variable's assignments and their block labels.
+    uses : dict[str, set[int]]
+        The labels of the blocks that read each variable outside its own assignments.
     """
     defs = defaultdict(list)
     uses = defaultdict(set)
@@ -171,7 +177,7 @@ def _find_defs_violators(blocks, cfg):
                     violators[k] = None
                     break
     _logger.debug("SSA violators %s", _lazy_pformat(list(violators)))
-    return violators
+    return violators, defs, uses
 
 
 def _dominator_tree_intervals(cfg):
@@ -201,9 +207,12 @@ def _run_block_analysis(blocks, states, handler):
             pass
 
 
-def _run_block_rewrite(blocks, states, handler):
+def _run_block_rewrite(blocks, states, handler, labels):
     newblocks = {}
     for label, blk in blocks.items():
+        if label not in labels:
+            newblocks[label] = blk
+            continue
         _logger.debug("==== SSA block rewrite pass on %s", label)
         newblk = ir.Block(scope=blk.scope, loc=blk.loc)
 

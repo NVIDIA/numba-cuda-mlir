@@ -1708,10 +1708,21 @@ class MLIRDispatcherType(types.Dispatcher):
 class _CompiledKernelResult(tuple):
     """Keep the compiler's three-value result, with native launch metadata."""
 
-    def __new__(cls, cubin, name, cooperative, array_abi, has_runtime_sized_shared_memory):
+    def __new__(
+        cls,
+        cubin,
+        name,
+        cooperative,
+        array_abi,
+        has_runtime_sized_shared_memory,
+        setup_callbacks=(),
+        teardown_callbacks=(),
+    ):
         result = super().__new__(cls, (cubin, name, cooperative))
         result.array_abi = array_abi
         result.has_runtime_sized_shared_memory = has_runtime_sized_shared_memory
+        result.setup_callbacks = setup_callbacks
+        result.teardown_callbacks = teardown_callbacks
         return result
 
 
@@ -1747,6 +1758,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         self._launch_config_dispatchers = collections.OrderedDict()
         self._dispatch_tokens = {}
         self._next_dispatch_token = 1
+        self._compilation_generation = 0
         self._launch_config_generation = 0
         self._requires_launch_config = False
         self._literal_arg_positions = frozenset()
@@ -2979,17 +2991,16 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         sigs_str = "\n".join(f"{sig_args} -> none" for sig_args in tied)
         raise TypeError(f"Ambiguous overloading for {self.py_func!r} {argtypes}:\n{sigs_str}")
 
-    def _propagate_compile_callbacks(self, metadata):
-        self._ensure_dispatcher_state()
-        # Reuse the dispatcher state lock so callback dedup is atomic with
-        # launch-config compile publication.
-        with self._launch_config_lock:
-            for cb in metadata.get("setup_callbacks", []):
-                if cb not in self._module_setup_callbacks:
-                    self._module_setup_callbacks.append(cb)
-            for cb in metadata.get("teardown_callbacks", []):
-                if cb not in self._module_teardown_callbacks:
-                    self._module_teardown_callbacks.append(cb)
+    def _callbacks_for(self, metadata):
+        setup_cbs = list(self._module_setup_callbacks)
+        for cb in metadata.get("setup_callbacks", ()):
+            if cb not in setup_cbs:
+                setup_cbs.append(cb)
+        teardown_cbs = list(self._module_teardown_callbacks)
+        for cb in metadata.get("teardown_callbacks", ()):
+            if cb not in teardown_cbs:
+                teardown_cbs.append(cb)
+        return tuple(setup_cbs), tuple(teardown_cbs)
 
     def _find_launch_config_overload_locked(
         self, argtypes, launch_config_key, *, allow_compatible=False
@@ -3012,10 +3023,8 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 break
         return reusable
 
-    def _make_post_load_hook(self):
+    def _make_post_load_hook(self, setup_cbs, teardown_cbs):
         """Create a callback for C++ to invoke after loading the CUlibrary."""
-        setup_cbs = self._module_setup_callbacks
-        teardown_cbs = self._module_teardown_callbacks
 
         def post_load(lib_handle_int):
             from cuda.bindings.driver import CUlibrary
@@ -3064,9 +3073,11 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
             has_runtime_sized_shared_memory = getattr(
                 result, "has_runtime_sized_shared_memory", False
             )
+            setup_cbs = getattr(result, "setup_callbacks", ())
+            teardown_cbs = getattr(result, "teardown_callbacks", ())
             post_load = (
-                self._make_post_load_hook()
-                if (self._module_setup_callbacks or self._module_teardown_callbacks)
+                self._make_post_load_hook(setup_cbs, teardown_cbs)
+                if (setup_cbs or teardown_cbs)
                 else None
             )
             return (
@@ -3152,12 +3163,15 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 for ty in getattr(getattr(cres, "signature", None), "args", argtypes)
                 for layout in arrays(ty)
             )
+            setup_cbs, teardown_cbs = self._callbacks_for(cres.metadata)
             return _CompiledKernelResult(
                 cres.metadata["cubin"],
                 cres.metadata["func_name"],
                 cres.metadata.get("use_cooperative", False),
                 array_abi,
                 cres.metadata.get("has_runtime_sized_shared_memory", False),
+                setup_callbacks=setup_cbs,
+                teardown_callbacks=teardown_cbs,
             )
 
         if active_launch_config_key is not None:
@@ -3340,7 +3354,6 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                     self._launch_config_cache_misses[(argtypes, active_launch_config_key)] += 1
                     emit_launch_config_cache_notice = not self._launch_config_cache_notice_emitted
                     self._launch_config_cache_notice_emitted = True
-                    self._propagate_compile_callbacks(result.metadata)
                     self._apply_shared_memory_carveout(wrapped)
                     # Preserve both the native dispatcher request types and the
                     # compiler-normalized signature for launch-qualified lookups.
@@ -3365,7 +3378,6 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 warnings.warn(message, NumbaPerformanceWarning, stacklevel=3)
                 trace(message)
         else:
-            self._propagate_compile_callbacks(result.metadata)
             self._apply_shared_memory_carveout(wrapped)
             self.overloads[result.signature.args] = wrapped
 
@@ -3443,9 +3455,6 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         finally:
             self._is_compiling = False
 
-        # Propagate callbacks discovered during lowering/optimization
-        self._propagate_compile_callbacks(cres.metadata)
-
         # Save to cache
         with _planner_registry._lock:
             if not _planner_registry._planners:
@@ -3521,13 +3530,6 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
             ) from None
         finally:
             self._is_compiling = False
-
-        for cb in cres.metadata.get("setup_callbacks", []):
-            if cb not in self._module_setup_callbacks:
-                self._module_setup_callbacks.append(cb)
-        for cb in cres.metadata.get("teardown_callbacks", []):
-            if cb not in self._module_teardown_callbacks:
-                self._module_teardown_callbacks.append(cb)
 
         wrapped = CompileResult(cres)
         self.overloads[argtypes] = wrapped
@@ -3759,6 +3761,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         # CUDA cleanup crashes without allowing unbounded growth.
         with self._launch_config_lock:
             self._retain_old_dispatcher(self._c)
+            self._compilation_generation += 1
             self._launch_config_generation += 1
             self._launch_config_overloads.clear()
             # Retained launchers can still hold kernels keyed by old tokens.
@@ -3775,6 +3778,8 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 event.set()
             self._launch_config_cache_notice_emitted = False
             self._c = self._new_kernel_dispatcher()
+        if hasattr(self, "_device_dispatcher"):
+            self._device_dispatcher.recompile()
 
 
 target_registry["numba_cuda_mlir"] = MLIR

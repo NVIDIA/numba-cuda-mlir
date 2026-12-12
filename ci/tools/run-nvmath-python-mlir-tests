@@ -31,8 +31,7 @@ wheel="${wheels[0]}"
 
 python -m pip install --upgrade pip
 
-
-NVMATH_REF="${NVMATH_REF:-main}"
+NVMATH_REF="${NVMATH_REF:-v1.1.0}"
 
 echo "Cloning nvmath-python (${NVMATH_REF})"
 git clone --filter=blob:none "${NVMATH_REPO}" "${NVMATH_CHECKOUT}"
@@ -43,35 +42,13 @@ fi
 echo "nvmath-python test commit (${NVMATH_REF}):"
 git -C "${NVMATH_CHECKOUT}" log -1 --format='%H %h %s'
 
-# Local fixups the nvmath-python checkout needs to run against numba-cuda-mlir
-# alone. Each patch documents its own rationale and the condition for dropping
-# it; a patch that no longer applies is a hard error, so upstream drift shows up
-# here instead of silently changing what the job tests.
-NVMATH_PATCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../patches/nvmath-python" && pwd)"
-shopt -s nullglob
-nvmath_patches=("${NVMATH_PATCH_DIR}"/*.patch)
-shopt -u nullglob
-
-if [[ ${#nvmath_patches[@]} -eq 0 ]]; then
-  echo "ERROR: no patches found in ${NVMATH_PATCH_DIR}"
-  exit 1
-fi
-
-for patch in "${nvmath_patches[@]}"; do
-  echo "Applying $(basename "${patch}") to the nvmath-python checkout"
-  if ! git -C "${NVMATH_CHECKOUT}" apply --verbose "${patch}"; then
-    echo "ERROR: $(basename "${patch}") does not apply to ${NVMATH_REF}; it likely needs a refresh"
-    exit 1
-  fi
-done
-
-echo "Patched nvmath-python checkout:"
-git -C "${NVMATH_CHECKOUT}" diff --stat
-
-echo "Building and installing nvmath-python from source with device extras"
-# numba-cuda accesses np.row_stack during import, but NumPy removed that alias
-# in 2.5. Keep the integration environment below 2.5 until numba-cuda guards it.
-python -m pip install "${NVMATH_CHECKOUT}[cu${TEST_CUDA_MAJOR}-dx]" "numpy<2.5"
+echo "Building and installing nvmath-python from source with numba-cuda-mlir device extras"
+# cuNN-dx would also pull nvmath-python[numba-cuda]; this job exercises only the
+# numba-cuda-mlir backend, so take the compiler-agnostic simt-core set plus the
+# numba-cuda-mlir extra. That extra may bring a released numba-cuda-mlir, which
+# the wheel built by this run replaces below.
+python -m pip install \
+  "${NVMATH_CHECKOUT}[cu${TEST_CUDA_MAJOR}-simt-core,numba-cuda-mlir]"
 
 echo "Installing nvmath-python test dependencies"
 python -m pip install \
@@ -150,13 +127,10 @@ python -m pytest ./tests/example_tests/device_tests/test_device_samples.py \
   -n auto \
   --junit-xml="${JUNIT_EXAMPLES}" \
   -o addopts= \
+  -o parametrize_long_str_id_strategy=legacy \
   "$@" || true
 
 echo "Collecting nvmath-python device tests (numba-cuda-mlir params)"
-# Three modules still fail to import without numba and report as collection
-# errors: the two perf ones, which the -k filter excludes anyway, and
-# test_vector_types_numba, which parametrizes over numba types at module scope -
-# see 0004-collect-device-tests-without-numba.patch. Everything else collects.
 mapfile -t device_nodeids < <(
   python -m pytest ./tests/nvmath_tests/device \
     --collect-only -q -o addopts= \

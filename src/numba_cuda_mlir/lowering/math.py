@@ -220,13 +220,13 @@ def _operator_mapping() -> dict:
             _make_fcmp(arith.CmpFPredicate.OEQ),
             _make_icmp(arith.CmpIPredicate.eq),
             _make_icmp(arith.CmpIPredicate.eq),
-            None,
+            complex_dialect.eq,
         ),
         operator.ne: OpForType(
             _make_fcmp(arith.CmpFPredicate.UNE),
             _make_icmp(arith.CmpIPredicate.ne),
             _make_icmp(arith.CmpIPredicate.ne),
-            None,
+            complex_dialect.neq,
         ),
         operator.rshift: OpForType(
             None,
@@ -291,6 +291,8 @@ def pow_cg(builder, target, args, kwargs):
     target_type = builder.get_numba_type(target.name)
     target_mlir_type = builder.get_mlir_type(target_type)
     lhs, rhs = args
+    lhs_numba_type = builder.get_numba_type(lhs.name)
+    rhs_numba_type = builder.get_numba_type(rhs.name)
     lhs, rhs = builder.load_var(lhs), builder.load_var(rhs)
     lhs_mlir_type, rhs_mlir_type = lhs.type, rhs.type
     match (lhs_mlir_type, rhs_mlir_type):
@@ -305,16 +307,23 @@ def pow_cg(builder, target, args, kwargs):
             if rhs_mlir_type.width != 32:
                 rhs = convert(rhs, T.i32())
             op = math_dialect.fpowi
+        case (ir.IntegerType(), ir.FloatType()):
+            lhs = _convert_operand(lhs, lhs_numba_type, target_type, target_mlir_type)
+            rhs = builder.mlir_convert(rhs, target_mlir_type)
+            op = math_dialect.powf
         case (ir.IntegerType(), ir.IntegerType()):
-            rhs = builder.mlir_convert(rhs, lhs_mlir_type)
-            op = ipowi
-        case (ir.ComplexType(), ir.ComplexType()):
-            op = complex_dialect.pow
-        case (ir.ComplexType(), ir.IntegerType()):
-            op = complex_dialect.powi
-        case (ir.ComplexType(), ir.FloatType()):
+            lhs = _convert_operand(lhs, lhs_numba_type, target_type, target_mlir_type)
+            rhs = _convert_operand(rhs, rhs_numba_type, target_type, target_mlir_type)
+            # Both operands are now at target_type, so that is the exponent's
+            # signedness.
+            op = functools.partial(ipowi, signed=target_type.signed)
+        case (ir.ComplexType(), ir.ComplexType()) | (ir.ComplexType(), ir.FloatType()):
+            lhs = builder.mlir_convert(lhs, target_mlir_type)
             rhs = builder.mlir_convert(rhs, target_mlir_type)
             op = complex_dialect.pow
+        case (ir.ComplexType(), ir.IntegerType()):
+            lhs = builder.mlir_convert(lhs, target_mlir_type)
+            op = complex_dialect.powi
         case _:
             raise ValueError(f"Unsupported types: {lhs_mlir_type} and {rhs_mlir_type}")
 
@@ -412,10 +421,17 @@ def _bin_op_cg(op, builder, target, args, kwargs):
     if promoted_numba_type is None:
         unified_type = lowering_utilities.numpy_implicit_type_promotion(lhs.type, rhs.type)
 
+    if op in (operator.truediv, operator.itruediv):
+        # Checked before the operands are widened: conversion to the unified
+        # type cannot turn a zero divisor into a nonzero one, or vice versa.
+        lowering_utilities.guard_zero_division(builder, rhs)
+
     trace("op: %s, target_mlir_type: %s", op, target_mlir_type)
     if found_op := _get_operation_for_op_and_type(op, unified_type, is_unsigned):
-        info, op = found_op
-        assert op is not None, "Expected operation"
+        info, operation = found_op
+        if operation is None:
+            raise ValueError(f"No operation found for {op=} and {unified_type=}")
+        op = operation
         if info.cast_to_return_type:
             lhs = _convert_operand(lhs, lhs_type, target_type, target_mlir_type)
             rhs = _convert_operand(rhs, rhs_type, target_type, target_mlir_type)
@@ -431,13 +447,17 @@ def _bin_op_cg(op, builder, target, args, kwargs):
         ):
             # Match Numba: ignore signed overflow so index checks can fold.
             res = op(lhs, rhs, overflow_flags="nsw")
+        elif op is _casted_div:
+            with builder.checked_division_context(operator.truediv, target_type, lhs, rhs):
+                res = op(lhs, rhs)
         else:
             res = op(lhs, rhs)
     else:
         raise ValueError(f"No operation found for {op=} and {target_mlir_type=}")
 
-    res = builder.mlir_convert(res, target_mlir_type)
-    builder.store_var(target, res)
+    with builder.scalar_conversion_context():
+        res = builder.mlir_convert(res, target_mlir_type)
+        builder.store_var(target, res)
 
 
 @lower(operator.sub, types.Number, types.Number)
@@ -896,7 +916,7 @@ def math_log1p_cg(mlir_lower, target, args, kwargs):
 def _float_divmod(mlir_lower, x: ir.Value, y: ir.Value) -> tuple[ir.Value, ir.Value]:
     """Python's float floor division and modulo (CPython's _float_div_mod).
 
-    They start from libdevice's exact fmod: x - floor(x / y) * y is off
+    They start from exact fmod: x - floor(x / y) * y is off
     whenever x / y rounds, e.g. 1.0 % 0.1 would give -5.6e-17 and 1.0 // 0.1
     10.0, instead of 0.09999999999999995 and 9.0.
     """
@@ -904,7 +924,7 @@ def _float_divmod(mlir_lower, x: ir.Value, y: ir.Value) -> tuple[ir.Value, ir.Va
     zero = lowering_utilities.constant(0.0, ty)
     one = lowering_utilities.constant(1.0, ty)
     half = lowering_utilities.constant(0.5, ty)
-    mod = convert(_call_libdevice_binary(mlir_lower, x, y, "__nv_fmod", "__nv_fmodf"), ty)
+    mod = mlir_lower.lower_float_remainder(x, y)
     div = arith.divf(arith.subf(x, mod), y)
     # A nonzero remainder takes the sign of the divisor
     mod_nonzero = arith.cmpf(arith.CmpFPredicate.UNE, mod, zero)
@@ -927,6 +947,33 @@ def _float_divmod(mlir_lower, x: ir.Value, y: ir.Value) -> tuple[ir.Value, ir.Va
     return floordiv, mod
 
 
+def _int_floordiv(signed: bool, x: ir.Value, y: ir.Value) -> ir.Value:
+    return arith.floordivsi(x, y) if signed else arith.divui(x, y)
+
+
+def _int_mod(signed: bool, x: ir.Value, y: ir.Value) -> ir.Value:
+    """Python's integer modulo.
+
+    Unsigned needs no correction, because flooring and truncation agree. Signed
+    does: arith.remsi truncates toward zero, so the remainder takes the sign of
+    the dividend rather than the divisor. Add the divisor back whenever the
+    remainder is nonzero and its sign disagrees with the divisor's
+    ((rem ^ y) < 0).
+    """
+    if not signed:
+        return arith.remui(x, y)
+    # Avoid overflowing native srem for INT_MIN % -1, whose result is zero.
+    zero = lowering_utilities.constant(0, x.type)
+    minus_one = lowering_utilities.constant(-1, y.type)
+    is_minus_one = arith.cmpi(arith.CmpIPredicate.eq, y, minus_one)
+    safe_y = arith.select(is_minus_one, lowering_utilities.constant(1, y.type), y)
+    rem = arith.remsi(x, safe_y)
+    sign_mismatch = arith.cmpi(arith.CmpIPredicate.slt, arith.xori(rem, y), zero)
+    rem_nonzero = arith.cmpi(arith.CmpIPredicate.ne, rem, zero)
+    needs_fix = arith.andi(sign_mismatch, rem_nonzero)
+    return arith.addi(rem, arith.select(needs_fix, y, zero))
+
+
 @lower(operator.mod, types.Number, types.Number)
 @lower(operator.imod, types.Number, types.Number)
 def mod_cg(builder, target, args, kwargs):
@@ -937,27 +984,17 @@ def mod_cg(builder, target, args, kwargs):
     lhs, rhs = args
     lhs = _load_and_convert_operand(builder, lhs, target_type, target_mlir_type)
     rhs = _load_and_convert_operand(builder, rhs, target_type, target_mlir_type)
+    lowering_utilities.guard_zero_division(builder, rhs)
 
-    match target_mlir_type:
-        case ir.IntegerType():
-            if target_type.signed:
-                # Python floored modulo: the result takes the sign of the
-                # divisor. arith.remsi truncates toward zero, so add the
-                # divisor when the remainder is nonzero and its sign
-                # disagrees with the divisor's ((rem ^ rhs) < 0).
-                rem = arith.remsi(lhs, rhs)
-                zero = lowering_utilities.constant(0, rem.type)
-                sign_mismatch = arith.cmpi(arith.CmpIPredicate.slt, arith.xori(rem, rhs), zero)
-                rem_nonzero = arith.cmpi(arith.CmpIPredicate.ne, rem, zero)
-                needs_fix = arith.andi(sign_mismatch, rem_nonzero)
-                result = arith.addi(rem, arith.select(needs_fix, rhs, zero))
-            else:
-                result = arith.remui(lhs, rhs)
-        case ir.FloatType():
-            _, result = _float_divmod(builder, lhs, rhs)
-        case _:
-            raise NotImplementedError(f"mod not implemented for {target_mlir_type=}")
-    builder.store_var(target, result)
+    with builder.checked_division_context(operator.mod, target_type, lhs, rhs):
+        match target_mlir_type:
+            case ir.IntegerType():
+                result = _int_mod(target_type.signed, lhs, rhs)
+            case ir.FloatType():
+                _, result = _float_divmod(builder, lhs, rhs)
+            case _:
+                raise NotImplementedError(f"mod not implemented for {target_mlir_type=}")
+        builder.store_var(target, result)
 
 
 @lower(operator.lshift, types.Integer, types.Integer)
@@ -1085,23 +1122,42 @@ def floordiv_cg(builder, target, args, kwargs):
     lhs, rhs = args
     lhs = _load_and_convert_operand(builder, lhs, target_type, target_mlir_type)
     rhs = _load_and_convert_operand(builder, rhs, target_type, target_mlir_type)
+    lowering_utilities.guard_zero_division(builder, rhs)
 
-    match target_mlir_type:
+    with builder.checked_division_context(operator.floordiv, target_type, lhs, rhs):
+        match target_mlir_type:
+            case ir.FloatType():
+                result, _ = _float_divmod(builder, lhs, rhs)
+            case ir.IntegerType():
+                # Operand conversion signedness is independent of division.
+                result = _int_floordiv(target_type.signed, lhs, rhs)
+            case _:
+                raise ValueError(f"Unsupported type for floor division: {target_mlir_type}")
+
+        result = builder.mlir_convert(result, target_mlir_type)
+        builder.store_var(target, result)
+
+
+@lower(divmod, types.Number, types.Number)
+def divmod_cg(builder, target, args, kwargs):
+    assert not kwargs, "divmod_cg does not accept any keyword arguments"
+    assert len(args) == 2, "divmod_cg expects 2 arguments"
+    # divmod returns a UniTuple; both halves are computed at its element type.
+    element_type = builder.get_numba_type(target.name).dtype
+    element_mlir_type = builder.get_mlir_type(element_type)
+    lhs, rhs = args
+    lhs = _load_and_convert_operand(builder, lhs, element_type, element_mlir_type)
+    rhs = _load_and_convert_operand(builder, rhs, element_type, element_mlir_type)
+
+    match element_mlir_type:
         case ir.FloatType():
-            result, _ = _float_divmod(builder, lhs, rhs)
+            quotient, remainder = _float_divmod(builder, lhs, rhs)
         case ir.IntegerType():
-            # Result type selects signed or unsigned floor division. Operand
-            # conversion signedness was handled independently above.
-            if target_type.signed:
-                result = arith.floordivsi(lhs, rhs)
-            else:
-                # For unsigned, regular division is the same as floor division
-                result = arith.divui(lhs, rhs)
+            quotient = _int_floordiv(element_type.signed, lhs, rhs)
+            remainder = _int_mod(element_type.signed, lhs, rhs)
         case _:
-            raise ValueError(f"Unsupported type for floor division: {target_mlir_type}")
-
-    result = builder.mlir_convert(result, target_mlir_type)
-    builder.store_var(target, result)
+            raise NotImplementedError(f"divmod not implemented for {element_mlir_type=}")
+    builder.store_var(target, (quotient, remainder))
 
 
 def _get_attr_from_value(value: float | int, element_type: ir.Type):

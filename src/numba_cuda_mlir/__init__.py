@@ -22,17 +22,18 @@ def _preload_mlir_libs_with_deepbind():
     )
     libs_dir = Path(__file__).parent / "_mlir" / "_mlir_libs"
 
-    # CAPI first: it has no sibling DT_NEEDED so DEEPBIND applies at
-    # first load; the other libs DT_NEEDED it and reuse the handle.
-    for name in (
-        "libMLIRPythonCAPI.so",
-        "libMLIRPythonSupport-numba_cuda_mlir.so",
-        "libMLIRToLLVM70.so",
-        "libMLIRModernToNVVM.so",
-    ):
-        lib = libs_dir / name
-        if lib.exists():
-            _mlir_deepbind_handles.append(ctypes.CDLL(str(lib), mode=mode))
+    # Preload every bundled shared library and Python extension under
+    # _mlir_libs (lib*.so before _*.so) so DEEPBIND applies at first load
+    # and direct PLT calls from extensions cannot be preempted by an
+    # RTLD_GLOBAL LLVM/MLIR.
+    if libs_dir.is_dir():
+        _mlir_deepbind_handles.extend(
+            ctypes.CDLL(str(lib), mode=mode)
+            for lib in sorted(
+                libs_dir.glob("*.so"),
+                key=lambda p: (not p.name.startswith("lib"), p.name),
+            )
+        )
 
 
 _preload_mlir_libs_with_deepbind()
@@ -45,3 +46,16 @@ from numba_cuda_mlir.numba_cuda.np.numpy_support import carray, farray  # noqa: 
 make_nanobind_metaclass_inheritable()
 
 __all__ = ["cuda", "carray", "farray", "__version__"]
+
+
+def __getattr__(name):
+    # `from numba_cuda_mlir import cuda` already works, because that spelling
+    # falls back to importing the submodule. Plain attribute access does not,
+    # so `cuda` was exported in __all__ without ever being bound. Import it on
+    # demand rather than at module scope: binding it eagerly adds ~100ms to a
+    # ~420ms import, which every user pays whether or not they touch it.
+    if name == "cuda":
+        import importlib
+
+        return importlib.import_module("numba_cuda_mlir.cuda")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

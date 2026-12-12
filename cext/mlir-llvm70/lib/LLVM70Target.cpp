@@ -1383,6 +1383,8 @@ llvm::Error MLIRToLLVM70::translateLoadOp(Operation *op) {
   LLVMValueRef val = b.buildLoad(ptr, "");
   if (auto alignment = loadOp.getAlignment())
     b.setGlobalAlignment(val, *alignment);
+  if (loadOp.getVolatile_())
+    b.setVolatile(val, true);
   mapValue(loadOp.getResult(), val);
   return llvm::Error::success();
 }

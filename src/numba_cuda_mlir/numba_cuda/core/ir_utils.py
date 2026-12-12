@@ -886,6 +886,11 @@ def find_potential_aliases(blocks, args, typemap, func_ir, alias_map=None, arg_a
                     expr.op == "cast" or expr.op in ["getitem", "static_getitem"]
                 ):
                     _add_alias(lhs, expr.value.name, alias_map, arg_aliases)
+                if isinstance(expr, ir.Expr) and expr.op == "read_capture":
+                    _add_alias(lhs, expr.env.name, alias_map, arg_aliases)
+                if isinstance(expr, ir.Expr) and expr.op == "make_closure":
+                    for capture in expr.captures:
+                        _add_alias(lhs, capture.name, alias_map, arg_aliases)
                 if isinstance(expr, ir.Expr) and expr.op == "inplace_binop":
                     _add_alias(lhs, expr.lhs.name, alias_map, arg_aliases)
                 # array attributes like A.T

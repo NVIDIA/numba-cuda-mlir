@@ -16,20 +16,8 @@ case "$(uname -s)" in
     *) IS_WINDOWS=0 ;;
 esac
 
-LLVM_COMMIT="${LLVM_MODERN_COMMIT}"
-BUILD_ROOT="${BUILD_ROOT:-${PWD}/_build}"
-LLVM_SRC="${LLVM_MODERN_SRC:-${BUILD_ROOT}/llvm-project}"
-LLVM_BUILD="${LLVM_MODERN_BUILD:-${BUILD_ROOT}/llvm-build}"
-LLVM_INSTALL="${LLVM_MODERN_INSTALL:-${PWD}/llvm-modern-install}"
-PARALLEL="${PARALLEL:-$(nproc)}"
-if [[ "${IS_WINDOWS}" == 1 ]]; then
-    # Windows venvs have no python3.exe.
-    PYTHON="${PYTHON:-python}"
-else
-    PYTHON="${PYTHON:-python3}"
-fi
-
-# CMake on Windows needs native paths (C:/...).
+# CMake on Windows needs native paths (C:/...); bash operations (globs, -d, cat)
+# need POSIX paths so caller-supplied backslashes do not interfere.
 cmake_path() {
     if [[ "${IS_WINDOWS}" == 1 ]]; then
         cygpath -m "$1"
@@ -37,6 +25,28 @@ cmake_path() {
         printf '%s\n' "$1"
     fi
 }
+
+posix_path() {
+    if [[ "${IS_WINDOWS}" == 1 ]]; then
+        cygpath -u "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+LLVM_COMMIT="${LLVM_MODERN_COMMIT}"
+BUILD_ROOT="$(posix_path "${BUILD_ROOT:-${PWD}/_build}")"
+LLVM_SRC="$(posix_path "${LLVM_MODERN_SRC:-${BUILD_ROOT}/llvm-project}")"
+LLVM_BUILD="$(posix_path "${LLVM_MODERN_BUILD:-${BUILD_ROOT}/llvm-build}")"
+LLVM_INSTALL="$(posix_path "${LLVM_MODERN_INSTALL:-${PWD}/llvm-modern-install}")"
+PARALLEL="${PARALLEL:-$(nproc)}"
+USE_SCCACHE="${USE_SCCACHE:-1}"
+if [[ "${IS_WINDOWS}" == 1 ]]; then
+    # Windows venvs have no python3.exe.
+    PYTHON="$(posix_path "${PYTHON:-python}")"
+else
+    PYTHON="${PYTHON:-python3}"
+fi
 
 echo "=== Building modern LLVM+MLIR (${LLVM_COMMIT}) ==="
 echo "  Source:  ${LLVM_SRC}"
@@ -56,11 +66,13 @@ if [ ! -d "${LLVM_SRC}/llvm" ]; then
     git -C "${LLVM_SRC}" checkout -q FETCH_HEAD
 fi
 
-# Require sccache for compiler caching
-command -v sccache &>/dev/null || { echo "ERROR: sccache not found"; exit 1; }
-CMAKE_C_COMPILER_LAUNCHER="$(cmake_path "$(command -v sccache)")"
-CMAKE_CXX_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER}"
-export CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER
+# Configure sccache for compiler caching unless disabled (USE_SCCACHE=0).
+if [[ "${USE_SCCACHE}" != "0" ]]; then
+    command -v sccache &>/dev/null || { echo "ERROR: sccache not found"; exit 1; }
+    CMAKE_C_COMPILER_LAUNCHER="$(cmake_path "$(command -v sccache)")"
+    CMAKE_CXX_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER}"
+    export CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER
+fi
 
 # Configure
 # MLIR_PYTHON_PACKAGE_PREFIX bakes "numba_cuda_mlir._mlir." into all compiled
@@ -133,6 +145,14 @@ else
     cmake_args+=(-DCMAKE_PLATFORM_NO_VERSIONED_SONAME=ON)
 fi
 
+# Append caller-supplied CMake flags last so later -D flags override defaults.
+if [[ -n "${LLVM_MODERN_CMAKE_ARGS:-}" ]]; then
+    read -r -d '' -a extra_cmake_args < <(printf '%s\0' "${LLVM_MODERN_CMAKE_ARGS}") || true
+    if (( ${#extra_cmake_args[@]} > 0 )); then
+        cmake_args+=("${extra_cmake_args[@]}")
+    fi
+fi
+
 # Build and install only the distribution components: our Python package
 # plus the libraries cext/ links. The first configure, unrestricted, writes
 # that list; the second restricts the build and the exported CMake package
@@ -151,5 +171,7 @@ echo "=== Modern LLVM installed to ${LLVM_INSTALL} ==="
 echo "  MLIR_DIR=${LLVM_INSTALL}/lib/cmake/mlir"
 ls -lh "${LLVM_INSTALL}/python_packages/numba_cuda_mlir_mlir/numba_cuda_mlir/_mlir/_mlir_libs/"*MLIRPythonCAPI*
 
-echo "=== sccache stats ==="
-sccache --show-stats
+if [[ "${USE_SCCACHE}" != "0" ]]; then
+    echo "=== sccache stats ==="
+    sccache --show-stats
+fi

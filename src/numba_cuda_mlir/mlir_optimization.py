@@ -202,7 +202,7 @@ def _call_llvm70_capi(module, target_options, gen_lto=False, gen_llvmir=False) -
     from numba_cuda_mlir.numba_cuda.cudadrv.libs import get_libdevice
 
     lib = _get_llvm70_capi()
-    chip = target_options.get("chip", get_gpu_compute_capability())
+    chip = target_options.get("chip") or get_gpu_compute_capability()
     gpu_mod = _get_single_gpu_module(module)
 
     # Pointee types for the pointer members of the identified structs this

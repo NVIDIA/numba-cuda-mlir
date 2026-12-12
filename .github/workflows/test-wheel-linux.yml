@@ -17,10 +17,17 @@ on:
         default: "run-tests"
       test-dependencies:
         type: string
-        default: "jq wget libgl1 libegl1"
+        # Some tests check that debug information survives all the way into the
+        # generated cubin, which needs llvm-dwarfdump to read the DIEs back.
+        # This job is a bare Ubuntu container testing an installed wheel, not a
+        # conda env, so apt is the only option -- hence the whole llvm
+        # metapackage for one tool. llvm-dwarfdump also has to go in
+        # test-dependent-exes: that list short-circuits the apt install when
+        # every entry is already present.
+        default: "jq wget libgl1 libegl1 llvm"
       test-dependent-exes:
         type: string
-        default: "jq wget"
+        default: "jq wget llvm-dwarfdump"
       matrix_filter:
         type: string
         default: "."

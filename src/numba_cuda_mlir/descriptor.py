@@ -915,7 +915,15 @@ class _ArgMarshaller:
         flat_args = []
         for arg in coerced_args:
             _flatten_arg(arg, flat_args)
-        result = self._launch(coerced_types, flat_args, coerced_args)
+        try:
+            result = self._launch(coerced_types, flat_args, coerced_args)
+        except BaseException:
+            # A launch that raised produced no results worth copying, and the
+            # staged closures hold this call's host arrays. Leaving them queued
+            # would copy this call's device buffers into them on whichever
+            # launch happens to succeed next.
+            callbacks.clear()
+            raise
 
         for callback in callbacks:
             callback()
@@ -3477,21 +3485,31 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         """
         from numba_cuda_mlir import mlir_compiler
         from numba_cuda_mlir.compiler import CompileResult
+        from numba_cuda_mlir.tools import format_arch, resolve_target_options
+
+        targetoptions = self.targetoptions.copy()
+        caller_flags = targetconfig.ConfigStack.top_or_none()
+        caller_cc = getattr(caller_flags, "compute_capability", None)
+        if caller_cc is not None:
+            targetoptions["chip"] = format_arch(caller_cc)
+            targetoptions["_compile_output"] = "ptx"
+        resolve_target_options(targetoptions)
 
         argtypes, return_type = sigutils.normalize_signature(sig)
 
         if argtypes in self.overloads:
             cached = self.overloads[argtypes]
-            if abi_name is None or cached.metadata.get("device_callee_abi_name") == abi_name:
+            same_target = cached.metadata["targetoptions"]["chip"] == targetoptions["chip"]
+            if same_target and (
+                abi_name is None or cached.metadata.get("device_callee_abi_name") == abi_name
+            ):
                 return cached
 
-        self._resolve_target_options()
         self._cache_misses[argtypes] += 1
 
         self._is_compiling = True
         try:
             with self._compile_profiler():
-                targetoptions = self.targetoptions.copy()
                 if abi_name is not None:
                     abi_info = dict(targetoptions.get("abi_info") or {})
                     abi_info["abi_name"] = abi_name

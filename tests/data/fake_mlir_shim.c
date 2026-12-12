@@ -13,9 +13,21 @@ typedef struct {
     void *ptr;
 } MlirContext;
 
+typedef struct {
+    const void *ptr;
+} MlirAffineMap;
+
 MlirContext mlirContextCreateWithThreading(int threading_enabled) {
     (void)threading_enabled;
     fputs("FAKE mlirContextCreateWithThreading called -- isolation broken\n",
+          stderr);
+    abort();
+}
+
+MlirAffineMap mlirAffineMapConstantGet(MlirContext ctx, long long val) {
+    (void)ctx;
+    (void)val;
+    fputs("FAKE mlirAffineMapConstantGet called -- isolation broken\n",
           stderr);
     abort();
 }

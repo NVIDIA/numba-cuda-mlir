@@ -4006,3 +4006,10 @@ class GPULower(MLIRLower):
             max_registers=self.targetoptions.get("max_registers", None),
         )
         return list(self.targetoptions.get("link", []))
+
+    def _create_linker(self, link_plan):
+        gpu_target = resolve_gpu_target(self.targetoptions, for_linking=True)
+        self.metadata["gpu_target"] = gpu_target
+        self._linker_config["cc"] = gpu_target["linker_cc"]
+        self._linker_config["arch"] = gpu_target["linker_arch"]
+        return super()._create_linker(link_plan)

@@ -8,8 +8,69 @@ This module provides cache implementations for MLIRDispatcher, allowing
 compiled CUDA kernels to be cached to disk and reloaded in subsequent runs.
 """
 
+import hashlib
+
 from numba_cuda_mlir.numba_cuda import typing
 from numba_cuda_mlir.numba_cuda.core.caching import Cache, CacheImpl, NullCache
+
+# Target options that cannot change the emitted binary: they only control
+# diagnostics or describe the signature being compiled. Every other option
+# takes part in the cache key (see MLIRCache._index_key), so adding a new
+# code-generation option cannot silently reintroduce a stale cache hit.
+_NON_CODEGEN_OPTIONS = frozenset(
+    {
+        "cache",
+        "dump",
+        "dump_ast",
+        "dump_ast_after_all",
+        "dump_cubin",
+        "dump_llvmir",
+        "dump_mlir",
+        "dump_numba_ir",
+        "dump_ptx",
+        "print_after_all",
+        "print_before_all",
+        "signature",
+    }
+)
+
+
+def _cache_key_value(value):
+    """Return a stable, hashable and pickleable representation of *value*.
+
+    Target options may hold containers and callables (for example the
+    ``inline`` strategy). Containers are converted to sorted tuples and
+    callables are identified by their module, qualified name and bytecode, so
+    the resulting value is identical across processes and can be used as part
+    of the on-disk cache key.
+    """
+    if isinstance(value, dict):
+        return tuple(sorted((_cache_key_value(k), _cache_key_value(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_cache_key_value(v) for v in value)
+    if isinstance(value, (set, frozenset)):
+        return tuple(sorted(_cache_key_value(v) for v in value))
+    code = getattr(value, "__code__", None)
+    if code is not None:
+        return (
+            getattr(value, "__module__", None),
+            getattr(value, "__qualname__", None),
+            hashlib.sha256(code.co_code).hexdigest(),
+        )
+    try:
+        hash(value)
+    except TypeError:
+        # An unhashable value (a callable instance with ``__hash__ = None``, for
+        # example) would break the pickled index, which looks the key up in a
+        # dict. Fall back to a content-level fingerprint: ``repr`` is content
+        # based for value types, and if it embeds an address the key changes per
+        # process, which costs a cache miss but never serves a stale build.
+        return (
+            type(value).__module__,
+            type(value).__qualname__,
+            repr(value),
+        )
+    return value
 
 
 class CachedCompileResult:
@@ -127,19 +188,26 @@ class MLIRCache(Cache):
         self._targetoptions = targetoptions if targetoptions is not None else {}
         super().__init__(py_func)
 
+    def _option_key(self):
+        """Key for the target options that can change the emitted binary."""
+        targetoptions = self._targetoptions
+        # The dispatcher resolves the target options after the cache is created,
+        # so the key is built here, once per lookup and save, from the resolved
+        # options. ``chip`` is set by then; resolving it would query the device.
+        chip = targetoptions.get("chip")
+        if chip is None:
+            from numba_cuda_mlir.tools import resolve_gpu_target
+
+            chip = resolve_gpu_target(targetoptions)["chip"]
+        return tuple(
+            (name, _cache_key_value(value))
+            for name, value in sorted(targetoptions.items())
+            if name not in _NON_CODEGEN_OPTIONS
+        ) + (("chip", chip),)
+
     def _index_key(self, sig, codegen):
         key = super()._index_key(sig, codegen)
-        targetoptions = self._targetoptions
-        from numba_cuda_mlir.tools import resolve_gpu_target
-
-        gpu_target = resolve_gpu_target(targetoptions)
-        option_key = (
-            ("lto_explicit", targetoptions.get("_lto_explicit", False)),
-            ("lto", targetoptions.get("lto")),
-            ("chip", gpu_target["chip"]),
-            ("launch_bounds", targetoptions.get("launch_bounds")),
-        )
-        return (*key, option_key)
+        return (*key, self._option_key())
 
 
 # Re-export NullCache for convenience

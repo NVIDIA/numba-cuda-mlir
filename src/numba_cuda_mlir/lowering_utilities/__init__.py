@@ -27,6 +27,7 @@ from numba_cuda_mlir._mlir.dialects import (
     llvm,
     builtin,
     complex as complex_dialect,
+    nvvm,
     vector as vector_dialect,
 )
 from numba_cuda_mlir.mlir.dialect_exts import scf
@@ -228,6 +229,62 @@ def byte_array_view(array_type, backing, shape):
         static_offsets=[0],
         static_sizes=[ir.ShapedType.get_dynamic_size()] * len(shape),
         static_strides=[ir.ShapedType.get_dynamic_stride_or_offset()] * len(shape),
+    )
+
+
+def strided_view(array, offsets, sizes, strides, dropped_dims=None):
+    """Return a view of a ranked memref that shares its storage.
+
+    Parameters
+    ----------
+    array : ir.Value
+        The memref to view.
+    offsets, sizes, strides : list of ir.Value or int
+        Give the first index, the length and the step of the view in each
+        dimension of ``array``.
+    dropped_dims : list of bool, optional
+        Pass True for each dimension to leave out of the result, such as a
+        dimension indexed by an integer.
+
+    Returns
+    -------
+    ir.Value
+        The view, with dynamic sizes, strides and offset, in the memory space
+        of ``array``.
+    """
+    rank = array.type.rank
+    if dropped_dims is None:
+        dropped_dims = [False] * rank
+    metadata = memref.extract_strided_metadata(array)
+    source_strides = metadata[2 + rank : 2 + 2 * rank]
+    view_offset = metadata[1]
+    view_sizes, view_strides = [], []
+    for offset, size, stride, source_stride, dropped in zip(
+        offsets, sizes, strides, source_strides, dropped_dims
+    ):
+        view_offset = arith.addi(view_offset, arith.muli(index_of(offset), source_stride))
+        if not dropped:
+            view_sizes.append(index_of(size))
+            view_strides.append(arith.muli(source_stride, index_of(stride)))
+
+    dyn_size = ir.ShapedType.get_dynamic_size()
+    dyn_stride = ir.ShapedType.get_dynamic_stride_or_offset()
+    view_rank = len(view_sizes)
+    view_type = ir.MemRefType.get(
+        [dyn_size] * view_rank,
+        array.type.element_type,
+        layout=ir.StridedLayoutAttr.get(dyn_stride, [dyn_stride] * view_rank),
+        memory_space=array.type.memory_space,
+    )
+    return memref.reinterpret_cast(
+        view_type,
+        array,
+        offsets=[view_offset],
+        sizes=view_sizes,
+        strides=view_strides,
+        static_offsets=[dyn_stride],
+        static_sizes=[dyn_size] * view_rank,
+        static_strides=[dyn_stride] * view_rank,
     )
 
 
@@ -1046,6 +1103,66 @@ def set_error_code_if_zero(error_ptr: ir.Value, error_code: int):
     )
 
 
+def guard_zero_division(builder, divisor: ir.Value):
+    """Record ``ZeroDivisionError`` when *divisor* is zero.
+
+    A zero divisor is undefined behaviour for ``arith.divsi``/``floordivsi``/
+    ``remsi`` and their unsigned forms, so the hardware instruction they lower
+    to returns a fabricated value instead of faulting. Numba answers this with
+    the error model: the Python model raises exactly where CPython does, and
+    the NumPy model keeps the unchecked divide. Gating on it here means the
+    comparison and branch are only emitted for ``debug=True`` kernels.
+
+    ``fastmath`` promises finite floating-point operands, so a zero divisor is
+    a broken promise rather than an error to report. Integer division carries
+    no such promise and stays checked.
+
+    The error code travels to the host in a global owned by the GPU module, so
+    a host compilation has nowhere to record one and is left alone.
+    """
+    if builder._mlir_gpu_module is None:
+        return
+
+    error_model = getattr(builder.context, "error_model", None)
+    if error_model is None or not error_model.raise_on_fp_zero_division:
+        return
+
+    match divisor.type:
+        case ir.IntegerType() | ir.IndexType():
+            is_zero = arith.cmpi(arith.CmpIPredicate.eq, divisor, constant(0, divisor.type))
+        case ir.FloatType():
+            if builder.targetoptions.get("fastmath", False):
+                return
+            # OEQ also matches -0.0, and is false for a NaN divisor, which
+            # propagates rather than raising.
+            is_zero = arith.cmpf(arith.CmpFPredicate.OEQ, divisor, constant(0.0, divisor.type))
+        case ir.ComplexType():
+            if builder.targetoptions.get("fastmath", False):
+                return
+            # Only 0+0j divides by zero: CPython leaves (1+2j)/1j alone, so
+            # both components must be zero before this counts.
+            zero = constant(0.0, ir.ComplexType(divisor.type).element_type)
+            is_zero = arith.andi(
+                arith.cmpf(arith.CmpFPredicate.OEQ, complex_dialect.re(divisor), zero),
+                arith.cmpf(arith.CmpFPredicate.OEQ, complex_dialect.im(divisor), zero),
+            )
+        case _:
+            return
+
+    from numba_cuda_mlir.mlir_lowering import KERNEL_ERROR_CODES
+
+    error_ptr = builder._get_or_create_error_global()
+    with scf.if_ctx_manager(is_zero):
+        set_error_code_if_zero(error_ptr, KERNEL_ERROR_CODES[ZeroDivisionError])
+        # Stop the lane here. Recording the code and falling through would run
+        # the undefined divide and every store after it, so the host raises
+        # only once the kernel has already written results CPython would never
+        # have produced. `exit` ends this thread alone; the others finish and
+        # the host reads the code after synchronising.
+        nvvm.exit()
+        scf.yield_([])
+
+
 def bool_of(value: ir.Value | bool) -> ir.Value:
     match value:
         case ir.Value():
@@ -1800,29 +1917,12 @@ class ArrayIterObject:
 
 
 def _make_zero_d_subview(array_mr: ir.Value, multi_idx: list[ir.Value]) -> ir.Value:
-    """Build a rank-0 memref view at `multi_idx` of `array_mr`.
+    """Return a rank-0 view of the element of ``array_mr`` at ``multi_idx``.
 
-    All elements of multi_idx must be IndexType values; their count must equal
-    the rank of array_mr.  The sizes and strides are passed as the integer 1
-    (not as SSA values) so MLIR sees them as static and can rank-reduce the
-    result to rank 0.
+    Pass one index value for each dimension of ``array_mr``.
     """
-    source_type: ir.MemRefType = array_mr.type
-    dyn_stride = ir.ShapedType.get_dynamic_stride_or_offset()
-    result_type = ir.MemRefType.get(
-        shape=[],
-        element_type=source_type.element_type,
-        layout=ir.StridedLayoutAttr.get(dyn_stride, []),
-        memory_space=source_type.memory_space,
-    )
-    rank = source_type.rank
-    return memref.subview(
-        array_mr,
-        offsets=multi_idx,
-        sizes=[1] * rank,
-        strides=[1] * rank,
-        result_type=result_type,
-    )
+    rank = array_mr.type.rank
+    return strided_view(array_mr, multi_idx, [1] * rank, [1] * rank, [True] * rank)
 
 
 @dataclass

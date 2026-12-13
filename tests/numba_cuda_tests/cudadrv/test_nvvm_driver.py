@@ -32,6 +32,47 @@ class TestNvvmDriver(unittest.TestCase):
         # from NVVM (by looking for the expected magic number for LTOIR)
         self.assertEqual(ltoir[:4], b"\xed\x43\x4e\x7f")
 
+    def _compile_returning(self, payload, **options):
+        """Run CompilationUnit.compile() over a payload we control.
+
+        Whether real LTO-IR ends in zero bytes is data dependent -- the module
+        in this file does not -- so a live compile cannot pin the trimming
+        rule. Substituting the result lets both branches be exercised.
+        """
+        from unittest import mock
+
+        cu = nvvm.CompilationUnit(options)
+
+        def fake_size(handle, size_ref):
+            size_ref._obj.value = len(payload)
+            return 0
+
+        def fake_result(handle, buf):
+            buf[: len(payload)] = payload
+            return 0
+
+        with (
+            mock.patch.object(cu.driver, "nvvmCompileProgram", return_value=0),
+            mock.patch.object(cu.driver, "nvvmGetCompiledResultSize", fake_size),
+            mock.patch.object(cu.driver, "nvvmGetCompiledResult", fake_result),
+            mock.patch.object(cu, "get_log", return_value=""),
+        ):
+            return cu.compile()
+
+    def test_ptx_drops_exactly_one_trailing_nul(self):
+        # nvvmGetCompiledResultSize counts the terminator, and ptxas 13 rejects
+        # PTX that still carries it.
+        got = self._compile_returning(b"//ptx\n\x00", opt=3)
+        self.assertEqual(got, b"//ptx\n")
+
+    def test_lto_ir_keeps_its_trailing_zeroes(self):
+        # LTO-IR is binary and may legitimately end in zero bytes; stripping
+        # them corrupts it and nvJitLink reports "Invalid bitcode signature".
+        arch = "compute_%d%d" % nvrtc.get_lowest_supported_cc()
+        payload = b"\xed\x43\x4e\x7f" + b"body" + b"\x00\x00\x00"
+        got = self._compile_returning(payload, opt=3, gen_lto=None, arch=arch)
+        self.assertEqual(got, payload)
+
     def test_nvvm_bad_option(self):
         # Ensure that unsupported / non-existent options are reported as such
         # to the user / caller.  Compile the same module the rest of this file

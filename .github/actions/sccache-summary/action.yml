@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
 # SPDX-License-Identifier: Apache-2.0
 
 name: sccache summary
@@ -34,16 +35,14 @@ runs:
           exit 0
         fi
 
-        # Windows venvs have no python3.exe.
-        py="$(command -v python || command -v python3)"
-        "${py}" - <<'PYEOF'
+        python - <<'PYEOF'
         import json, os, urllib.parse
 
         json_file = os.environ["SCCACHE_JSON"]
         label = os.environ["SCCACHE_LABEL"]
         build_step = os.environ.get("SCCACHE_BUILD_STEP", "")
 
-        with open(json_file) as f:
+        with open(json_file, encoding="utf-8") as f:
             stats = json.load(f)["stats"]
 
         # compile_requests only counts top-level nvcc invocations, but each

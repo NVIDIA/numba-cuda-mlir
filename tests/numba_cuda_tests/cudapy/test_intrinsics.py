@@ -12,6 +12,7 @@ import pytest
 from numba_cuda_mlir.numba_cuda.core.errors import TypingError
 from numba_cuda_mlir.numba_cuda.types import f2
 from numba_cuda_mlir.testing import NumbaCUDATestCase
+from numba_cuda_mlir.numba_cuda.testing import cc_X_or_above
 
 
 def simple_threadidx(ary):
@@ -158,6 +159,12 @@ def simple_hneg(ary, a):
 
 def simple_hneg_scalar(ary, a):
     ary[0] = cuda.fp16.hneg(a)
+
+
+def simple_hneg_kernel(ary, a):
+    i = cuda.grid(1)
+    if i < ary.size:
+        ary[i] = cuda.fp16.hneg(a[i])
 
 
 def simple_habs(ary, a):
@@ -835,7 +842,19 @@ class TestCudaIntrinsic(NumbaCUDATestCase):
         ref = -arg1
         np.testing.assert_allclose(ary[0], ref, rtol=self.FLOAT16_RTOL)
 
-    @pytest.mark.xfail(True, reason="NVVM verify failed")
+    def test_hneg_signed_zero(self):
+        # hneg flips the sign, as __hneg does: 0.0 - x would give +0.0 for x = 0.0
+        compiled = numba_cuda_mlir.cuda.jit("void(f2[:], f2[:])")(simple_hneg_kernel)
+        arg = np.array([0.0, -0.0, 1.5, -1.5, np.inf, -np.inf], dtype=np.float16)
+        ary = np.zeros_like(arg)
+        compiled[1, arg.size](ary, arg)
+        np.testing.assert_array_equal(ary, -arg)
+        np.testing.assert_array_equal(np.signbit(ary), np.signbit(-arg))
+
+    @pytest.mark.xfail(
+        not cc_X_or_above(10, 0),
+        reason="NVVM negates float16 with sub.f16 from -0.0 below compute capability 10.0",
+    )
     def test_hneg_ptx(self):
         compiled = numba_cuda_mlir.cuda.jit("void(f2[:], f2)", lto=True)(simple_hneg_scalar)
         args = (f2[:], f2)

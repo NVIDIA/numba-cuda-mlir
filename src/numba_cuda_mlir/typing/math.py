@@ -50,7 +50,7 @@ POW_INT32_EXPONENTS = (types.int8, types.int16, types.int32, types.uint8, types.
 
 
 def _pow_result_type(base, exponent):
-    """A float base raised to an exponent that converts safely to int32 keeps the base type."""
+    """Return the base type when the base is a float and the exponent converts safely to int32."""
     if isinstance(base, types.Float) and exponent in POW_INT32_EXPONENTS:
         return base
     return _binary_real_result_type(base, exponent)
@@ -63,7 +63,7 @@ def _make_unary_math_template(key, return_type_fn=None):
     Args:
         key: The function to register (e.g., math.sin)
         return_type_fn: Optional function to compute return type from arg type.
-                       If None, returns the float type the function computes in.
+                       If None, returns the same type as input.
     """
 
     acceptable = (types.Integer, types.Float, Bfloat16)
@@ -85,11 +85,17 @@ def _make_unary_math_template(key, return_type_fn=None):
     return template
 
 
-# Functions that return a float: the input float type, or float64 for integers
+def _same_return_type(arg_type):
+    return arg_type
+
+
+# Functions that return their argument's type (matching numba-cuda)
+for func in [math.ceil, math.floor, math.trunc]:
+    _make_unary_math_template(func, _same_return_type)
+
+
+# Functions that return the same type as input
 for func in [
-    math.ceil,
-    math.floor,
-    math.trunc,
     math.sin,
     math.cos,
     math.tan,
@@ -133,7 +139,7 @@ def _make_binary_math_template(key, return_type_fn=None):
     Args:
         key: The function to register (e.g., math.atan2)
         return_type_fn: Optional function to compute return type from arg types.
-                       If None, returns the float type the function computes in.
+                       If None, returns the type of the first argument.
     """
 
     class BinaryMathTemplate(AbstractTemplate):
@@ -157,7 +163,7 @@ def _make_binary_math_template(key, return_type_fn=None):
     return template
 
 
-# Binary math functions that return a float: the widest input float, or float64 for integers
+# Binary math functions that return same type as input
 for func in [
     math.atan2,
     math.copysign,

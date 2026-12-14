@@ -78,17 +78,30 @@ FLOAT64_MAGNITUDES = [
 ]
 
 
-@pytest.mark.parametrize("z", FLOAT64_MAGNITUDES)
+# Subnormal inputs and finite inputs whose modulus exceeds the float range,
+# where sqrt, log, and log10 still have finite answers. Kept separate from
+# FLOAT64_MAGNITUDES because polar returns the modulus directly.
+FLOAT64_EXTREME_MAGNITUDES = [
+    pytest.param(complex(math.ulp(0.0), 0.0), id="subnormal-real"),
+    pytest.param(complex(0.0, math.ulp(0.0)), id="subnormal-imag"),
+    pytest.param(complex(math.ulp(0.0), math.ulp(0.0)), id="subnormal-both"),
+    pytest.param(complex(-math.ulp(0.0), -0.0), id="negative-subnormal-real-neg-zero-imag"),
+    pytest.param(complex(1.7e308, 1.7e308), id="overflowing-modulus"),
+    pytest.param(complex(-1.7e308, 1.7e308), id="overflowing-modulus-negative-real"),
+]
+
+
+@pytest.mark.parametrize("z", FLOAT64_MAGNITUDES + FLOAT64_EXTREME_MAGNITUDES)
 def test_sqrt_spans_the_representable_range(run_unary, z):
     assert_complex_close(run_unary(cmath.sqrt, z), cmath.sqrt(z), f"sqrt({z})")
 
 
-@pytest.mark.parametrize("z", FLOAT64_MAGNITUDES)
+@pytest.mark.parametrize("z", FLOAT64_MAGNITUDES + FLOAT64_EXTREME_MAGNITUDES)
 def test_log_spans_the_representable_range(run_unary, z):
     assert_complex_close(run_unary(cmath.log, z), cmath.log(z), f"log({z})")
 
 
-@pytest.mark.parametrize("z", FLOAT64_MAGNITUDES)
+@pytest.mark.parametrize("z", FLOAT64_MAGNITUDES + FLOAT64_EXTREME_MAGNITUDES)
 def test_log10_spans_the_representable_range(run_unary, z):
     assert_complex_close(run_unary(cmath.log10, z), cmath.log10(z), f"log10({z})")
 
@@ -126,13 +139,19 @@ def test_sqrt_of_a_tiny_real_is_not_off_by_sqrt_two(run_unary):
 
 # sqrt(FLT_MAX) is 1.8446744e19, so complex64 fails at magnitudes a float32
 # program would hit routinely.
+_FLOAT32_SUBNORMAL = float(np.nextafter(np.float32(0.0), np.float32(1.0)))
+
 COMPLEX64_MAGNITUDES = [
+    pytest.param(complex(_FLOAT32_SUBNORMAL, 0.0), id="subnormal-real"),
+    pytest.param(complex(0.0, _FLOAT32_SUBNORMAL), id="subnormal-imag"),
+    pytest.param(complex(_FLOAT32_SUBNORMAL, _FLOAT32_SUBNORMAL), id="subnormal-both"),
     pytest.param(complex(0.0, 1e-23), id="tiny-imaginary"),
     pytest.param(complex(0.0, 1e-22), id="small-imaginary"),
     pytest.param(complex(0.0, 4.0), id="moderate-control"),
     pytest.param(complex(0.0, 1.8e19), id="below-sqrt-flt-max"),
     pytest.param(complex(0.0, 1.9e19), id="above-sqrt-flt-max"),
     pytest.param(complex(1e30, 0.0), id="large-real"),
+    pytest.param(complex(3e38, 3e38), id="overflowing-modulus"),
 ]
 
 
@@ -148,6 +167,13 @@ def test_log_complex64_spans_the_representable_range(run_unary, z):
     got = run_unary(cmath.log, z, dtype=np.complex64)
     expected = cmath.log(complex(np.complex64(z)))
     assert_complex_close(got, expected, f"complex64 log({z})", rtol=1e-5)
+
+
+@pytest.mark.parametrize("z", COMPLEX64_MAGNITUDES)
+def test_log10_complex64_spans_the_representable_range(run_unary, z):
+    got = run_unary(cmath.log10, z, dtype=np.complex64)
+    expected = cmath.log10(complex(np.complex64(z)))
+    assert_complex_close(got, expected, f"complex64 log10({z})", rtol=1e-5)
 
 
 # The special-value branches are the part of these functions that is already

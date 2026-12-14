@@ -4,6 +4,7 @@
 Complex math intrinsics with IEEE 754 special case handling.
 """
 
+import math
 from typing import TypeVar
 from numba_cuda_mlir._mlir.dialects import math as math_dialect
 from numba_cuda_mlir.mlir.dialect_exts import func, scf, arith
@@ -60,26 +61,72 @@ def _modulus(x, y, fty):
     return arith.select(both_zero, _zero(fty), scaled)
 
 
+def _float_limits(fty):
+    """Return IEEE 754 scaling constants for ``f32`` or ``f64``.
+
+    Returns ``(max_finite, min_normal, sqrt_scale_up, inv_sqrt_scale_up)``,
+    where ``sqrt_scale_up`` is an even power of two large enough to lift the
+    smallest subnormal well above ``min_normal`` even after halving, and
+    ``inv_sqrt_scale_up`` is its inverse square root.
+    """
+    if fty == T.f32():
+        return (
+            3.4028234663852886e38,
+            1.1754943508222875e-38,
+            float(2**28),
+            float(2**-14),
+        )
+    if fty == T.f64():
+        return (
+            1.7976931348623157e308,
+            2.2250738585072014e-308,
+            float(2**56),
+            float(2**-28),
+        )
+    raise ValueError(f"Unsupported float type for cmath intrinsic: {fty}")
+
+
 def _csqrt(x, y, fty):
     """``sqrt(x + iy)`` for finite operands, as a (real, imaginary) pair.
 
-    The same expression cmath_sqrt uses once its special-value branches have
-    been taken. Factored out because c_asinh needs two square roots and the
-    runtime functions cannot call one another.
+    Scales extreme inputs by exact powers of two before taking the modulus so
+    large operands (up to ``(MAX, MAX)``) do not overflow ``_modulus`` and
+    subnormal operands do not underflow ``0.5 * modulus`` to zero. Factored out
+    so both ``cmath_sqrt`` and ``_asinh_finite`` share the same implementation.
     """
     c0 = _zero(fty)
+    quarter = arith.constant(0.25, fty)
     half = arith.constant(0.5, fty)
+    one = arith.constant(1.0, fty)
     two = arith.constant(2.0, fty)
+    max_finite, min_normal, scale_up_val, inv_sqrt_scale_val = _float_limits(fty)
+    large_thresh = arith.constant(max_finite / 4.0, fty)
+    small_thresh = arith.constant(4.0 * min_normal, fty)
+    scale_up = arith.constant(scale_up_val, fty)
+    inv_sqrt_scale = arith.constant(inv_sqrt_scale_val, fty)
+
     abs_x = math_dialect.absf(x)
     abs_y = math_dialect.absf(y)
-    modulus = _modulus(x, y, fty)
-    t = math_dialect.sqrt(arith.addf(arith.mulf(half, abs_x), arith.mulf(half, modulus)))
+    max_xy = arith.maximumf(abs_x, abs_y)
+    is_large = arith.cmpf(arith.CmpFPredicate.OGE, max_xy, large_thresh)
+    is_small = arith.cmpf(arith.CmpFPredicate.OLT, max_xy, small_thresh)
+    in_scale = arith.select(is_large, quarter, arith.select(is_small, scale_up, one))
+    out_scale = arith.select(is_large, two, arith.select(is_small, inv_sqrt_scale, one))
+
+    sx = arith.mulf(x, in_scale)
+    sy = arith.mulf(y, in_scale)
+    abs_sx = arith.mulf(abs_x, in_scale)
+    abs_sy = arith.mulf(abs_y, in_scale)
+    modulus = _modulus(sx, sy, fty)
+    t = math_dialect.sqrt(arith.addf(arith.mulf(half, abs_sx), arith.mulf(half, modulus)))
     two_t = arith.mulf(two, t)
     x_is_neg = arith.cmpf(arith.CmpFPredicate.OLT, x, c0)
-    real = arith.select(x_is_neg, arith.divf(abs_y, two_t), t)
-    imag = arith.select(x_is_neg, math_dialect.copysign(t, y), arith.divf(y, two_t))
-    # t is zero only when both operands are, where the division is 0/0.
-    both_zero = arith.cmpf(arith.CmpFPredicate.OEQ, t, c0)
+    real = arith.mulf(arith.select(x_is_neg, arith.divf(abs_sy, two_t), t), out_scale)
+    imag = arith.mulf(
+        arith.select(x_is_neg, math_dialect.copysign(t, y), arith.divf(sy, two_t)),
+        out_scale,
+    )
+    both_zero = arith.cmpf(arith.CmpFPredicate.OEQ, max_xy, c0)
     return (
         arith.select(both_zero, c0, real),
         arith.select(both_zero, math_dialect.copysign(c0, y), imag),
@@ -90,17 +137,18 @@ def _asinh_finite(x, y, fty):
     """``asinh(x + iy)`` for operands that are neither infinite nor NaN.
 
     CPython's ``c_asinh``. The large branch halves both operands before taking
-    the modulus, which keeps ``log`` in range up to DBL_MAX; the small branch
-    goes through two square roots rather than ``log(a + sqrt(a*a - 1))``,
+    the modulus, which keeps ``log`` in range up to ``max_finite``; the small
+    branch goes through two square roots rather than ``log(a + sqrt(a*a - 1))``,
     which loses the whole imaginary part to cancellation once ``a`` rounds
     to 1.
     """
     ln2_times_2 = arith.constant(1.3862943611198906, fty)
     half = arith.constant(0.5, fty)
     one = arith.constant(1.0, fty)
-    # CPython's CM_LARGE_DOUBLE: a quarter of the largest finite value, above
-    # which the squared intermediates of the small branch would overflow.
-    large = arith.constant(1.7976931348623157e308 / 4.0, fty)
+    max_finite, _, _, _ = _float_limits(fty)
+    # A quarter of the largest finite value for fty, above which the squared
+    # intermediates of the small branch would overflow.
+    large = arith.constant(max_finite / 4.0, fty)
 
     is_large = arith.ori(
         arith.cmpf(arith.CmpFPredicate.OGT, math_dialect.absf(x), large),
@@ -145,10 +193,11 @@ def _atanh_finite(x, y, fty):
     half = arith.constant(0.5, fty)
     inf = _inf(fty)
     pi_over_2 = arith.constant(1.5707963267948966, fty)
-    # sqrt(DBL_MAX/4) and sqrt(DBL_MIN), CPython's CM_SQRT_LARGE_DOUBLE and
-    # CM_SQRT_DBL_MIN.
-    sqrt_large = arith.constant(6.703903964971298e153, fty)
-    sqrt_dbl_min = arith.constant(1.4916681462400413e-154, fty)
+    max_finite, min_normal, _, _ = _float_limits(fty)
+    # sqrt(max_finite / 4) and sqrt(min_normal), width-specific equivalents of
+    # CPython's CM_SQRT_LARGE_DOUBLE and CM_SQRT_DBL_MIN.
+    sqrt_large = arith.constant(math.sqrt(max_finite / 4.0), fty)
+    sqrt_min = arith.constant(math.sqrt(min_normal), fty)
 
     # atanh(-z) = -atanh(z), so compute on a non-negative real part and flip
     # the result. CPython recurses here; a select does the same job.
@@ -168,9 +217,11 @@ def _atanh_finite(x, y, fty):
         imag_res = arith.negf(math_dialect.copysign(pi_over_2, arith.negf(yy)))
         scf.yield_(real_res, imag_res)
     with else_(result):
+        # Include equality: at ay == sqrt(min_normal), 4 / ay^2 == 4 / min_normal
+        # overflows max_finite in the general branch.
         near_one = arith.andi(
             arith.cmpf(arith.CmpFPredicate.OEQ, xx, one),
-            arith.cmpf(arith.CmpFPredicate.OLT, ay, sqrt_dbl_min),
+            arith.cmpf(arith.CmpFPredicate.OLE, ay, sqrt_min),
         )
         with if_(near_one, results=[fty, fty]) as result_near:
             ay_is_zero = arith.cmpf(arith.CmpFPredicate.OEQ, ay, c0)
@@ -648,8 +699,6 @@ def cmath_sqrt(z_real: FTy, z_imag: FTy):
     nan = _nan(FTy)
     inf = _inf(FTy)
     neg_inf = _neg_inf(FTy)
-    half = arith.constant(0.5, FTy)
-    two = arith.constant(2.0, FTy)
 
     x = z_real
     y = z_imag
@@ -686,28 +735,7 @@ def cmath_sqrt(z_real: FTy, z_imag: FTy):
                     with if_(y_isnan, results=[FTy, FTy]) as result_ynan3:
                         scf.yield_(nan, nan)
                     with else_(result_ynan3):
-                        abs_x = math_dialect.absf(x)
-                        abs_y = math_dialect.absf(y)
-                        modulus = _modulus(x, y, FTy)
-                        # Halve each term before adding: 0.5 * (|x| + |z|)
-                        # overflows for |z| > DBL_MAX/2 however exact the
-                        # modulus is.
-                        t = math_dialect.sqrt(
-                            arith.addf(arith.mulf(half, abs_x), arith.mulf(half, modulus))
-                        )
-                        x_is_neg = arith.cmpf(arith.CmpFPredicate.OLT, x, c0)
-                        two_t = arith.mulf(two, t)
-                        y_div_2t = arith.divf(y, two_t)
-                        abs_y_div_2t = arith.divf(abs_y, two_t)
-                        t_signed = math_dialect.copysign(t, y)
-                        real_res = arith.select(x_is_neg, abs_y_div_2t, t)
-                        imag_res = arith.select(x_is_neg, t_signed, y_div_2t)
-                        x_is_zero = arith.cmpf(arith.CmpFPredicate.OEQ, x, c0)
-                        y_is_zero = arith.cmpf(arith.CmpFPredicate.OEQ, y, c0)
-                        both_zero = arith.andi(x_is_zero, y_is_zero)
-                        zero_imag = math_dialect.copysign(c0, y)
-                        final_real = arith.select(both_zero, c0, real_res)
-                        final_imag = arith.select(both_zero, zero_imag, imag_res)
+                        final_real, final_imag = _csqrt(x, y, FTy)
                         scf.yield_(final_real, final_imag)
                     scf.yield_(result_ynan3.results)
                 scf.yield_(result_xnan.results)

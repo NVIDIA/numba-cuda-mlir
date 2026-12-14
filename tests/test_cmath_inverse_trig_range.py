@@ -161,17 +161,46 @@ def test_asinh_signed_zeros(run_unary, z):
     assert_complex_close(run_unary(cmath.asinh, z), cmath.asinh(z), f"asinh({z})")
 
 
-# sqrt(FLT_MAX) is 1.8e19, so complex64 loses the large end far sooner.
+# sqrt(FLT_MAX) is 1.8e19, so complex64 hits the large-input cutoff well below
+# float64's threshold; subnormal branch-point perturbations exercise scaled sqrt.
+_FLOAT32_SUBNORMAL = float(np.nextafter(np.float32(0.0), np.float32(1.0)))
+
+
 @pytest.mark.parametrize(
-    "z",
+    "func,z",
     [
-        pytest.param(complex(0.0, 1e-20), id="tiny-imaginary"),
-        pytest.param(complex(0.0, 0.5), id="moderate-control"),
-        pytest.param(complex(0.0, 1e30), id="large-imaginary"),
-        pytest.param(complex(1e30, 0.0), id="large-real"),
+        pytest.param(cmath.asinh, complex(math.ulp(0.0), 1.0), id="asinh-branch-point-subnormal"),
+        pytest.param(cmath.asin, complex(1.0, math.ulp(0.0)), id="asin-branch-point-subnormal"),
     ],
 )
+def test_inverse_trig_preserves_subnormal_branch_point(run_unary, func, z):
+    assert_complex_close(run_unary(func, z), func(z), f"{func.__name__}({z})")
+
+
+COMPLEX64_INVERSE_TRIG_CASES = [
+    pytest.param(complex(0.0, 1e-20), id="tiny-imaginary"),
+    pytest.param(complex(0.0, 0.5), id="moderate-control"),
+    pytest.param(complex(0.0, 1e30), id="large-imaginary"),
+    pytest.param(complex(1e30, 0.0), id="large-real"),
+    pytest.param(complex(3e38, 3e38), id="near-flt-max-both"),
+]
+
+
+@pytest.mark.parametrize("z", COMPLEX64_INVERSE_TRIG_CASES)
 def test_asin_complex64_spans_the_representable_range(run_unary, z):
     got = run_unary(cmath.asin, z, dtype=np.complex64)
     expected = cmath.asin(complex(np.complex64(z)))
     assert_complex_close(got, expected, f"complex64 asin({z})", rtol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "z",
+    [
+        *COMPLEX64_INVERSE_TRIG_CASES,
+        pytest.param(complex(_FLOAT32_SUBNORMAL, 1.0), id="branch-point-subnormal"),
+    ],
+)
+def test_asinh_complex64_spans_the_representable_range(run_unary, z):
+    got = run_unary(cmath.asinh, z, dtype=np.complex64)
+    expected = cmath.asinh(complex(np.complex64(z)))
+    assert_complex_close(got, expected, f"complex64 asinh({z})", rtol=1e-4)

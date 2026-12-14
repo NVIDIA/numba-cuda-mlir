@@ -149,3 +149,47 @@ def test_atanh_signed_zeros(run_unary, z):
 def test_atanh_poles_are_infinite(run_unary, z, expected_real):
     got = run_unary(cmath.atanh, z)
     assert got.real == expected_real, f"atanh({z}): expected {expected_real}, got {got.real}"
+
+
+# At ay == sqrt(DBL_MIN) = 2^-511, 4 / ay^2 == 2^1024 overflows DBL_MAX in the
+# general branch (including in CPython itself), so compare against the exact
+# closed-form limit -log(sqrt(ay) / sqrt(|ay + 2j|)) + i * pi/4.
+def test_atanh_at_sqrt_dbl_min_near_pole_stays_finite(run_unary):
+    ay = 2.0**-511
+    expected = complex(256.0 * math.log(2.0), math.pi / 4.0)
+    assert_complex_close(run_unary(cmath.atanh, complex(1.0, ay)), expected, "atanh(1+2^-511j)")
+    assert_complex_close(
+        run_unary(cmath.atan, complex(-ay, 1.0)),
+        complex(-expected.imag, expected.real),
+        "atan(-2^-511+1j)",
+    )
+
+
+COMPLEX64_ATANH_CASES = [
+    pytest.param(complex(1e20, 0.0), id="above-sqrt-flt-max"),
+    pytest.param(complex(3e38, 3e38), id="near-flt-max-both"),
+    pytest.param(complex(1.0, 1e-20), id="near-pole-below-sqrt-flt-min"),
+    pytest.param(complex(1.0, 2.0**-63), id="near-pole-at-sqrt-flt-min"),
+]
+
+
+@pytest.mark.parametrize("z", COMPLEX64_ATANH_CASES)
+def test_atanh_complex64_extreme_regimes(run_unary, z):
+    got = run_unary(cmath.atanh, z, dtype=np.complex64)
+    expected = cmath.atanh(complex(np.complex64(z)))
+    assert_complex_close(got, expected, f"complex64 atanh({z})", rtol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "z",
+    [
+        pytest.param(complex(0.0, 1e20), id="above-sqrt-flt-max"),
+        pytest.param(complex(3e38, 3e38), id="near-flt-max-both"),
+        pytest.param(complex(-1e-20, 1.0), id="near-pole-below-sqrt-flt-min"),
+        pytest.param(complex(-(2.0**-63), 1.0), id="near-pole-at-sqrt-flt-min"),
+    ],
+)
+def test_atan_complex64_extreme_regimes(run_unary, z):
+    got = run_unary(cmath.atan, z, dtype=np.complex64)
+    expected = cmath.atan(complex(np.complex64(z)))
+    assert_complex_close(got, expected, f"complex64 atan({z})", rtol=1e-4)

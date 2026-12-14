@@ -139,16 +139,6 @@ def _verify_shared_memory_carveout(value: Any, targetoptions: dict[str, Any]) ->
     raise TypeError(f"shared_memory_carveout must be str or int, got {type(value).__name__}")
 
 
-def _verify_fastmath(value: Any, targetoptions: dict[str, Any]) -> str | None:
-    if value is None:
-        return None
-    try:
-        FastMathOptions(value)
-    except ValueError as e:
-        return str(e)
-    return None
-
-
 def _verify_launch_bounds(value: Any, targetoptions: dict[str, Any]) -> str | None:
     if value is None:
         return None
@@ -286,12 +276,9 @@ def _get_schema() -> tuple[MLIRJITOption, ...]:
             types=(bool, set, dict, FastMathOptions),
             default_value=False,
             help=(
-                "Floating-point approximation settings: a bool, set, or dict "
-                "of flags from {'fast', 'nnan', 'ninf', 'nsz', 'arcp', "
-                "'contract', 'afn', 'reassoc', 'ftz'}. True sets all except "
-                "nnan, ninf"
+                "Fast-math flags: a bool, or a set or dict of names from fast, nnan, ninf, nsz, "
+                "arcp, contract, afn, reassoc and ftz. True enables all except nnan and ninf."
             ),
-            extra_verification=_verify_fastmath,
         ),
         MLIRJITOption(
             name="device",
@@ -344,7 +331,6 @@ def _get_schema() -> tuple[MLIRJITOption, ...]:
             default_value=None,
             help="Alias for fastmath",
             hidden=True,
-            extra_verification=_verify_fastmath,
         ),
         MLIRJITOption(
             name="opt",
@@ -602,7 +588,6 @@ def verify_target_options(kws: dict[str, Any]) -> dict[str, Any]:
     # Handle compatibility mappings
     if targetoptions.get("fast_math") is not None:
         targetoptions["fastmath"] = targetoptions["fast_math"]
-    # Normalize to FastMathOptions so downstream consumers see one representation.
     targetoptions["fastmath"] = FastMathOptions(targetoptions.get("fastmath", False))
     if targetoptions.get("opt") is not None:
         targetoptions["opt_level"] = 3 if targetoptions["opt"] else 0

@@ -23,58 +23,9 @@
 using namespace llvm70;
 using namespace mlir;
 
-// %__fmf.<mask>_<n> values get fast-math keywords injected in the printed IR.
-
-// nnan=1, ninf=2, nsz=4, arcp=8, contract=16, afn=32, reassoc=64.
-static std::string fastmathKeywords(unsigned mask) {
-  if ((mask & 127u) == 127u)
-    return " fast";
-  static constexpr std::pair<unsigned, const char *> kBits[] = {
-      {1u, "nnan"},      {2u, "ninf"}, {4u, "nsz"},     {8u, "arcp"},
-      {16u, "contract"}, {32u, "afn"}, {64u, "reassoc"}};
-  std::string s;
-  for (auto [bit, kw] : kBits)
-    if (mask & bit) {
-      s += ' ';
-      s += kw;
-    }
-  return s;
-}
-
-// Insert the keywords after the opcode of a marked definition ("tail call": after "call").
-static void appendLineWithFlags(llvm::StringRef line, std::string &out) {
-  llvm::StringRef work = line.ltrim(" \t");
-  unsigned mask = 0, counter = 0;
-  size_t insertPos = 0;
-  bool matched = false;
-  if (work.consume_front("%__fmf.") && !work.consumeInteger(10, mask) &&
-      work.consume_front("_") && !work.consumeInteger(10, counter) &&
-      work.consume_front(" = ")) {
-    llvm::StringRef opcode = work.split(' ').first;
-    if (opcode == "tail") {
-      llvm::StringRef afterTail = work.drop_front(opcode.size()).ltrim(' ');
-      llvm::StringRef second = afterTail.split(' ').first;
-      if (second == "call") {
-        insertPos = (afterTail.data() + second.size()) - line.data();
-        matched = true;
-      }
-    } else {
-      insertPos = (work.data() + opcode.size()) - line.data();
-      matched = true;
-    }
-  }
-  if (!matched || mask == 0) {
-    out.append(line.data(), line.size());
-    return;
-  }
-  out.append(line.data(), insertPos);
-  out += fastmathKeywords(mask & 127u);
-  out.append(line.data() + insertPos, line.size() - insertPos);
-}
-
-// LLVM 7 prints a line-info emissionKind as blank, which libnvvm rejects, so
-// spell it out.
-static void spellOutEmissionKind(std::string &ir) {
+// LLVM 7 prints emission kind 3 (DebugDirectivesOnly) with an empty name, which
+// libnvvm cannot parse. Write the name in.
+static void nameEmissionKind(std::string &ir) {
   static constexpr llvm::StringLiteral kEmpty = "emissionKind: ,";
   static constexpr llvm::StringLiteral kFixed =
       "emissionKind: DebugDirectivesOnly,";
@@ -91,18 +42,37 @@ static void spellOutEmissionKind(std::string &ir) {
   }
 }
 
+// The LLVM 7 C API cannot set fast-math flags. tagFastmath names each flagged
+// instruction __fmf.<mask>_<n>, and this function adds the flag keywords after
+// the opcode on each of those lines.
 static std::string injectFastmathFlags(llvm::StringRef ir) {
+  // nnan=1, ninf=2, nsz=4, arcp=8, contract=16, afn=32, reassoc=64.
+  static constexpr const char *kFlags[] = {"nnan",     "ninf", "nsz",    "arcp",
+                                           "contract", "afn",  "reassoc"};
+  llvm::SmallVector<llvm::StringRef> lines;
+  ir.split(lines, '\n');
   std::string out;
-  out.reserve(ir.size() + 1024);
-  size_t start = 0;
-  while (start <= ir.size()) {
-    size_t eol = ir.find('\n', start);
-    bool last = (eol == llvm::StringRef::npos);
-    appendLineWithFlags(ir.slice(start, last ? ir.size() : eol), out);
-    if (last)
-      break;
-    out += '\n';
-    start = eol + 1;
+  out.reserve(ir.size());
+  for (size_t i = 0; i < lines.size(); ++i) {
+    llvm::StringRef line = lines[i];
+    if (i)
+      out += '\n';
+    llvm::StringRef rest = line.ltrim(" \t");
+    unsigned mask = 0, n = 0;
+    if (!rest.consume_front("%__fmf.") || rest.consumeInteger(10, mask) ||
+        !rest.consume_front("_") || rest.consumeInteger(10, n) ||
+        !rest.consume_front(" = ")) {
+      out.append(line.data(), line.size());
+      continue;
+    }
+    size_t opcodeEnd = rest.data() + rest.split(' ').first.size() - line.data();
+    out.append(line.data(), opcodeEnd);
+    for (size_t bit = 0; bit < std::size(kFlags); ++bit)
+      if (mask & (1u << bit)) {
+        out += ' ';
+        out += kFlags[bit];
+      }
+    out.append(line.data() + opcodeEnd, line.size() - opcodeEnd);
   }
   return out;
 }
@@ -135,10 +105,7 @@ llvm::Expected<std::string> llvm70::translateToNVVMIR(gpu::GPUModuleOp gpuMod,
   auto builderOrErr = translateToLLVM70Module(gpuMod, opts);
   if (!builderOrErr)
     return builderOrErr.takeError();
-  std::string ir = (*builderOrErr)->printModuleToString();
-  if ((*builderOrErr)->hasFastmathMarkers())
-    ir = injectFastmathFlags(ir);
-  return ir;
+  return injectFastmathFlags((*builderOrErr)->printModuleToString());
 }
 
 llvm::Expected<std::string> llvm70::translateToPTX(gpu::GPUModuleOp gpuMod,
@@ -161,10 +128,8 @@ llvm::Expected<std::string> llvm70::translateToPTX(gpu::GPUModuleOp gpuMod,
   const char *modData = nullptr;
   size_t modSize = 0;
   if (builder->requiresTextualSerialization()) {
-    moduleText = builder->printModuleToString();
-    if (builder->hasFastmathMarkers())
-      moduleText = injectFastmathFlags(moduleText);
-    spellOutEmissionKind(moduleText);
+    moduleText = injectFastmathFlags(builder->printModuleToString());
+    nameEmissionKind(moduleText);
     modData = moduleText.data();
     modSize = moduleText.size();
   } else {
@@ -184,7 +149,6 @@ llvm::Expected<std::string> llvm70::translateToPTX(gpu::GPUModuleOp gpuMod,
   for (const auto &libPath : opts.linkLibs) {
     std::ifstream file(libPath, std::ios::binary | std::ios::ate);
     if (!file.is_open()) {
-      // buf is only set on the bitcode path; free it before the error return.
       if (buf)
         builder->disposeMemoryBuffer(buf);
       return llvm::createStringError(llvm::inconvertibleErrorCode(),
@@ -1097,7 +1061,6 @@ llvm::Error MLIRToLLVM70::translateCallOp(Operation *op) {
   }
 
   LLVMValueRef result = b.buildCall(callee, args.data(), args.size(), "");
-  tagFastmath(op, result);
 
   if (callOp.getNumResults() > 0)
     mapValue(callOp->getResult(0), result);
@@ -1244,9 +1207,9 @@ llvm::Error MLIRToLLVM70::translateAddressOfOp(Operation *op) {
   return llvm::Error::success();
 }
 
-// Name FMF-carrying instructions %__fmf.<mask>_<n> for later keyword injection.
+// Name op's instruction for injectFastmathFlags when op has fast-math flags.
 void MLIRToLLVM70::tagFastmath(Operation *op, LLVMValueRef inst) {
-  if (!inst || !b.isInstruction(inst))
+  if (!inst)
     return;
   auto iface = dyn_cast<LLVM::FastmathFlagsInterface>(op);
   if (!iface)
@@ -1254,14 +1217,6 @@ void MLIRToLLVM70::tagFastmath(Operation *op, LLVMValueRef inst) {
   unsigned mask = static_cast<unsigned>(iface.getFastmathAttr().getValue());
   if (!mask)
     return;
-  // Fast-math flags are only valid on calls returning floating point.
-  if (isa<LLVM::CallOp>(op)) {
-    if (op->getNumResults() != 1)
-      return;
-    Type resTy = op->getResult(0).getType();
-    if (!(resTy.isF16() || resTy.isF32() || resTy.isF64() || isBF16(resTy)))
-      return;
-  }
   std::string name =
       ("__fmf." + llvm::Twine(mask) + "_" + llvm::Twine(fmfCounter++)).str();
   b.setFastmathMarkerName(inst, name.c_str());

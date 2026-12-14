@@ -12,6 +12,7 @@ from numba_cuda_mlir._mlir.passmanager import PassManager
 from numba_cuda_mlir._threading import _LockedCounter
 from numba_cuda_mlir._mlir.dialects import llvm
 from numba_cuda_mlir.tools import generate_mangled_name
+from numba_cuda_mlir.fastmath import apply_fastmath, nvvm_fastmath_options, rewrite_approx_tanh
 from numba_cuda_mlir._mlir import ir
 from numba_cuda_mlir.lowering_utilities import context
 from numba_cuda_mlir.optimization import run_pre_codegen_patterns
@@ -263,19 +264,11 @@ def _call_llvm70_capi(module, target_options, gen_lto=False, gen_llvmir=False) -
 
     capture_nvvm = bool(config.CUDA_DUMP_NVVM) and not gen_llvmir
 
-    # Module flags rendered as nvvmCompileProgram options.
-    module_flags = _nvvm_options(chip.replace("sm_", ""), target_options)
-    nvvm_extra_options = [
-        f"-{name.replace('_', '-')}={1 if enabled else 0}"
-        for name, enabled in (
-            ("ftz", module_flags.get("ftz")),
-            ("fma", module_flags.get("fma")),
-            ("prec_div", module_flags.get("prec_div")),
-            ("prec_sqrt", module_flags.get("prec_sqrt")),
-        )
-        if enabled is not None
-    ]
-    nvvm_options_arg = " ".join(nvvm_extra_options).encode() or None
+    # libnvvm options for the fast-math flags, such as -ftz=1.
+    nvvm_options = " ".join(
+        f"-{k.replace('_', '-')}={int(v)}"
+        for k, v in nvvm_fastmath_options(target_options.get("fastmath", False)).items()
+    )
 
     rc = lib.llvm70_translate_gpu_module_from_op(
         raw_op,
@@ -288,7 +281,7 @@ def _call_llvm70_capi(module, target_options, gen_lto=False, gen_llvmir=False) -
         1 if gen_llvmir else 0,
         opt_level,
         debug_level,
-        nvvm_options_arg,
+        nvvm_options.encode(),
         nvvm_ir_version[0],
         nvvm_ir_version[1],
         nvvm_ir_version[2],
@@ -396,8 +389,6 @@ def _prepare_llvm_ir(module, dump=False) -> bytes:
 
 def _nvvm_options(cc: str, target_options=None, **extra) -> dict:
     """Build libnvvm CompilationUnit options from arch + target options."""
-    from numba_cuda_mlir.fastmath import nvvm_fastmath_options
-
     opts = {"arch": f"compute_{cc}", **extra}
     if target_options is None:
         return opts
@@ -650,8 +641,6 @@ def get_lto_ptx(cres, linker=None, target_options=None) -> str:
             cc = get_gpu_compute_capability(tuple)
             arch = get_gpu_compute_capability(str)
 
-        from numba_cuda_mlir.fastmath import nvvm_fastmath_options
-
         module_flags = nvvm_fastmath_options(target_options.get("fastmath", False))
         linker = Linker(
             cc=cc,
@@ -705,10 +694,9 @@ def optimize(cres):
         module = cres.metadata["mlir_module"]
         fastmath = target_options.get("fastmath")
         if fastmath:
-            from numba_cuda_mlir.fastmath import apply_fastmath, rewrite_approx_tanh
-
             apply_fastmath(module, fastmath)
-            rewrite_approx_tanh(module, fastmath, chip=target_options.get("chip"))
+            # convert-math-to-nvvm drops the afn flag, so rewrite tanh first.
+            rewrite_approx_tanh(module, fastmath, target_options.get("chip"))
         # Materialize the pre-optimization string before passes mutate the module,
         # so that inspect_mlir() and other consumers can still access it.
         from numba_cuda_mlir.mlir_lowering import get_mlir_module_str

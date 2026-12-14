@@ -8,6 +8,7 @@ from typing import Callable
 
 from numba_cuda_mlir.ast_transforms.common import get_function_context
 from numba_cuda_mlir.ast_transforms.pipeline import ASTTransformPass, TransformContext
+from numba_cuda_mlir.numba_cuda.core.options import FastMathOptions
 
 
 class ConstevalError(Exception):
@@ -156,13 +157,9 @@ class ConstevalTransformer(ast.NodeTransformer):
 
         value = self._eval_expr(node.args[0])
         self.modified = True
-
-        from numba_cuda_mlir.numba_cuda.core.options import FastMathOptions
-
-        # FastMathOptions materializes as its flag tuple: truthy when any flag is set.
+        # Give consteval code the fast-math flags as a sorted tuple, empty when fastmath is off.
         if isinstance(value, FastMathOptions):
             value = tuple(sorted(value.flags))
-
         return ast.copy_location(self._value_expr(value), node)
 
     def _value_expr(self, value) -> ast.expr:

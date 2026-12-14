@@ -2177,21 +2177,18 @@ Function = CudaPythonFunction
 
 
 class _NumericBoolLinkerOptions(LinkerOptions):
-    # WAR: cuda-core (<= 1.1.1) renders -ftz=true, which nvJitLink's NVVM stage rejects; it requires -ftz=1 / -ftz=0.
+    """Linker options that write -ftz, -prec-div, -prec-sqrt and -fma as 1 or 0 for nvJitLink."""
+
     def _prepare_nvjitlink_options(self, *args, **kwargs):
-        rendered = super()._prepare_nvjitlink_options(*args, **kwargs)
-        as_bytes = bool(rendered) and isinstance(rendered[0], bytes)
-        flag_opts = ("-ftz", "-prec-div", "-prec-sqrt", "-fma")
-        prefixes = tuple(k.encode() for k in flag_opts) if as_bytes else flag_opts
-        true_pair, false_pair = (
-            ((b"=true", b"=1"), (b"=false", b"=0"))
-            if as_bytes
-            else (("=true", "=1"), ("=false", "=0"))
-        )
-        return [
-            o.replace(*true_pair).replace(*false_pair) if o.startswith(prefixes) else o
-            for o in rendered
-        ]
+        options = []
+        for option in super()._prepare_nvjitlink_options(*args, **kwargs):
+            is_bytes = isinstance(option, bytes)
+            text = option.decode() if is_bytes else option
+            name, _, value = text.partition("=")
+            if name in ("-ftz", "-prec-div", "-prec-sqrt", "-fma"):
+                text = f"{name}={int(value == 'true')}"
+            options.append(text.encode() if is_bytes else text)
+        return options
 
 
 class _Linker:

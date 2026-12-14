@@ -14,12 +14,11 @@ applications, performance speedups may be possible.
 
 The CUDA target implements :ref:`fast-math` behavior with two differences.
 
-* First, ``fastmath=True`` enables every flag except ``nnan`` and ``ninf``, and
-  there is an extra ``ftz`` flag.
+* First, ``fastmath=True`` enables every flag below except ``nnan`` and ``ninf``.
 
 * Secondly, with ``afn`` set, calls to a subset of math module functions on
-  ``float32`` operands will be implemented using fast approximate
-  implementations from the libdevice library.
+  ``float32`` operands use fast approximate implementations from the libdevice
+  library.
 
   - :func:`math.cos`: Implemented using `__nv_fast_cosf <https://docs.nvidia.com/cuda/libdevice-users-guide/__nv_fast_cosf.html>`_.
   - :func:`math.sin`: Implemented using `__nv_fast_sinf <https://docs.nvidia.com/cuda/libdevice-users-guide/__nv_fast_sinf.html>`_.
@@ -32,7 +31,8 @@ The CUDA target implements :ref:`fast-math` behavior with two differences.
 
 The available flags are:
 
-- ``ftz``: flushing of denormals to zero.
+- ``ftz``: flushing of denormals to zero. This flag is not an LLVM fast-math
+  flag.
 - ``afn``: use of a fast approximation to the square root function, of
   ``tanh.approx.f32`` for ``float32`` :func:`math.tanh` on sm_75 and later, and
   of the libdevice functions above.
@@ -41,8 +41,7 @@ The available flags are:
   multiply-add operations.
 - ``nnan``, ``ninf``, ``nsz`` and ``reassoc``: the LLVM fast-math flags of the
   same names on floating-point operations.
-- ``fast``: every flag above except ``nnan`` and ``ninf``; the same as
-  ``fastmath=True``.
+- ``fast``: the same as ``fastmath=True``.
 
 ``fastmath`` accepts ``True``, ``False``, a set of flag names such as
 ``fastmath={"arcp", "contract"}``, or a dict of flag names to booleans such as

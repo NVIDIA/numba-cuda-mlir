@@ -70,10 +70,8 @@ public:
   LLVMValueRef getParam(LLVMValueRef fn, unsigned idx);
   unsigned countParams(LLVMValueRef fn);
   void setValueName(LLVMValueRef val, const char *name);
-  /// Name an instruction that needs fast-math flags. The LLVM 7 C API cannot
-  /// set them, so the caller injects them into the printed text by this name.
+  /// Name an instruction whose fast-math flags injectFastmathFlags adds.
   void setFastmathMarkerName(LLVMValueRef inst, const char *name);
-  bool isInstruction(LLVMValueRef val);
 
   // --- Basic blocks ---
   LLVMBasicBlockRef appendBB(LLVMValueRef fn, const char *name);
@@ -283,8 +281,6 @@ public:
   bool requiresTextualSerialization() const {
     return usedDIVariantPart || usedFastmathMarker;
   }
-  /// Return true once setFastmathMarkerName has named an instruction.
-  bool hasFastmathMarkers() const { return usedFastmathMarker; }
   /// DW_TAG_variant_part: a composite whose elements are the alternatives, and
   /// whose discriminator names the member that says which one is live.
   ///
@@ -401,7 +397,6 @@ private:
   LLVM_FN(LLVMValueRef, fnGetParam, LLVMValueRef, unsigned)
   LLVM_FN(unsigned, fnCountParams, LLVMValueRef)
   LLVM_FN(void, fnSetValueName2, LLVMValueRef, const char *, size_t)
-  LLVM_FN(LLVMValueRef, fnIsAInstruction, LLVMValueRef)
 
   // Basic blocks
   LLVM_FN(LLVMBasicBlockRef, fnAppendBB, LLVMContextRef, LLVMValueRef,

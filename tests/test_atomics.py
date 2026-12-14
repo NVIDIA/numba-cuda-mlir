@@ -422,6 +422,16 @@ def atomic_dec_global_2(ary, op2):
     atomic_binary_2dim_global(ary, op2, cuda.atomic.dec, atomic_cast_none, False)
 
 
+def atomic_inc_elementwise_limit(ary, limits):
+    tid = cuda.threadIdx.x
+    cuda.atomic.inc(ary, tid, limits[tid])
+
+
+def atomic_dec_elementwise_limit(ary, limits):
+    tid = cuda.threadIdx.x
+    cuda.atomic.dec(ary, tid, limits[tid])
+
+
 def atomic_exch(ary, idx, op2):
     atomic_binary_1dim_shared2(ary, idx, op2, uint32, 32, cuda.atomic.exch, atomic_cast_none)
 
@@ -1755,6 +1765,68 @@ def test_atomic_cas_operand_signedness(operation, array_dtype, old_dtype, value_
     expected[0] = np.asarray(value).astype(array_dtype)
     np.testing.assert_array_equal(arr.ravel(), expected)
     np.testing.assert_array_equal(returned.ravel(), initial)
+
+
+def sign_boundary_values(dtype):
+    """
+    A small value and one with its top bit set, both viewed as `dtype`.
+
+    The second reads as a large positive number when the element type is
+    unsigned and as a negative one when it is signed, so the two differ in
+    ordering but not in bit pattern. Only the array's Numba dtype decides
+    which ordering is correct; the MLIR element type is signless.
+    """
+    width = np.dtype(dtype).itemsize * 8
+    raw = np.array([1, 2 ** (width - 1) + 5], dtype=f"uint{width}")
+    return raw.view(dtype)
+
+
+EXTREME_ONEINDEX_KERNELS = {
+    "max": atomic_max_double_oneindex,
+    "min": atomic_min_double_oneindex,
+    "nanmax": atomic_nanmax_double_oneindex,
+    "nanmin": atomic_nanmin_double_oneindex,
+}
+
+
+@pytest.mark.parametrize("operation", ["max", "min", "nanmax", "nanmin"])
+@pytest.mark.parametrize("dtype", [np.int32, np.uint32, np.int64, np.uint64])
+def test_atomic_extreme_sign_boundary(operation, dtype):
+    vals = sign_boundary_values(dtype)
+    taking_max = operation in ("max", "nanmax")
+    # Start from the identity so the result is the extreme of vals alone.
+    initial = np.iinfo(dtype).min if taking_max else np.iinfo(dtype).max
+    res = np.array([initial], dtype=dtype)
+
+    cuda_func = cuda.jit(EXTREME_ONEINDEX_KERNELS[operation])
+    cuda_func[1, vals.size](res, vals)
+
+    gold = np.max(vals) if taking_max else np.min(vals)
+    np.testing.assert_equal(res, gold)
+
+
+@pytest.mark.parametrize("operation", ["inc", "dec"])
+@pytest.mark.parametrize("dtype", [np.uint32, np.uint64])
+def test_atomic_inc_dec_sign_boundary(operation, dtype):
+    # cuda.atomic.inc and dec are typed over unsigned integers only, so there
+    # is no signed ordering to preserve here.
+    small, top_bit = sign_boundary_values(dtype)
+    # Place one operand on each side of the boundary in each position. A signed
+    # comparison agrees with an unsigned one whenever both operands share a
+    # side, so a pair drawn from one side holds either way.
+    ary = np.array([top_bit, small], dtype=dtype)
+    limits = np.array([small, top_bit], dtype=dtype)
+    orig = ary.copy()
+
+    func = atomic_inc_elementwise_limit if operation == "inc" else atomic_dec_elementwise_limit
+    cuda_func = cuda.jit(func)
+    cuda_func[1, ary.size](ary, limits)
+
+    if operation == "inc":
+        gold = np.where(orig >= limits, 0, orig + 1)
+    else:
+        gold = np.where((orig == 0) | (orig > limits), limits, orig - 1)
+    np.testing.assert_equal(ary, gold)
 
 
 if __name__ == "__main__":

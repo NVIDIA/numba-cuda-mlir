@@ -294,6 +294,25 @@ jobs:
       extra-cuda-components: "cuda_gdb,cuda_nvdisasm"
       matrix_filter: 'map(select(.PY_VER == "3.12" and .CUDA_VER == "13.5.0" and .LOCAL_CTK == "1" and .GPU == "l4")) | .[0:1]'
 
+  test-cuda-gdb-linux-64-blackwell:
+    name: cuda-gdb Test linux-64 (Blackwell)
+    if: ${{ github.repository_owner == 'nvidia' && !fromJSON(needs.should-skip.outputs.doc-only) }}
+    permissions:
+      contents: read
+    needs:
+      - should-skip
+      - build-linux-64
+    uses: ./.github/workflows/test-wheel-linux.yml
+    with:
+      build-type: pull-request
+      host-platform: linux-64
+      test-script: run-cuda-gdb-tests
+      extra-cuda-components: "cuda_gdb,cuda_nvdisasm"
+      # Debug info differs between the LLVM 7 and modern LLVM paths, and the
+      # architecture decides which one runs. The l4 job above only covers the
+      # LLVM 7 side.
+      matrix_filter: 'map(select(.PY_VER == "3.13" and .CUDA_VER == "13.5.0" and .LOCAL_CTK == "1" and .GPU == "rtxpro6000")) | .[0:1]'
+
   test-cuda-gdb-linux-aarch64:
     name: cuda-gdb Test linux-aarch64
     if: ${{ github.repository_owner == 'nvidia' && !fromJSON(needs.should-skip.outputs.doc-only) }}

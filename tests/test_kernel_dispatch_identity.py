@@ -7,6 +7,7 @@ import pytest
 from numba_cuda_mlir import cuda, models, types
 from numba_cuda_mlir.extending import overload, refresh_registries, typing_registry
 from numba_cuda_mlir.models import register_model
+from numba_cuda_mlir.numba_cuda.core.errors import NumbaPerformanceWarning
 from numba_cuda_mlir.numba_cuda.extending import typeof_impl
 
 
@@ -38,8 +39,15 @@ def test_exact_argument_types(values, reverse, tuple_arg, launch_config):
     launch = kernel[1, 1]
     if reverse:
         values = values[::-1]
-    for value in values + values[::-1]:
-        launch(out, (value,) if tuple_arg else value)
+    for i, value in enumerate(values + values[::-1]):
+        if launch_config and i == 0:
+            with pytest.warns(
+                NumbaPerformanceWarning,
+                match="Persistent disk cache is disabled for launch-config-specialized compiles",
+            ):
+                launch(out, (value,) if tuple_arg else value)
+        else:
+            launch(out, (value,) if tuple_arg else value)
         assert out.copy_to_host()[0] == value
 
 

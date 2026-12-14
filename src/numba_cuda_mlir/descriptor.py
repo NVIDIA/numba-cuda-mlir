@@ -915,7 +915,15 @@ class _ArgMarshaller:
         flat_args = []
         for arg in coerced_args:
             _flatten_arg(arg, flat_args)
-        result = self._launch(coerced_types, flat_args, coerced_args)
+        try:
+            result = self._launch(coerced_types, flat_args, coerced_args)
+        except BaseException:
+            # A launch that raised produced no results worth copying, and the
+            # staged closures hold this call's host arrays. Leaving them queued
+            # would copy this call's device buffers into them on whichever
+            # launch happens to succeed next.
+            callbacks.clear()
+            raise
 
         for callback in callbacks:
             callback()

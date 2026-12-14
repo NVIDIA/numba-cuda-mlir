@@ -225,7 +225,7 @@ class MLIRLower(object):
         self._debug_forced_alloca: set[str] = set()
         self._poly_dbg_alloca: dict[str, ir.Value] = {}
         self._dbg_decl_slots: dict[str, tuple[ir.Value, ir.Type]] = {}
-        # Variable name -> unroll options set by cuda.unroll / cuda.nounroll.
+        # Variable name -> unroll options set by the loop unroll hints.
         self._unroll_hints: dict[str, str] = {}
         # Loop header block offset -> loop_annotation for its back edges.
         self._loop_unroll_headers: dict[int, ir.Attribute] = {}

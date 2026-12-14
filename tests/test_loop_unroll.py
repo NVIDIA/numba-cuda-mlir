@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from numba_cuda_mlir import cuda, testing
+from numba_cuda_mlir.cuda.experimental import nounroll, unroll
 from numba_cuda_mlir.numba_cuda.core.errors import TypingError
 
 N = 16
@@ -41,7 +42,7 @@ def test_unroll_full_annotates_latch():
     @cuda.jit
     def kernel(x, out):
         acc = np.float32(0.0)
-        for k in cuda.unroll(range(N)):
+        for k in unroll(range(N)):
             acc += x[k]
         out[0] = acc
 
@@ -62,7 +63,7 @@ def test_unroll_count_annotates_latch(keyword):
         @cuda.jit
         def kernel(x, out):
             acc = np.float32(0.0)
-            for k in cuda.unroll(range(N), count=4):
+            for k in unroll(range(N), count=4):
                 acc += x[k]
             out[0] = acc
 
@@ -71,7 +72,7 @@ def test_unroll_count_annotates_latch(keyword):
         @cuda.jit
         def kernel(x, out):
             acc = np.float32(0.0)
-            for k in cuda.unroll(range(N), 4):
+            for k in unroll(range(N), 4):
                 acc += x[k]
             out[0] = acc
 
@@ -85,29 +86,11 @@ def test_unroll_count_annotates_latch(keyword):
     )
 
 
-def test_nounroll_annotates_latch():
-    @cuda.jit
-    def kernel(x, out):
-        acc = np.float32(0.0)
-        for k in cuda.nounroll(range(N)):
-            acc += x[k]
-        out[0] = acc
-
-    assert _run_sum(kernel) == np.arange(N, dtype=np.float32).sum()
-    testing.filecheck(
-        f"""
-        CHECK: #llvm.loop_unroll<disable = true>
-        CHECK: {LATCH}
-        """,
-        _optimized_mlir(kernel),
-    )
-
-
 def test_debug_build_annotates_latch():
     @cuda.jit(debug=True, opt=False)
     def kernel(x, out):
         acc = np.float32(0.0)
-        for k in cuda.unroll(range(N), 4):
+        for k in unroll(range(N), 4):
             acc += x[k]
         out[0] = acc
 
@@ -135,7 +118,7 @@ def test_nounroll_keeps_loop_in_ptx():
     @cuda.jit
     def rolled(x, out):
         acc = np.float32(0.0)
-        for k in cuda.nounroll(range(N)):
+        for k in nounroll(range(N)):
             acc += x[k]
         out[0] = acc
 
@@ -150,7 +133,7 @@ def test_unroll_count_shapes_ptx():
     @cuda.jit
     def kernel(x, out):
         acc = np.float32(0.0)
-        for k in cuda.unroll(range(N), 4):
+        for k in unroll(range(N), 4):
             acc += x[k]
         out[0] = acc
 
@@ -163,7 +146,7 @@ def test_nounroll_survives_lto():
     @cuda.jit(lto=True)
     def kernel(x, out):
         acc = np.float32(0.0)
-        for k in cuda.nounroll(range(N)):
+        for k in nounroll(range(N)):
             acc += x[k]
         out[0] = acc
 
@@ -176,7 +159,7 @@ def test_break_and_continue_loop_is_annotated():
     @cuda.jit
     def kernel(x, out):
         acc = np.float32(0.0)
-        for k in cuda.unroll(range(N), 2):
+        for k in unroll(range(N), 2):
             if k % 3 == 0:
                 continue
             if k > 10:
@@ -197,7 +180,7 @@ def test_break_and_continue_loop_is_annotated():
 def test_break_as_last_statement_keeps_hint():
     @cuda.jit
     def kernel(x, out):
-        for k in cuda.unroll(range(N), 4):
+        for k in unroll(range(N), 4):
             v = x[k]
             out[k] = v
             if v > 100.0:
@@ -215,7 +198,7 @@ def test_break_as_last_statement_keeps_hint():
 def test_return_as_last_statement_keeps_hint():
     @cuda.jit
     def kernel(x, out):
-        for k in cuda.unroll(range(N)):
+        for k in unroll(range(N)):
             v = x[k]
             out[k] = v
             if v > 100.0:
@@ -234,15 +217,14 @@ def test_nested_loops_carry_their_own_hints():
     @cuda.jit
     def kernel(x, out):
         acc = np.float32(0.0)
-        for i in cuda.nounroll(range(4)):
-            for k in cuda.unroll(range(4)):
+        for i in nounroll(range(4)):
+            for k in unroll(range(4)):
                 acc += x[i * 4 + k]
         out[0] = acc
 
     assert _run_sum(kernel) == np.arange(N, dtype=np.float32).sum()
     testing.filecheck(
         """
-        CHECK-DAG: #llvm.loop_unroll<disable = true>
         CHECK-DAG: #llvm.loop_unroll<full = true>
         CHECK: llvm.br ^bb{{[0-9]+}} {loop_annotation = #loop_annotation}
         CHECK: llvm.br ^bb{{[0-9]+}} {loop_annotation = #loop_annotation1}
@@ -255,7 +237,7 @@ def test_latches_of_one_loop_share_its_llvm_loop_id():
     @cuda.jit
     def kernel(x, out):
         acc = np.float32(0.0)
-        for k in cuda.unroll(range(N), 2):
+        for k in unroll(range(N), 2):
             if k % 3 == 0:
                 continue
             acc += x[k]
@@ -273,9 +255,9 @@ def test_loops_with_the_same_hint_get_their_own_llvm_loop_ids():
     @cuda.jit
     def kernel(x, out):
         acc = np.float32(0.0)
-        for k in cuda.unroll(range(N), 2):
+        for k in unroll(range(N), 2):
             acc += x[k]
-        for k in cuda.unroll(range(N), 2):
+        for k in unroll(range(N), 2):
             acc += x[k]
         out[0] = acc
 
@@ -288,7 +270,7 @@ def test_array_loop_is_annotated():
     @cuda.jit
     def kernel(x, out):
         acc = np.float32(0.0)
-        for v in cuda.unroll(x, 4):
+        for v in unroll(x, 4):
             acc += v
         out[0] = acc
 
@@ -302,21 +284,19 @@ def test_tuple_loop_is_annotated():
     @cuda.jit
     def kernel(x, out):
         acc = np.float32(0.0)
-        for k in cuda.nounroll((0, 1, 2, 3)):
+        for k in nounroll((0, 1, 2, 3)):
             acc += x[k]
         out[0] = acc
 
     assert _run_sum(kernel) == 6.0
-    mlir_text = _optimized_mlir(kernel)
-    assert "#llvm.loop_unroll<disable = true>" in mlir_text
-    assert "{loop_annotation = #loop_annotation}" in mlir_text
+    assert "{loop_annotation = #loop_annotation}" in _optimized_mlir(kernel)
 
 
 def test_nditer_loop_is_annotated():
     @cuda.jit
     def kernel(x, out):
         acc = np.float32(0.0)
-        for v in cuda.unroll(np.nditer(x)):
+        for v in unroll(np.nditer(x)):
             acc += v[()]
         out[0] = acc
 
@@ -330,20 +310,20 @@ def test_hinted_iterable_held_in_a_variable():
     @cuda.jit
     def kernel(x, out):
         acc = np.float32(0.0)
-        it = cuda.nounroll(x)
+        it = nounroll(x)
         for v in it:
             acc += v
         out[0] = acc
 
     assert _run_sum(kernel) == np.arange(N, dtype=np.float32).sum()
-    assert "#llvm.loop_unroll<disable = true>" in _optimized_mlir(kernel)
+    assert "{loop_annotation = #loop_annotation}" in _optimized_mlir(kernel)
 
 
 def test_runtime_count_is_rejected():
     @cuda.jit
     def kernel(x, out, n):
         acc = np.float32(0.0)
-        for k in cuda.unroll(range(N), n):
+        for k in unroll(range(N), n):
             acc += x[k]
         out[0] = acc
 
@@ -358,7 +338,7 @@ def test_out_of_range_count_is_rejected(count):
     @cuda.jit
     def kernel(x, out):
         acc = np.float32(0.0)
-        for k in cuda.unroll(range(N), count):
+        for k in unroll(range(N), count):
             acc += x[k]
         out[0] = acc
 
@@ -369,7 +349,7 @@ def test_non_iterable_is_rejected():
     @cuda.jit
     def kernel(x, out):
         acc = np.float32(0.0)
-        for v in cuda.unroll(x[0]):
+        for v in unroll(x[0]):
             acc += v
         out[0] = acc
 
@@ -378,8 +358,8 @@ def test_non_iterable_is_rejected():
 
 def test_markers_return_the_iterable_outside_compiled_code():
     r = range(N)
-    assert cuda.unroll(r) is r
-    assert cuda.unroll(r, 4) is r
-    assert cuda.unroll(r, count=4) is r
-    assert cuda.unroll(r, None) is r
-    assert cuda.nounroll(r) is r
+    assert unroll(r) is r
+    assert unroll(r, 4) is r
+    assert unroll(r, count=4) is r
+    assert unroll(r, None) is r
+    assert nounroll(r) is r

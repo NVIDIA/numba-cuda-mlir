@@ -884,8 +884,6 @@ LLVMValueRef MLIRToLLVM70::loopMetadataFor(LLVM::LoopAnnotationAttr attr) {
   };
   auto isTrue = [](BoolAttr flag) { return flag && flag.getValue(); };
   if (LLVM::LoopUnrollAttr unroll = attr.getUnroll()) {
-    if (isTrue(unroll.getDisable()))
-      addFlag("llvm.loop.unroll.disable");
     if (IntegerAttr count = unroll.getCount()) {
       LLVMValueRef ops[2] = {
           mdString("llvm.loop.unroll.count"),

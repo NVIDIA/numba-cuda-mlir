@@ -1069,9 +1069,9 @@ UNROLL_COUNT_MAX = 2**31 - 1
 
 
 class UnrollTemplate(AbstractTemplate):
-    from numba_cuda_mlir import cuda
+    from numba_cuda_mlir.cuda import experimental
 
-    key = cuda.unroll
+    key = experimental.unroll
 
     def generic(self, args, kws):
         from numba_cuda_mlir.numba_cuda.core.errors import TypingError
@@ -1095,9 +1095,9 @@ class UnrollTemplate(AbstractTemplate):
 
 
 class NounrollTemplate(AbstractTemplate):
-    from numba_cuda_mlir import cuda
+    from numba_cuda_mlir.cuda import experimental
 
-    key = cuda.nounroll
+    key = experimental.nounroll
 
     def generic(self, args, kws):
         if kws or len(args) != 1:
@@ -1106,10 +1106,10 @@ class NounrollTemplate(AbstractTemplate):
 
 
 def register_loop_unroll_intrinsics():
-    from numba_cuda_mlir import cuda
+    from numba_cuda_mlir.cuda import experimental
 
-    registry.register_global(cuda.unroll)(UnrollTemplate)
-    registry.register_global(cuda.nounroll)(NounrollTemplate)
+    registry.register_global(experimental.unroll)(UnrollTemplate)
+    registry.register_global(experimental.nounroll)(NounrollTemplate)
 
 
 register_loop_unroll_intrinsics()

@@ -1691,28 +1691,26 @@ def register_cache_hint_lowerings():
 register_cache_hint_lowerings()
 
 
-def _hint_iterable(builder, target, iterable, unroll):
+def _hint_iterable(builder, target, iterable, count):
     builder.store_var(target, builder.load_var(iterable))
-    builder._unroll_hints[target.name] = unroll
+    builder._unroll_hints[target.name] = "full = true" if count is None else f"count = {count}"
 
 
 def register_loop_unroll_lowerings():
     """Register lowerings for the loop unroll hints."""
+    from numba_cuda_mlir.cuda import experimental
 
-    @lower(cuda.unroll, types.Any)
-    @lower(cuda.unroll, types.Any, types.Any)
+    @lower(experimental.unroll, types.Any)
+    @lower(experimental.unroll, types.Any, types.Any)
     def unroll(builder, target, args, kwargs):
         count = args[1] if len(args) == 2 else dict(kwargs).get("count")
         count_type = types.none if count is None else builder.get_numba_type(count.name)
-        if isinstance(count_type, types.NoneType):
-            unroll = "full = true"
-        else:
-            unroll = f"count = {count_type.literal_value}"
-        _hint_iterable(builder, target, args[0], unroll)
+        count = None if isinstance(count_type, types.NoneType) else count_type.literal_value
+        _hint_iterable(builder, target, args[0], count)
 
-    @lower(cuda.nounroll, types.Any)
+    @lower(experimental.nounroll, types.Any)
     def nounroll(builder, target, args, kwargs):
-        _hint_iterable(builder, target, args[0], "disable = true")
+        _hint_iterable(builder, target, args[0], 1)
 
 
 register_loop_unroll_lowerings()

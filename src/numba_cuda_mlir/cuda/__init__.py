@@ -155,15 +155,4 @@ def stwt(array, i, value):
     pass
 
 
-# Loop unroll hints
-def unroll(iterable, count=None):
-    """Iterate `iterable` with an `llvm.loop.unroll.full` hint, or `.count` when given."""
-    return iterable
-
-
-def nounroll(iterable):
-    """Iterate `iterable` with an `llvm.loop.unroll.disable` hint."""
-    return iterable
-
-
 __all__ = [name for name in globals() if not name.startswith("_")] + ["random"]

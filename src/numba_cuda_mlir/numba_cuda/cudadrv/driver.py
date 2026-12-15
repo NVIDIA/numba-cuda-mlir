@@ -2184,9 +2184,9 @@ class _NumericBoolLinkerOptions(LinkerOptions):
         for option in super()._prepare_nvjitlink_options(*args, **kwargs):
             is_bytes = isinstance(option, bytes)
             text = option.decode() if is_bytes else option
-            name, _, value = text.partition("=")
+            name = text.partition("=")[0]
             if name in ("-ftz", "-prec-div", "-prec-sqrt", "-fma"):
-                text = f"{name}={int(value == 'true')}"
+                text = text.replace("=true", "=1").replace("=false", "=0")
             options.append(text.encode() if is_bytes else text)
         return options
 

@@ -401,7 +401,11 @@ class BaseContext:
         if ty is not None:
             return ty
 
-        raise typeof_exc
+        try:
+            raise typeof_exc
+        finally:
+            # Delete the exception so that Python can free this frame at once.
+            del typeof_exc
 
     def resolve_value_type_prefer_literal(self, value):
         """Resolve value type and prefer Literal types whenever possible."""

@@ -1297,7 +1297,9 @@ def cuda_atomic_cg(oper, builder, target, mr, indices, value, signed):
     binop = atomic_binop_for_operator(oper, value_type, signed)
     value = convert(value, value_type)
     if oper == cuda.atomic.sub:
-        value = 0 - value
+        # Add -value. Floats flip their sign bit: 0.0 - value would give +0.0 for
+        # value = 0.0, so -0.0 - 0.0 would store +0.0 instead of -0.0.
+        value = arith.negf(value) if isinstance(value_type, ir.FloatType) else 0 - value
     indices = list(map(index_of, indices))
     ptr = memref_to_llvm_ptr(mr, indices)
     result = llvm.atomicrmw(binop, ptr, value, llvm.AtomicOrdering.monotonic)
@@ -1534,7 +1536,7 @@ def _lower_fp16_intrinsics():
         (fp16.hsub, operator.sub, 2),
         (fp16.hmul, operator.mul, 2),
         (fp16.hdiv, operator.truediv, 2),
-        (fp16.hneg, lambda x: 0 - x, 1),
+        (fp16.hneg, arith.negf, 1),
         (fp16.habs, math.absf, 1),
         (fp16.hmax, arith.maxnumf, 2),
         (fp16.hmin, arith.minnumf, 2),

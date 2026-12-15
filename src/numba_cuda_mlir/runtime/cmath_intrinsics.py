@@ -136,11 +136,13 @@ def _csqrt(x, y, fty):
 def _asinh_finite(x, y, fty):
     """``asinh(x + iy)`` for operands that are neither infinite nor NaN.
 
-    CPython's ``c_asinh``. The large branch halves both operands before taking
-    the modulus, which keeps ``log`` in range up to ``max_finite``; the small
-    branch goes through two square roots rather than ``log(a + sqrt(a*a - 1))``,
-    which loses the whole imaginary part to cancellation once ``a`` rounds
-    to 1.
+    CPython's ``c_asinh``, plus a near-origin short-circuit. The large branch
+    halves both operands before taking the modulus, which keeps ``log`` in
+    range up to ``max_finite``; the tiny branch returns ``(x, y)`` where
+    ``|asinh(z) - z| ~ |z|^3 / 6`` is below half an ULP so subnormal inputs do
+    not flush to zero inside the two-root intermediates; the middle branch goes
+    through two square roots rather than ``log(a + sqrt(a*a - 1))``, which
+    loses the whole imaginary part to cancellation once ``a`` rounds to 1.
     """
     ln2_times_2 = arith.constant(1.3862943611198906, fty)
     half = arith.constant(0.5, fty)
@@ -149,11 +151,14 @@ def _asinh_finite(x, y, fty):
     # A quarter of the largest finite value for fty, above which the squared
     # intermediates of the small branch would overflow.
     large = arith.constant(max_finite / 4.0, fty)
+    # Below tiny, |z|^2 / 2 is well under half an ULP in both components:
+    # 2^-27 < 2^-24 for f32, and 2^-57 < 2^-53 for f64.
+    tiny = arith.constant(float(2**-13 if fty == T.f32() else 2**-28), fty)
 
-    is_large = arith.ori(
-        arith.cmpf(arith.CmpFPredicate.OGT, math_dialect.absf(x), large),
-        arith.cmpf(arith.CmpFPredicate.OGT, math_dialect.absf(y), large),
-    )
+    abs_x = math_dialect.absf(x)
+    abs_y = math_dialect.absf(y)
+    max_xy = arith.maximumf(abs_x, abs_y)
+    is_large = arith.cmpf(arith.CmpFPredicate.OGT, max_xy, large)
 
     with if_(is_large, results=[fty, fty]) as result:
         magnitude = arith.addf(
@@ -162,18 +167,23 @@ def _asinh_finite(x, y, fty):
         )
         scf.yield_(
             math_dialect.copysign(magnitude, x),
-            math_dialect.atan2(y, math_dialect.absf(x)),
+            math_dialect.atan2(y, abs_x),
         )
     with else_(result):
-        s_real, s_imag = _csqrt(arith.addf(one, y), arith.negf(x), fty)
-        t_real, t_imag = _csqrt(arith.subf(one, y), x, fty)
-        real_res = math_dialect.asinh(
-            arith.subf(arith.mulf(s_real, t_imag), arith.mulf(t_real, s_imag))
-        )
-        imag_res = math_dialect.atan2(
-            y, arith.subf(arith.mulf(s_real, t_real), arith.mulf(s_imag, t_imag))
-        )
-        scf.yield_(real_res, imag_res)
+        is_tiny = arith.cmpf(arith.CmpFPredicate.OLE, max_xy, tiny)
+        with if_(is_tiny, results=[fty, fty]) as result_small:
+            scf.yield_(x, y)
+        with else_(result_small):
+            s_real, s_imag = _csqrt(arith.addf(one, y), arith.negf(x), fty)
+            t_real, t_imag = _csqrt(arith.subf(one, y), x, fty)
+            real_res = math_dialect.asinh(
+                arith.subf(arith.mulf(s_real, t_imag), arith.mulf(t_real, s_imag))
+            )
+            imag_res = math_dialect.atan2(
+                y, arith.subf(arith.mulf(s_real, t_real), arith.mulf(s_imag, t_imag))
+            )
+            scf.yield_(real_res, imag_res)
+        scf.yield_(result_small.results)
     return result.results[0], result.results[1]
 
 

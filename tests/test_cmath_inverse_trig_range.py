@@ -178,6 +178,11 @@ def test_inverse_trig_preserves_subnormal_branch_point(run_unary, func, z):
 
 
 COMPLEX64_INVERSE_TRIG_CASES = [
+    pytest.param(complex(_FLOAT32_SUBNORMAL, 0.0), id="subnormal-real"),
+    pytest.param(complex(0.0, _FLOAT32_SUBNORMAL), id="subnormal-imag"),
+    pytest.param(complex(_FLOAT32_SUBNORMAL, _FLOAT32_SUBNORMAL), id="subnormal-both"),
+    pytest.param(complex(_FLOAT32_SUBNORMAL, 2.0**-25), id="subnormal-real-tiny-imag"),
+    pytest.param(complex(2.0**-25, _FLOAT32_SUBNORMAL), id="tiny-real-subnormal-imag"),
     pytest.param(complex(0.0, 1e-20), id="tiny-imaginary"),
     pytest.param(complex(0.0, 0.5), id="moderate-control"),
     pytest.param(complex(0.0, 1e30), id="large-imaginary"),
@@ -186,10 +191,25 @@ COMPLEX64_INVERSE_TRIG_CASES = [
 ]
 
 
+# For subnormal float64 inputs near the origin, asinh(z) and asin(z) equal z
+# to full precision (CPython's two-root formula flushes u/2 to 0 here).
+@pytest.mark.parametrize("func", [cmath.asinh, cmath.asin], ids=["asinh", "asin"])
+@pytest.mark.parametrize(
+    "z",
+    [
+        pytest.param(complex(math.ulp(0.0), 0.0), id="subnormal-real"),
+        pytest.param(complex(0.0, math.ulp(0.0)), id="subnormal-imag"),
+        pytest.param(complex(math.ulp(0.0), math.ulp(0.0)), id="subnormal-both"),
+    ],
+)
+def test_inverse_trig_preserves_subnormal_near_origin(run_unary, func, z):
+    assert_complex_close(run_unary(func, z), z, f"{func.__name__}({z})")
+
+
 @pytest.mark.parametrize("z", COMPLEX64_INVERSE_TRIG_CASES)
 def test_asin_complex64_spans_the_representable_range(run_unary, z):
     got = run_unary(cmath.asin, z, dtype=np.complex64)
-    expected = cmath.asin(complex(np.complex64(z)))
+    expected = complex(np.complex64(cmath.asin(complex(np.complex64(z)))))
     assert_complex_close(got, expected, f"complex64 asin({z})", rtol=1e-4)
 
 
@@ -202,5 +222,5 @@ def test_asin_complex64_spans_the_representable_range(run_unary, z):
 )
 def test_asinh_complex64_spans_the_representable_range(run_unary, z):
     got = run_unary(cmath.asinh, z, dtype=np.complex64)
-    expected = cmath.asinh(complex(np.complex64(z)))
+    expected = complex(np.complex64(cmath.asinh(complex(np.complex64(z)))))
     assert_complex_close(got, expected, f"complex64 asinh({z})", rtol=1e-4)

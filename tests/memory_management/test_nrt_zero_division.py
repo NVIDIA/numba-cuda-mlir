@@ -13,6 +13,7 @@ import pytest
 
 from numba_cuda_mlir import cuda
 from numba_cuda_mlir.memory_management.rtsys import rtsys
+from numba_cuda_mlir.mlir_optimization import _supports_nvvm_latest
 from numba_cuda_mlir.tools import get_gpu_compute_capability
 
 # Through the upstream translator, a kernel's DISubprogram also lands on the
@@ -20,8 +21,8 @@ from numba_cuda_mlir.tools import get_gpu_compute_capability
 # attached to more than one function". Both tests here need debug info and an
 # NRT allocation at once, so neither can run where that applies.
 pytestmark = pytest.mark.skipif(
-    get_gpu_compute_capability(tuple) >= (10, 0),
-    reason="debug info plus NRT does not translate on sm_100+",
+    get_gpu_compute_capability(tuple) >= (10, 0) or _supports_nvvm_latest(),
+    reason="debug info plus NRT does not translate through the upstream LLVM IR translator",
 )
 
 

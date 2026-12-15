@@ -12,6 +12,7 @@ import pytest
 from numba_cuda_mlir.numba_cuda.core.errors import TypingError
 from numba_cuda_mlir.numba_cuda.types import f2
 from numba_cuda_mlir.testing import NumbaCUDATestCase
+from numba_cuda_mlir.mlir_optimization import _supports_nvvm_latest
 from numba_cuda_mlir.numba_cuda.testing import cc_X_or_above
 
 
@@ -851,9 +852,9 @@ class TestCudaIntrinsic(NumbaCUDATestCase):
         np.testing.assert_array_equal(ary, -arg)
         np.testing.assert_array_equal(np.signbit(ary), np.signbit(-arg))
 
-    @pytest.mark.xfail(
-        not cc_X_or_above(10, 0),
-        reason="NVVM negates float16 with sub.f16 from -0.0 below compute capability 10.0",
+    @pytest.mark.skipif(
+        not cc_X_or_above(10, 0) and not _supports_nvvm_latest(),
+        reason="NVVM negates float16 with sub.f16 from -0.0 on llvm70 path below compute capability 10.0",
     )
     def test_hneg_ptx(self):
         compiled = numba_cuda_mlir.cuda.jit("void(f2[:], f2)", lto=True)(simple_hneg_scalar)

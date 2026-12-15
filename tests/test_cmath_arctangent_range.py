@@ -165,18 +165,21 @@ def test_atanh_at_sqrt_dbl_min_near_pole_stays_finite(run_unary):
     )
 
 
+_FLOAT32_SUBNORMAL = float(np.nextafter(np.float32(0.0), np.float32(1.0)))
+
 COMPLEX64_ATANH_CASES = [
     pytest.param(complex(1e20, 0.0), id="above-sqrt-flt-max"),
     pytest.param(complex(3e38, 3e38), id="near-flt-max-both"),
     pytest.param(complex(1.0, 1e-20), id="near-pole-below-sqrt-flt-min"),
     pytest.param(complex(1.0, 2.0**-63), id="near-pole-at-sqrt-flt-min"),
+    pytest.param(complex(3.0 * _FLOAT32_SUBNORMAL, 2.0), id="subnormal-real-moderate-imag"),
 ]
 
 
 @pytest.mark.parametrize("z", COMPLEX64_ATANH_CASES)
 def test_atanh_complex64_extreme_regimes(run_unary, z):
     got = run_unary(cmath.atanh, z, dtype=np.complex64)
-    expected = cmath.atanh(complex(np.complex64(z)))
+    expected = complex(np.complex64(cmath.atanh(complex(np.complex64(z)))))
     assert_complex_close(got, expected, f"complex64 atanh({z})", rtol=1e-4)
 
 
@@ -187,9 +190,10 @@ def test_atanh_complex64_extreme_regimes(run_unary, z):
         pytest.param(complex(3e38, 3e38), id="near-flt-max-both"),
         pytest.param(complex(-1e-20, 1.0), id="near-pole-below-sqrt-flt-min"),
         pytest.param(complex(-(2.0**-63), 1.0), id="near-pole-at-sqrt-flt-min"),
+        pytest.param(complex(2.0, 3.0 * _FLOAT32_SUBNORMAL), id="moderate-real-subnormal-imag"),
     ],
 )
 def test_atan_complex64_extreme_regimes(run_unary, z):
     got = run_unary(cmath.atan, z, dtype=np.complex64)
-    expected = cmath.atan(complex(np.complex64(z)))
+    expected = complex(np.complex64(cmath.atan(complex(np.complex64(z)))))
     assert_complex_close(got, expected, f"complex64 atan({z})", rtol=1e-4)

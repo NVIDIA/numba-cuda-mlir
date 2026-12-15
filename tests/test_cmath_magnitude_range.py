@@ -88,6 +88,8 @@ FLOAT64_EXTREME_MAGNITUDES = [
     pytest.param(complex(-math.ulp(0.0), -0.0), id="negative-subnormal-real-neg-zero-imag"),
     pytest.param(complex(1.7e308, 1.7e308), id="overflowing-modulus"),
     pytest.param(complex(-1.7e308, 1.7e308), id="overflowing-modulus-negative-real"),
+    pytest.param(complex(1e308, 8e-170), id="large-real-tiny-imag"),
+    pytest.param(complex(-1e308, 8e-170), id="large-negative-real-tiny-imag"),
 ]
 
 
@@ -151,6 +153,8 @@ COMPLEX64_MAGNITUDES = [
     pytest.param(complex(0.0, 1.8e19), id="below-sqrt-flt-max"),
     pytest.param(complex(0.0, 1.9e19), id="above-sqrt-flt-max"),
     pytest.param(complex(1e30, 0.0), id="large-real"),
+    pytest.param(complex(1e38, 4e-26), id="large-real-tiny-imag"),
+    pytest.param(complex(-1e38, 4e-26), id="large-negative-real-tiny-imag"),
     pytest.param(complex(3e38, 3e38), id="overflowing-modulus"),
 ]
 
@@ -158,21 +162,21 @@ COMPLEX64_MAGNITUDES = [
 @pytest.mark.parametrize("z", COMPLEX64_MAGNITUDES)
 def test_sqrt_complex64_spans_the_representable_range(run_unary, z):
     got = run_unary(cmath.sqrt, z, dtype=np.complex64)
-    expected = cmath.sqrt(complex(np.complex64(z)))
+    expected = complex(np.complex64(cmath.sqrt(complex(np.complex64(z)))))
     assert_complex_close(got, expected, f"complex64 sqrt({z})", rtol=1e-5)
 
 
 @pytest.mark.parametrize("z", COMPLEX64_MAGNITUDES)
 def test_log_complex64_spans_the_representable_range(run_unary, z):
     got = run_unary(cmath.log, z, dtype=np.complex64)
-    expected = cmath.log(complex(np.complex64(z)))
+    expected = complex(np.complex64(cmath.log(complex(np.complex64(z)))))
     assert_complex_close(got, expected, f"complex64 log({z})", rtol=1e-5)
 
 
 @pytest.mark.parametrize("z", COMPLEX64_MAGNITUDES)
 def test_log10_complex64_spans_the_representable_range(run_unary, z):
     got = run_unary(cmath.log10, z, dtype=np.complex64)
-    expected = cmath.log10(complex(np.complex64(z)))
+    expected = complex(np.complex64(cmath.log10(complex(np.complex64(z)))))
     assert_complex_close(got, expected, f"complex64 log10({z})", rtol=1e-5)
 
 

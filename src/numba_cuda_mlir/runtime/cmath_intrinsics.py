@@ -116,16 +116,16 @@ def _csqrt(x, y, fty):
     sx = arith.mulf(x, in_scale)
     sy = arith.mulf(y, in_scale)
     abs_sx = arith.mulf(abs_x, in_scale)
-    abs_sy = arith.mulf(abs_y, in_scale)
     modulus = _modulus(sx, sy, fty)
     t = math_dialect.sqrt(arith.addf(arith.mulf(half, abs_sx), arith.mulf(half, modulus)))
-    two_t = arith.mulf(two, t)
+    # Restore the dominant component before dividing the unscaled imaginary
+    # part, so scaling down a large real part does not underflow a tiny
+    # imaginary quotient before out_scale can restore it.
+    dominant = arith.mulf(t, out_scale)
+    two_dominant = arith.mulf(two, dominant)
     x_is_neg = arith.cmpf(arith.CmpFPredicate.OLT, x, c0)
-    real = arith.mulf(arith.select(x_is_neg, arith.divf(abs_sy, two_t), t), out_scale)
-    imag = arith.mulf(
-        arith.select(x_is_neg, math_dialect.copysign(t, y), arith.divf(sy, two_t)),
-        out_scale,
-    )
+    real = arith.select(x_is_neg, arith.divf(abs_y, two_dominant), dominant)
+    imag = arith.select(x_is_neg, math_dialect.copysign(dominant, y), arith.divf(y, two_dominant))
     both_zero = arith.cmpf(arith.CmpFPredicate.OEQ, max_xy, c0)
     return (
         arith.select(both_zero, c0, real),
@@ -136,14 +136,21 @@ def _csqrt(x, y, fty):
 def _asinh_finite(x, y, fty):
     """``asinh(x + iy)`` for operands that are neither infinite nor NaN.
 
-    CPython's ``c_asinh``, plus a near-origin short-circuit. The large branch
-    halves both operands before taking the modulus, which keeps ``log`` in
-    range up to ``max_finite``; the tiny branch returns ``(x, y)`` where
-    ``|asinh(z) - z| ~ |z|^3 / 6`` is below half an ULP so subnormal inputs do
-    not flush to zero inside the two-root intermediates; the middle branch goes
-    through two square roots rather than ``log(a + sqrt(a*a - 1))``, which
-    loses the whole imaginary part to cancellation once ``a`` rounds to 1.
+    CPython's ``c_asinh``, plus a near-origin short-circuit. ``f32`` inputs
+    are evaluated in ``f64`` and rounded once at the end so subnormal and
+    mixed-scale components do not lose precision inside the two-root
+    intermediates. The large branch halves both operands before taking the
+    modulus, which keeps ``log`` in range up to ``max_finite``; the tiny
+    branch returns ``(x, y)`` where ``|asinh(z) - z| ~ |z|^3 / 6`` is below
+    half an ULP; the middle branch goes through two square roots rather than
+    ``log(a + sqrt(a*a - 1))``, which loses the whole imaginary part to
+    cancellation once ``a`` rounds to 1.
     """
+    if fty == T.f32():
+        f64 = T.f64()
+        real_res, imag_res = _asinh_finite(arith.extf(f64, x), arith.extf(f64, y), f64)
+        return arith.truncf(fty, real_res), arith.truncf(fty, imag_res)
+
     ln2_times_2 = arith.constant(1.3862943611198906, fty)
     half = arith.constant(0.5, fty)
     one = arith.constant(1.0, fty)
@@ -151,9 +158,8 @@ def _asinh_finite(x, y, fty):
     # A quarter of the largest finite value for fty, above which the squared
     # intermediates of the small branch would overflow.
     large = arith.constant(max_finite / 4.0, fty)
-    # Below tiny, |z|^2 / 2 is well under half an ULP in both components:
-    # 2^-27 < 2^-24 for f32, and 2^-57 < 2^-53 for f64.
-    tiny = arith.constant(float(2**-13 if fty == T.f32() else 2**-28), fty)
+    # Below tiny, |z|^2 / 2 is well under half an ULP in f64 (2^-57 < 2^-53).
+    tiny = arith.constant(float(2**-28), fty)
 
     abs_x = math_dialect.absf(x)
     abs_y = math_dialect.absf(y)
@@ -190,11 +196,19 @@ def _asinh_finite(x, y, fty):
 def _atanh_finite(x, y, fty):
     """``atanh(x + iy)`` for operands that are neither infinite nor NaN.
 
-    CPython's ``c_atanh``. Three regimes: far out, where ``atanh(z)`` is
-    ``1/z ± i*pi/2`` and halving before the modulus keeps it in range; next to
-    the pole at 1, where the ordinary form cancels; and everywhere else, where
-    ``log1p`` keeps precision that ``log`` of a near-1 argument would lose.
+    CPython's ``c_atanh``. ``f32`` inputs are evaluated in ``f64`` and rounded
+    once at the end so subnormal and mixed-scale quotients do not flush to zero
+    before ``log1p`` and the final scaling. Three regimes: far out, where
+    ``atanh(z)`` is ``1/z ± i*pi/2`` and halving before the modulus keeps it in
+    range; next to the pole at 1, where the ordinary form cancels; and
+    everywhere else, where ``log1p`` keeps precision that ``log`` of a near-1
+    argument would lose.
     """
+    if fty == T.f32():
+        f64 = T.f64()
+        real_res, imag_res = _atanh_finite(arith.extf(f64, x), arith.extf(f64, y), f64)
+        return arith.truncf(fty, real_res), arith.truncf(fty, imag_res)
+
     c0 = _zero(fty)
     one = arith.constant(1.0, fty)
     two = arith.constant(2.0, fty)

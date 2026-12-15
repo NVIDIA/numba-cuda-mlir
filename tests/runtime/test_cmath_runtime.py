@@ -257,7 +257,9 @@ class TestCmathAtan:
             CHECK-SAME: attributes {alwaysinline}
             CHECK: math.isinf %{{.*}} : f32
             CHECK: math.isnan %{{.*}} : f32
-            CHECK: math.atan2 %{{.*}}, %{{.*}} : f32
+            CHECK: arith.extf %{{.*}} : f32 to f64
+            CHECK: math.atan2 %{{.*}}, %{{.*}} : f64
+            CHECK: arith.truncf %{{.*}} : f64 to f32
             CHECK: return %{{.*}}, %{{.*}} : f32, f32
             """,
             cmath_module,
@@ -287,7 +289,9 @@ class TestCmathAtanh:
             CHECK-SAME: attributes {alwaysinline}
             CHECK: math.isinf %{{.*}} : f32
             CHECK: math.isnan %{{.*}} : f32
-            CHECK: math.atan2 %{{.*}}, %{{.*}} : f32
+            CHECK: arith.extf %{{.*}} : f32 to f64
+            CHECK: math.atan2 %{{.*}}, %{{.*}} : f64
+            CHECK: arith.truncf %{{.*}} : f64 to f32
             CHECK: return %{{.*}}, %{{.*}} : f32, f32
             """,
             cmath_module,

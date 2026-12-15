@@ -33,12 +33,23 @@ def test_link_plan_keeps_implicit_ptx_for_external_ptx_link_items():
     assert plan.lto_explicit is False
 
 
-def test_link_plan_enables_implicit_lto_for_cu_source_link_items():
+def test_link_plan_enables_implicit_lto_for_cu_source_link_items(monkeypatch):
+    monkeypatch.setattr("numba_cuda_mlir.linker._have_nvjitlink", lambda: True)
     dispatcher = cuda.jit(link=[cuda.CUSource("")])(_kernel)
 
     plan = resolve_link_plan(dispatcher.targetoptions, dispatcher.targetoptions["link"])
 
     assert plan.compile_new_inputs_as_ltoir is True
+    assert plan.lto_explicit is False
+
+
+def test_link_plan_falls_back_to_ptx_for_cu_source_without_nvjitlink(monkeypatch):
+    monkeypatch.setattr("numba_cuda_mlir.linker._have_nvjitlink", lambda: False)
+    dispatcher = cuda.jit(link=[cuda.CUSource("")])(_kernel)
+
+    plan = resolve_link_plan(dispatcher.targetoptions, dispatcher.targetoptions["link"])
+
+    assert plan.compile_new_inputs_as_ltoir is False
     assert plan.lto_explicit is False
 
 
@@ -121,7 +132,9 @@ def test_link_plan_lineinfo_preserves_implicit_lto_for_ltoir_inputs():
     assert plan.compile_new_inputs_as_ltoir is True
 
 
-def test_link_plan_callbacks_do_not_disable_implicit_lto():
+def test_link_plan_callbacks_do_not_disable_implicit_lto(monkeypatch):
+    monkeypatch.setattr("numba_cuda_mlir.linker._have_nvjitlink", lambda: True)
+
     def setup(_):
         pass
 

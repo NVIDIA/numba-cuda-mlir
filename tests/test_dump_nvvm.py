@@ -3,7 +3,7 @@
 
 import pytest
 
-from gpu_utils import requires_llvm70
+from gpu_utils import requires_llvm70, requires_nvvm_arch
 from numba_cuda_mlir import cuda, mlir_optimization, types
 from numba_cuda_mlir.numba_cuda import config
 
@@ -94,7 +94,13 @@ def test_failed_llvm70_translation_dumps_nvvm_input(dump_nvvm, tmp_path, monkeyp
     assert dumps[0].read_bytes().startswith(mlir_optimization._BITCODE_MAGIC)
 
 
-@pytest.mark.parametrize("chip", [pytest.param("sm_90", marks=requires_llvm70), "sm_100"])
+@pytest.mark.parametrize(
+    "chip",
+    [
+        pytest.param("sm_90", marks=requires_llvm70),
+        pytest.param("sm_100", marks=requires_nvvm_arch("100")),
+    ],
+)
 @pytest.mark.parametrize("lto", [False, True], ids=["ptx", "lto"])
 def test_compilation_dumps_exact_nvvm_input(dump_nvvm, tmp_path, chip, lto):
     dump_nvvm(str(tmp_path))

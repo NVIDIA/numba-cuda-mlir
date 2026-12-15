@@ -434,6 +434,7 @@ class TestLinker(NumbaCUDATestCase):
         calc_size = np.dtype(np.float64).itemsize * LMEM_SIZE
         self.assertGreaterEqual(local_mem_size, calc_size)
 
+    @skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
     @pytest.mark.numba_cuda_test_binaries("ltoir")
     @pytest.mark.usefixtures("add_from_numba_lto")
     def test_debug_kernel_with_lto(self):

@@ -20,8 +20,8 @@ from numba_cuda_mlir.logging import trace
 from numba_cuda_mlir.mlir.util import find_ops
 from numba_cuda_mlir.lowering_utilities.llvm_utils import (
     LLVM_C_LIB_PATH,
-    NVPTX64_DATALAYOUT,
     NVPTX64_TRIPLE,
+    get_nvptx64_datalayout,
     translate_to_llvmir,
     translate_to_llvmir_text,
     dump_llvmir,
@@ -352,10 +352,12 @@ def _prepare_llvm_ir(module, dump=False) -> bytes:
     from numba_cuda_mlir.tools import get_cuda_runtime_version
 
     gpu_mod = _get_single_gpu_module(module)
-    gpu_mod.operation.attributes["llvm.data_layout"] = ir.StringAttr.get(NVPTX64_DATALAYOUT)
-    gpu_mod.operation.attributes["llvm.target_triple"] = ir.StringAttr.get(NVPTX64_TRIPLE)
     ctk_major, ctk_minor = get_cuda_runtime_version()
     nvvm_ir_version = _get_nvvm_ir_version()
+    gpu_mod.operation.attributes["llvm.data_layout"] = ir.StringAttr.get(
+        get_nvptx64_datalayout(nvvm_ir_version)
+    )
+    gpu_mod.operation.attributes["llvm.target_triple"] = ir.StringAttr.get(NVPTX64_TRIPLE)
 
     from numba_cuda_mlir._cext import downgrade_for_libnvvm
 
@@ -475,7 +477,9 @@ def get_llvmir(cres, target_options=None) -> str:
             ).decode("utf-8")
 
         gpu_mod = _get_single_gpu_module(module)
-        gpu_mod.operation.attributes["llvm.data_layout"] = ir.StringAttr.get(NVPTX64_DATALAYOUT)
+        gpu_mod.operation.attributes["llvm.data_layout"] = ir.StringAttr.get(
+            get_nvptx64_datalayout(_get_nvvm_ir_version())
+        )
         gpu_mod.operation.attributes["llvm.target_triple"] = ir.StringAttr.get(NVPTX64_TRIPLE)
 
         return translate_to_llvmir_text(gpu_mod.operation)
@@ -746,7 +750,12 @@ def optimize(cres):
                 dump=target_options.get("dump_llvmir", False),
             )
 
+        from numba_cuda_mlir.numba_cuda.cudadrv.driver import _have_nvjitlink
+
         base_linker = cres.metadata["linker"]
+        skip_link = target_options.get("_compile_output") in ("ptx", "ltoir") or (
+            target_options.get("device", False) and is_lto and not _have_nvjitlink()
+        )
 
         if is_lto:
             if use_llvm70:
@@ -755,15 +764,15 @@ def optimize(cres):
                 ltoir = _compile_to_ltoir(llvm_ir, libdevice, nvvm_opts)
             cres.metadata["ltoir"] = ltoir
             cres.metadata["ptx"] = ""
-            # The kernel's own LTO-IR must be first in the link chain, ahead of
-            # any device-function and library LTO-IRs accumulated during
-            # lowering, so nvJitLink resolves symbols against the kernel first.
-            linker = base_linker.recreate_with_lto(kernel_ltoir=ltoir)
-            if target_options.get("dump_ptx", False):
-                cres.metadata["lto_ptx"] = get_lto_ptx(cres, linker, target_options)
-                print(f"=============== PTX ===============\n\n{cres.metadata['lto_ptx']}\n\n")
+            if not skip_link:
+                # The kernel's own LTO-IR must be first in the link chain, ahead of
+                # any device-function and library LTO-IRs accumulated during
+                # lowering, so nvJitLink resolves symbols against the kernel first.
+                linker = base_linker.recreate_with_lto(kernel_ltoir=ltoir)
+                if target_options.get("dump_ptx", False):
+                    cres.metadata["lto_ptx"] = get_lto_ptx(cres, linker, target_options)
+                    print(f"=============== PTX ===============\n\n{cres.metadata['lto_ptx']}\n\n")
         else:
-            linker = base_linker.recreate_with_lto()
             if use_llvm70:
                 ptx = _call_llvm70_capi(module, target_options)
             else:
@@ -771,19 +780,24 @@ def optimize(cres):
             cres.metadata["ptx"] = ptx.decode()
             if target_options.get("dump_ptx", False):
                 print(f"=============== PTX ===============\n\n{cres.metadata['ptx']}\n\n")
-            linker.add_ptx(ptx)
+            if not skip_link:
+                linker = base_linker.recreate_with_lto(lto=base_linker.lto)
+                linker.add_ptx(ptx)
 
-        code = linker.complete()
-        cres.metadata["cubin"] = code.code
+        if skip_link:
+            cres.metadata["cubin"] = None
+        else:
+            code = linker.complete()
+            cres.metadata["cubin"] = code.code
 
-        if is_lto:
-            from numba_cuda_mlir.numba_cuda import config
+            if is_lto:
+                from numba_cuda_mlir.numba_cuda import config
 
-            if config.DUMP_ASSEMBLY:
-                _dump_lto_assembly(cres, linker, target_options)
+                if config.DUMP_ASSEMBLY:
+                    _dump_lto_assembly(cres, linker, target_options)
 
-        if target_options.get("dump_cubin", False):
-            print(f"=============== Cubin ===============\n\n{code.code}\n\n")
+            if target_options.get("dump_cubin", False):
+                print(f"=============== Cubin ===============\n\n{code.code}\n\n")
 
         if cres.metadata.get("needs_nrt"):
             cres.metadata.setdefault("setup_callbacks", [])

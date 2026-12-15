@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import ctypes
 import os
+import threading
 
 
 NVPTX64_DATALAYOUT = (
@@ -26,6 +27,11 @@ MLIR_CAPI_LIB_PATH = _find_mlir_capi_lib()
 LLVM_C_LIB_PATH = MLIR_CAPI_LIB_PATH
 
 _capi = None
+_capi_lock = threading.Lock()
+
+_pycapsule_get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+_pycapsule_get_pointer.restype = ctypes.c_void_p
+_pycapsule_get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
 
 
 def _load_capi_library(path: str, label: str):
@@ -38,32 +44,33 @@ def _get_capi():
     global _capi
     if _capi is not None:
         return _capi
-    _capi = _load_capi_library(MLIR_CAPI_LIB_PATH, "MLIR/LLVM Python C API")
-    _capi.LLVMContextCreate.restype = ctypes.c_void_p
-    _capi.LLVMContextCreate.argtypes = []
-    _capi.mlirTranslateModuleToLLVMIR.restype = ctypes.c_void_p
-    _capi.mlirTranslateModuleToLLVMIR.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-    ]
-    _capi.LLVMPrintModuleToString.restype = ctypes.c_void_p
-    _capi.LLVMPrintModuleToString.argtypes = [ctypes.c_void_p]
-    _capi.LLVMDisposeMessage.restype = None
-    _capi.LLVMDisposeMessage.argtypes = [ctypes.c_void_p]
-    _capi.LLVMDisposeModule.restype = None
-    _capi.LLVMDisposeModule.argtypes = [ctypes.c_void_p]
-    _capi.LLVMContextDispose.restype = None
-    _capi.LLVMContextDispose.argtypes = [ctypes.c_void_p]
-    return _capi
+    with _capi_lock:
+        if _capi is not None:
+            return _capi
+        capi = _load_capi_library(MLIR_CAPI_LIB_PATH, "MLIR/LLVM Python C API")
+        capi.LLVMContextCreate.restype = ctypes.c_void_p
+        capi.LLVMContextCreate.argtypes = []
+        capi.mlirTranslateModuleToLLVMIR.restype = ctypes.c_void_p
+        capi.mlirTranslateModuleToLLVMIR.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        capi.LLVMPrintModuleToString.restype = ctypes.c_void_p
+        capi.LLVMPrintModuleToString.argtypes = [ctypes.c_void_p]
+        capi.LLVMDisposeMessage.restype = None
+        capi.LLVMDisposeMessage.argtypes = [ctypes.c_void_p]
+        capi.LLVMDisposeModule.restype = None
+        capi.LLVMDisposeModule.argtypes = [ctypes.c_void_p]
+        capi.LLVMContextDispose.restype = None
+        capi.LLVMContextDispose.argtypes = [ctypes.c_void_p]
+        _capi = capi
+        return _capi
 
 
 def _op_to_raw_ptr(op):
     """Extract the raw C pointer from an MLIR operation's PyCapsule."""
     capsule = op._CAPIPtr
-    get_ptr = ctypes.pythonapi.PyCapsule_GetPointer
-    get_ptr.restype = ctypes.c_void_p
-    get_ptr.argtypes = [ctypes.py_object, ctypes.c_char_p]
-    ptr = get_ptr(capsule, b"numba_cuda_mlir._mlir.ir.Operation._CAPIPtr")
+    ptr = _pycapsule_get_pointer(capsule, b"numba_cuda_mlir._mlir.ir.Operation._CAPIPtr")
     if not ptr:
         raise ValueError(f"failed to extract C pointer from {op!r}")
     return ptr

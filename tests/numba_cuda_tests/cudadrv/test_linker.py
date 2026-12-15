@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-2-Clause
 
+import gc
 import numpy as np
 import pytest
 import io
@@ -20,7 +21,7 @@ from numba_cuda_mlir.numba_cuda import require_context
 from numba_cuda_mlir.numba_cuda import void, float64, int64, int32, float32
 from numba_cuda_mlir.numba_cuda.typing.typeof import typeof
 from numba_cuda_mlir.numba_cuda.cudadrv.linkable_code import CUSource
-from cuda.core._utils.cuda_utils import CUDAError
+from cuda.core._utils.cuda_utils import CUDAError, NVRTCError
 
 CONST1D = np.arange(10, dtype=np.float64)
 
@@ -293,6 +294,28 @@ class TestLinker(NumbaCUDATestCase):
         self.assertIn('identifier "SYNTAX" is undefined', msg)
         # Check the filename is reported correctly
         self.assertIn('in the compilation of "error.cu"', msg)
+
+    def test_linking_cu_error_is_collected_cleanly(self):
+        bar = cuda.declare_device("bar", "int32(int32)")
+
+        link = str(test_data_dir / "error.cu")
+
+        def compile_and_keep_error():
+            try:
+
+                @cuda.jit("void(int32)", link=[link])
+                def kernel(x):
+                    bar(x)
+
+            except NVRTCError as e:
+                # Keep the error in a local so that only the collector can free it.
+                error = e
+
+        unraisable = []
+        with unittest.mock.patch("sys.unraisablehook", unraisable.append):
+            compile_and_keep_error()
+            gc.collect()
+        self.assertEqual(unraisable, [])
 
     def test_linking_unknown_filetype_error(self):
         expected_err = "Don't know how to link file with extension .cuh"

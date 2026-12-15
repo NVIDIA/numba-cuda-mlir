@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 import ctypes
+import gc
+import sys
 import unittest
 
 import numpy as np
@@ -98,6 +100,69 @@ class TestCudaMemory(NumbaCUDATestCase):
         self.assertEqual(dtor_invoked[0], 1)
         del ptr
         self.assertEqual(dtor_invoked[0], 2)
+
+    def test_owned_pointer_deref_after_cyclic_gc_finalization(self):
+        fake_ptr = ctypes.c_void_p(0xDEADBEEF)
+        unraisable = []
+        old_hook = sys.unraisablehook
+        sys.unraisablehook = lambda args: unraisable.append(args.exc_value)
+        try:
+            dtor_invoked = [0]
+            mem = driver.AutoFreePointer(
+                context=self.context,
+                pointer=fake_ptr,
+                size=40,
+                finalizer=lambda: dtor_invoked.__setitem__(0, dtor_invoked[0] + 1),
+            )
+            view = mem.own().view(0)
+            view._cycle = view
+            del mem, view
+            gc.collect()
+            self.assertEqual(dtor_invoked[0], 1)
+            self.assertEqual(unraisable, [])
+
+            dtor_invoked = [0]
+            mem = driver.AutoFreePointer(
+                context=self.context,
+                pointer=fake_ptr,
+                size=40,
+                finalizer=lambda: dtor_invoked.__setitem__(0, dtor_invoked[0] + 1),
+            )
+            owned = mem.own()
+            mem._cycle = mem
+            owned._cycle = owned
+            del mem, owned
+            gc.collect()
+            self.assertEqual(dtor_invoked[0], 1)
+            self.assertEqual(unraisable, [])
+        finally:
+            sys.unraisablehook = old_hook
+
+    def test_owned_pointer_deref_after_explicit_free(self):
+        fake_ptr = ctypes.c_void_p(0xDEADBEEF)
+        dtor_invoked = [0]
+        unraisable = []
+        old_hook = sys.unraisablehook
+        sys.unraisablehook = lambda args: unraisable.append(args.exc_value)
+        try:
+            mem = driver.AutoFreePointer(
+                context=self.context,
+                pointer=fake_ptr,
+                size=40,
+                finalizer=lambda: dtor_invoked.__setitem__(0, dtor_invoked[0] + 1),
+            )
+            owned = mem.own()
+            view = owned.view(0)
+            del mem
+            owned.free()
+            with self.assertRaisesRegex(RuntimeError, "Freeing dead memory"):
+                owned.free()
+            del owned, view
+            gc.collect()
+            self.assertEqual(dtor_invoked[0], 1)
+            self.assertEqual(unraisable, [])
+        finally:
+            sys.unraisablehook = old_hook
 
 
 class TestCudaMemoryFunctions(NumbaCUDATestCase):

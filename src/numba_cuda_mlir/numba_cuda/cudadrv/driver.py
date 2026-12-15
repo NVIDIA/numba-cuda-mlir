@@ -2174,6 +2174,13 @@ class CudaPythonFunction:
 Function = CudaPythonFunction
 
 
+class _NvvmLatestLinkerOptions(LinkerOptions):
+    def _prepare_nvjitlink_options(self, as_bytes=False):
+        opts = super()._prepare_nvjitlink_options(as_bytes=as_bytes)
+        opts.append(b"-nvvm-latest" if as_bytes else "-nvvm-latest")
+        return opts
+
+
 class _Linker:
     def __init__(
         self,
@@ -2428,7 +2435,15 @@ class _Linker:
         else:
             opt_level = self._optimization_level
 
-        options = LinkerOptions(
+        from numba_cuda_mlir.mlir_optimization import _use_nvvm_latest
+
+        options_cls = (
+            _NvvmLatestLinkerOptions
+            if self._has_ltoir and _use_nvvm_latest(self.arch)
+            else LinkerOptions
+        )
+
+        options = options_cls(
             max_register_count=self.max_registers,
             lineinfo=self.lineinfo,
             arch=self.arch,

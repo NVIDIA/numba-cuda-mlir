@@ -6,6 +6,7 @@ import numba_cuda_mlir
 from numba_cuda_mlir.testing import NumbaCUDATestCase
 from numba_cuda_mlir.numba_cuda.testing import cc_X_or_above
 from numba_cuda_mlir import cuda
+from numba_cuda_mlir.mlir_optimization import _supports_nvvm_latest
 from numba_cuda_mlir.numba_cuda import types
 from numba_cuda_mlir.numba_cuda.types import f2, i2, u2, b1
 from numba_cuda_mlir.numba_cuda.typing import signature
@@ -288,8 +289,9 @@ class TestOperatorModule:
             expected = op(arg1)
             np.testing.assert_allclose(got, expected)
 
-    @pytest.mark.xfail(
-        not cc_X_or_above(10, 0), reason="NVVM verify error below compute capability 10.0"
+    @pytest.mark.skipif(
+        not cc_X_or_above(10, 0) and not _supports_nvvm_latest(),
+        reason="NVVM verify error on llvm70 path below compute capability 10.0",
     )
     def test_fp16_neg_ptx(self):
         args = (f2[:], f2)

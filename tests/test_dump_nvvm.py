@@ -79,6 +79,7 @@ def test_dump_nvvm_to_explicit_file(dump_nvvm, tmp_path):
 @requires_llvm70
 def test_failed_llvm70_translation_dumps_nvvm_input(dump_nvvm, tmp_path, monkeypatch):
     dump_nvvm(str(tmp_path))
+    monkeypatch.setattr(mlir_optimization, "_supports_nvvm_latest", lambda: False)
     monkeypatch.setattr(mlir_optimization, "_get_libnvvm_path", lambda: b"/missing/libnvvm.so")
 
     @cuda.jit(device=True, chip="sm_90")

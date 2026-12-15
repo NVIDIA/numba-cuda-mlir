@@ -135,8 +135,12 @@ def test_ltoir_device_functions_share_error_global():
     major, minor = get_gpu_compute_capability(tuple)
 
     from cuda.bindings import nvjitlink
+    from numba_cuda_mlir.mlir_optimization import _supports_nvvm_latest
 
-    handle = nvjitlink.create(2, ["-lto", f"-arch=sm_{major}{minor}"])
+    opts = ["-lto", f"-arch=sm_{major}{minor}"]
+    if major < 10 and _supports_nvvm_latest():
+        opts.append("-nvvm-latest")
+    handle = nvjitlink.create(len(opts), opts)
     try:
         nvjitlink.add_data(handle, nvjitlink.InputType.LTOIR, lto_a, len(lto_a), "op_a")
         nvjitlink.add_data(handle, nvjitlink.InputType.LTOIR, lto_b, len(lto_b), "op_b")

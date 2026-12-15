@@ -100,15 +100,36 @@ def get_base_pipeline():
     )
 
 
+@functools.cache
+def _probe_nvvm_latest() -> bool:
+    try:
+        from cuda.bindings import nvjitlink
+        from numba_cuda_mlir.numba_cuda.cudadrv.nvvm import NVVM
+
+        return nvjitlink.version() >= (13, 5) and NVVM().check_options(
+            [b"-arch=compute_80", b"-nvvm-latest"]
+        )
+    except Exception:
+        return False
+
+
+def _supports_nvvm_latest() -> bool:
+    from numba_cuda_mlir.numba_cuda import config
+
+    return not config.CUDA_DISABLE_NVVM_LATEST and _probe_nvvm_latest()
+
+
+def _use_nvvm_latest(cc: str) -> bool:
+    return int("".join(c for c in cc if c.isdigit())) < 100 and _supports_nvvm_latest()
+
+
 def _needs_llvm70_path(cc: str) -> bool:
     """Return True when libnvvm requires the LLVM 7 dialect of NVVM IR.
 
     The modern dialect (based on LLVM 20+) is used on Blackwell and later
-    (sm_100+).  Everything below sm_100 requires the LLVM70 path which
-    translates MLIR to the LLVM 7 dialect for the LLVM70 reader.
+    (sm_100+), or on pre-Blackwell via ``-nvvm-latest`` on CUDA 13.5+.
     """
-    sm = int("".join(c for c in cc if c.isdigit()))
-    return sm < 100
+    return int("".join(c for c in cc if c.isdigit())) < 100 and not _supports_nvvm_latest()
 
 
 _llvm70_capi = None
@@ -382,6 +403,8 @@ def _prepare_llvm_ir(module, dump=False) -> bytes:
 def _nvvm_options(cc: str, target_options=None, **extra) -> dict:
     """Build libnvvm CompilationUnit options from arch + target options."""
     opts = {"arch": f"compute_{cc}", **extra}
+    if _use_nvvm_latest(cc):
+        opts["nvvm-latest"] = None
     if target_options is None:
         return opts
     if target_options.get("fastmath"):
@@ -401,7 +424,7 @@ def _nvvm_options(cc: str, target_options=None, **extra) -> dict:
 def _compile_to_ptx(llvm_ir: bytes, cc: str, libdevice, nvvm_opts=None) -> bytes:
     """Compile LLVM IR to PTX via libnvvm."""
     if nvvm_opts is None:
-        nvvm_opts = {"arch": f"compute_{cc}"}
+        nvvm_opts = _nvvm_options(cc)
     cu = CompilationUnit(nvvm_opts)
     cu.add_module(llvm_ir)
     cu.verify()

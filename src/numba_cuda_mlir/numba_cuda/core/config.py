@@ -463,6 +463,8 @@ class _EnvReloader:
         # vector type) stores: when set, force opt_level=0 on LTO links
         CUDA_DISABLE_LTO_OPT = _readenv("NUMBA_CUDA_MLIR_DISABLE_LTO_OPT", int, 0)
 
+        CUDA_DISABLE_NVVM_LATEST = _readenv("NUMBA_CUDA_MLIR_DISABLE_NVVM_LATEST", int, 0)
+
         # Dump the NVVM IR fed to libnvvm before PTX/LTO generation. Set to
         # "1"/"true"/"yes"/"stderr" to print to stderr, or to a file or
         # existing directory path to write the IR to disk.

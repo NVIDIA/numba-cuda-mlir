@@ -72,6 +72,8 @@ if [[ "${USE_SCCACHE}" != "0" ]]; then
     CMAKE_C_COMPILER_LAUNCHER="$(cmake_path "$(command -v sccache)")"
     CMAKE_CXX_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER}"
     export CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER
+else
+    unset CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER
 fi
 
 # Configure
@@ -114,6 +116,8 @@ cmake_args=(
     -DLLVM_INCLUDE_TESTS=OFF
     -DLLVM_INCLUDE_BENCHMARKS=OFF
     -DLLVM_INCLUDE_DOCS=OFF
+    -DLLVM_ENABLE_ZLIB=OFF
+    -DLLVM_ENABLE_ZSTD=OFF
     -DMLIR_ENABLE_BINDINGS_PYTHON=ON
     -DMLIR_PYTHON_PACKAGE_PREFIX="numba_cuda_mlir._mlir"
     -DCMAKE_CXX_FLAGS="${cxx_flags}"
@@ -138,16 +142,27 @@ if [[ "${IS_WINDOWS}" == 1 ]]; then
         -DCMAKE_C_COMPILER=cl
         -DCMAKE_CXX_COMPILER=cl
         -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
-        -DLLVM_ENABLE_ZLIB=OFF
-        -DLLVM_ENABLE_ZSTD=OFF
     )
 else
     cmake_args+=(-DCMAKE_PLATFORM_NO_VERSIONED_SONAME=ON)
 fi
 
+# Clear compiler launchers cached in an existing build tree when sccache is disabled.
+if [[ "${USE_SCCACHE}" == "0" ]]; then
+    cmake_args+=(
+        -DCMAKE_C_COMPILER_LAUNCHER=
+        -DCMAKE_CXX_COMPILER_LAUNCHER=
+    )
+fi
+
 # Append caller-supplied CMake flags last so later -D flags override defaults.
+# Split with POSIX shell quoting so quoted values containing spaces stay intact.
 if [[ -n "${LLVM_MODERN_CMAKE_ARGS:-}" ]]; then
-    read -r -d '' -a extra_cmake_args < <(printf '%s\0' "${LLVM_MODERN_CMAKE_ARGS}") || true
+    extra_cmake_args=()
+    while IFS= read -r -d '' arg; do
+        extra_cmake_args+=("${arg}")
+    done < <("${PYTHON}" -c 'import shlex, sys; sys.stdout.buffer.write(b"".join(a.encode() + b"\0" for a in shlex.split(sys.argv[1])))' "${LLVM_MODERN_CMAKE_ARGS}")
+    wait "$!"
     if (( ${#extra_cmake_args[@]} > 0 )); then
         cmake_args+=("${extra_cmake_args[@]}")
     fi

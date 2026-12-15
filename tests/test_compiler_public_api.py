@@ -1,6 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+import subprocess
+import sys
+import textwrap
+
 import pytest
 
 from numba_cuda_mlir import compiler, cuda, types
@@ -70,3 +75,137 @@ def test_compile_ptx_is_not_nul_terminated(cc):
 
     assert "\x00" not in ptx
     assert ptx.endswith("\n"), repr(ptx[-40:])
+
+
+@pytest.mark.parametrize("driver_mode", ["hidden-device", "disabled-driver"])
+@pytest.mark.parametrize("default_cc", [None, "5.0", "8.6"])
+def test_compile_ptx_target_without_cuda(driver_mode, default_cc):
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["NUMBA_DISABLE_CUDA"] = "1" if driver_mode == "disabled-driver" else "0"
+    if default_cc is None:
+        env.pop("NUMBA_CUDA_DEFAULT_PTX_CC", None)
+    else:
+        env["NUMBA_CUDA_DEFAULT_PTX_CC"] = default_cc
+    code = textwrap.dedent("""
+        from cuda.bindings import nvrtc
+        from numba_cuda_mlir import cuda, types
+        from numba_cuda_mlir.extending import overload, typing_registry
+        from numba_cuda_mlir.numba_cuda.cudadrv.driver import driver
+        from numba_cuda_mlir.numba_cuda.core import config
+
+        driver_state = (driver.is_initialized, driver.initialization_error)
+
+        def kernel(x):
+            i = cuda.grid(1)
+            if i < x.size:
+                x[i] = x[i] * 2.0
+
+        @cuda.jit(device=True, inline="never")
+        def leaf(x):
+            return x * 2.0
+
+        @cuda.jit(device=True, inline="never")
+        def middle(x):
+            return leaf(x) + 1.0
+
+        leaf_options = leaf.targetoptions.copy()
+        middle_options = middle.targetoptions.copy()
+
+        def composed(x):
+            x[0] = middle(x[0])
+
+        def twice(x):
+            return x * 2.0
+
+        @overload(twice, typing_registry=typing_registry)
+        def overload_twice(x):
+            def impl(x):
+                return x * 2.0
+            return impl
+
+        def overloaded(x):
+            x[0] = twice(x[0])
+
+        # Reuse the same callees across LLVM 7 and modern LLVM targets,
+        # then return to the first target to exercise cached specializations.
+        for cc in [(8, 6), (10, 0), (12, 0), (8, 6)]:
+            chip = f"sm_{cc[0]}{cc[1]}"
+            for func in (kernel, composed, overloaded):
+                ptx, resty = cuda.compile_ptx(func, (types.float32[::1],), cc=cc)
+                assert f".target {chip}" in ptx, ptx
+                assert ".entry" in ptx, ptx
+                assert resty == types.none, resty
+            for callee, original_options in (
+                (leaf, leaf_options), (middle, middle_options)
+            ):
+                cres = next(iter(callee.overloads.values()))
+                assert cres.metadata["targetoptions"]["chip"] == chip
+                assert callee.targetoptions == original_options
+
+        err, archs = nvrtc.nvrtcGetSupportedArchs()
+        assert err == nvrtc.nvrtcResult.NVRTC_SUCCESS
+        lowest_cc = min((arch // 10, arch % 10) for arch in archs)
+        default_cc = max((7, 0), config.CUDA_DEFAULT_PTX_CC, lowest_cc)
+        default_chip = f"sm_{default_cc[0]}{default_cc[1]}"
+        for func in (kernel, composed, overloaded):
+            ptx, resty = cuda.compile_ptx(func, (types.float32[::1],))
+            assert f".target {default_chip}" in ptx, ptx
+            assert resty == types.none, resty
+        for callee in (leaf, middle):
+            cres = next(iter(callee.overloads.values()))
+            assert cres.metadata["targetoptions"]["chip"] == default_chip
+
+        def device_func(x):
+            return leaf(x)
+
+        ptx, resty = cuda.compile(device_func, (types.float32,))
+        assert f".target {default_chip}" in ptx, ptx
+        assert resty == types.float64, resty
+        ltoir, resty = cuda.compile(device_func, (types.float32,), output="ltoir")
+        assert ltoir[:4] == bytes.fromhex("ed434e7f")
+        assert resty == types.float64, resty
+        assert (driver.is_initialized, driver.initialization_error) == driver_state
+
+        # CUDA_VISIBLE_DEVICES does not hide devices on every Windows driver.
+        # Disabled driver access gives a deterministic no-host link check.
+        if config.DISABLE_CUDA:
+            dispatcher = cuda.jit(chip="sm_86")(kernel)
+            cres = dispatcher.compile((types.float32[::1],))
+            assert ".target sm_86" in cres.metadata["ptx"]
+            assert cres.metadata["cubin"][:4] == b"\\x7fELF"
+            assert cres.metadata["gpu_target"]["host_cc"] is None
+            assert cres.metadata["gpu_target"]["linker_arch"] == "sm_86"
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_explicit_target_resolves_before_host_link_constraint(monkeypatch):
+    from numba_cuda_mlir import tools
+    from numba_cuda_mlir.numba_cuda.cudadrv.error import CudaSupportError
+
+    def unavailable(as_type):
+        raise CudaSupportError("No CUDA device")
+
+    monkeypatch.setattr(tools, "get_gpu_compute_capability", unavailable)
+    target = tools.resolve_gpu_target({"chip": "sm_75"})
+    assert target["chip"] == target["linker_arch"] == "sm_75"
+    target = tools.resolve_gpu_target({"chip": "sm_75"}, for_linking=True)
+    assert target["host_cc"] is None
+    assert target["linker_arch"] == "sm_75"
+    with pytest.raises(CudaSupportError, match="No CUDA device"):
+        tools.resolve_gpu_target({})
+
+    monkeypatch.setattr(tools, "get_gpu_compute_capability", lambda as_type: (8, 0))
+    target = tools.resolve_gpu_target({"chip": "sm_75"})
+    assert target["linker_arch"] == "sm_75"
+    target = tools.resolve_gpu_target({"chip": "sm_75"}, for_linking=True)
+    assert target["chip"] == "sm_75"
+    assert target["linker_arch"] == "sm_80"

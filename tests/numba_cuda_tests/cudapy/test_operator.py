@@ -291,7 +291,7 @@ class TestOperatorModule:
 
     @pytest.mark.skipif(
         not cc_X_or_above(10, 0) and not _supports_nvvm_latest(),
-        reason="NVVM verify error on llvm70 path below compute capability 10.0",
+        reason="NVVM negates float16 with sub.f16 from -0.0 on llvm70 path below compute capability 10.0",
     )
     def test_fp16_neg_ptx(self):
         args = (f2[:], f2)

@@ -14,6 +14,7 @@ import numba_cuda_mlir
 from numba_cuda_mlir import cuda
 from numba_cuda_mlir.numba_cuda import types
 from numba_cuda_mlir.testing import NumbaCUDATestCase
+from ufunc_gpu_utils import to_gpu, from_gpu
 from .enum_usecases import (
     Color,
     Shape,
@@ -113,7 +114,6 @@ class EnumTest(NumbaCUDATestCase):
             f(x, expected)
             self.assertEqual(expected, got)
 
-    @pytest.mark.xfail(True, reason="Vectorize not supported")
     def test_vectorize(self):
         def f(x):
             if x != RequestError.not_found:
@@ -124,7 +124,7 @@ class EnumTest(NumbaCUDATestCase):
         cuda_func = cuda.vectorize("int64(int64)", target="cuda")(f)
         arr = np.array([2, 404, 500, 404], dtype=np.int64)
         expected = np.array([f(x) for x in arr], dtype=np.int64)
-        got = cuda_func(arr)
+        got = from_gpu(cuda_func(to_gpu(arr)))
         self.assertPreciseEqual(expected, got)
 
     def test_int_enum_no_conversion(self):

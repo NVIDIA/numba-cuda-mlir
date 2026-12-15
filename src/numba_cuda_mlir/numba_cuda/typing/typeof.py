@@ -431,13 +431,14 @@ def typeof_strided_memory_view(val, c):
         layout = "C"
     elif raw_layout.is_contiguous_f:
         layout = "F"
-    elif raw_layout.is_contiguous_any:
-        layout = "A"
     else:
-        raise ValueError("Unsupported StridedMemoryView layout; must be contiguous")
+        layout = "A"
+    from numba_cuda_mlir.array_storage import array_is_aligned
+
     return types.Array(
         dtype=numpy_support.from_dtype(val.dtype),
         ndim=len(val.shape),
         layout=layout,
         readonly=val.readonly,
+        aligned=array_is_aligned(val.dtype, val.ptr, raw_layout.strides_in_bytes),
     )

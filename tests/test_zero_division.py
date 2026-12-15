@@ -14,6 +14,8 @@ model regardless of ``debug``, matching numba's ufunc kernels, which wrap their
 body in ``force_error_model(context, "numpy")``.
 """
 
+import re
+
 import numpy as np
 import pytest
 
@@ -316,16 +318,19 @@ def _ptx(debug, fastmath=False):
     return ptx
 
 
+_ATOM_CAS_RE = re.compile(r"\batom\.(?:\w+\.)*cas\b")
+
+
 def test_guard_is_absent_from_non_debug_ptx():
     """Without ``debug`` the error global is declared but never written, so
     the divide costs no comparison and no branch."""
     ptx = _ptx(debug=False)
     assert "__numba_cuda_mlir_error_code" in ptx
-    assert "atom.cas" not in ptx
+    assert not _ATOM_CAS_RE.search(ptx)
 
 
 def test_guard_is_present_in_debug_ptx():
-    assert "atom.cas" in _ptx(debug=True)
+    assert _ATOM_CAS_RE.search(_ptx(debug=True))
 
 
 def test_guard_is_absent_from_fastmath_float_ptx():
@@ -335,5 +340,5 @@ def test_guard_is_absent_from_fastmath_float_ptx():
     sig = types.void(types.float32[:], types.float32[:], types.float32[:])
     checked, _ = compile_ptx(body, sig, debug=True, opt=False, cc=(8, 0))
     relaxed, _ = compile_ptx(body, sig, debug=True, opt=False, fastmath=True, cc=(8, 0))
-    assert "atom.cas" in checked
-    assert "atom.cas" not in relaxed
+    assert _ATOM_CAS_RE.search(checked)
+    assert not _ATOM_CAS_RE.search(relaxed)

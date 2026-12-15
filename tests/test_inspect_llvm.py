@@ -4,7 +4,7 @@
 import pytest
 
 from gpu_utils import requires_llvm70
-from numba_cuda_mlir import cuda, types
+from numba_cuda_mlir import cuda, mlir_optimization, types
 from numba_cuda_mlir.tools import generate_mangled_name
 
 
@@ -15,7 +15,10 @@ from numba_cuda_mlir.tools import generate_mangled_name
         pytest.param("sm_100", "LLVMDialectModule", "ptr %0", id="opaque-pointers"),
     ],
 )
-def test_inspect_llvm_uses_architecture_natural_ir(chip, source_filename, ptr_type):
+def test_inspect_llvm_uses_architecture_natural_ir(chip, source_filename, ptr_type, monkeypatch):
+    if chip == "sm_90":
+        monkeypatch.setattr(mlir_optimization, "_supports_nvvm_latest", lambda: False)
+
     @cuda.jit(device=True, chip=chip)
     def foo(arr, value):
         arr[0] = value
@@ -32,7 +35,9 @@ def test_inspect_llvm_uses_architecture_natural_ir(chip, source_filename, ptr_ty
 
 @requires_llvm70
 @pytest.mark.parametrize("lto", [False, True])
-def test_inspect_llvm_preserves_llvm70_lto_debug_mode(lto):
+def test_inspect_llvm_preserves_llvm70_lto_debug_mode(lto, monkeypatch):
+    monkeypatch.setattr(mlir_optimization, "_supports_nvvm_latest", lambda: False)
+
     @cuda.jit(device=True, chip="sm_90", debug=True, lto=lto, opt=False)
     def foo(value):
         return value + 1

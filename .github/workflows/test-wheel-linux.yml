@@ -34,6 +34,9 @@ on:
       extra-cuda-components:
         type: string
         default: ""
+      disable-nvvm-latest:
+        type: string
+        default: "0"
 
 defaults:
   run:
@@ -188,6 +191,7 @@ jobs:
           CUDA_VER: ${{ matrix.CUDA_VER }}
           LOCAL_CTK: ${{ matrix.LOCAL_CTK }}
           TEST_SCRIPT: ${{ inputs.test-script }}
+          NUMBA_CUDA_MLIR_DISABLE_NVVM_LATEST: ${{ inputs.disable-nvvm-latest }}
         run: |
           if [[ "${LOCAL_CTK}" != 1 ]]; then
             export NUMBA_CUDA_MLIR_TEST_WHEEL_ONLY=1

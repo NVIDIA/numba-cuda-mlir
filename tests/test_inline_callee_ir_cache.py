@@ -85,8 +85,10 @@ def test_literal_unroll_in_inlined_callee():
     @cuda.jit
     def kernel(out, inp):
         out[0] = callee(inp[0])
+        out[1] = callee(inp[1])
 
-    inp = np.array([0.5], dtype=np.float64)
-    out = np.zeros(1, dtype=np.float64)
+    inp = np.array([0.5, 1.5], dtype=np.float64)
+    out = np.zeros(2, dtype=np.float64)
     kernel[1, 1](out, inp)
     assert out[0] == callee.py_func(inp[0])
+    assert out[1] == callee.py_func(inp[1])

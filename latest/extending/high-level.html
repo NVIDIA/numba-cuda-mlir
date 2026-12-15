@@ -427,6 +427,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../reference/compilation.html">Compilation API</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../reference/kernel.html">CUDA Kernel API</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../reference/cache_hints.html">Cache Hints for Memory Operations</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../reference/loop_unroll.html">Loop Unrolling</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../reference/types.html">CUDA-Specific Types</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../reference/libdevice.html">Libdevice functions</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../reference/envvars.html">Environment Variables</a></li>
@@ -559,7 +560,7 @@ compilation error occurs.</p>
 The arguments matched by <code class="docutils literal notranslate"><span class="pre">*args</span></code> are passed to the implementation function as
 a tuple of Numba types, and are bundled into a single tuple argument in the
 implementation.</p>
-<p>Consume the bundle with <code class="xref py py-func docutils literal notranslate"><span class="pre">consteval()</span></code>.
+<p>Consume the bundle with <a class="reference internal" href="../reference/loop_unroll.html#numba_cuda_mlir.cuda.experimental.consteval" title="numba_cuda_mlir.cuda.experimental.consteval"><code class="xref py py-func docutils literal notranslate"><span class="pre">consteval()</span></code></a>.
 The arity is fixed for each compiled overload, so <code class="docutils literal notranslate"><span class="pre">consteval</span></code> unrolls the loop
 before compilation into one copy of the body per element: no loop and no tuple
 indexing remain at runtime, and the elements may have differing types, including
@@ -626,7 +627,7 @@ type, since a loop variable has a single type. Prefer <code class="docutils lite
 implementation serves any bundle.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p><code class="xref py py-func docutils literal notranslate"><span class="pre">consteval()</span></code> is experimental.</p>
+<p><a class="reference internal" href="../reference/loop_unroll.html#numba_cuda_mlir.cuda.experimental.consteval" title="numba_cuda_mlir.cuda.experimental.consteval"><code class="xref py py-func docutils literal notranslate"><span class="pre">consteval()</span></code></a> is experimental.</p>
 </div>
 </section>
 <section id="variadic-keyword-implementations">

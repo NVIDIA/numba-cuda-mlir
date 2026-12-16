@@ -50,23 +50,19 @@ class OpForType:
     cast_to_return_type: bool = False
 
 
-def _get_float_of_same_size_as(ty: ir.Type) -> ir.Type:
-    """
-    This could be more general. We will need more complicated casting
-    logic depending on the operation, and we should generalize this
-    and move into mlir utils.
+def _get_float_domain_of(ty: ir.Type) -> ir.Type:
+    """The floating-point type a math operand of this type computes in.
+
+    Integers go to f64 whatever their width: an integer carries no precision
+    of its own to preserve, and f64 is what CPython and NumPy compute these
+    in. Picking by width instead would compute math.sqrt(int32) in f32 and
+    return seven correct digits. Floats keep their own type.
     """
     match ty:
         case ir.IndexType():
             return T.f64()
         case ir.IntegerType():
-            match ty.width:
-                case 64:
-                    return T.f64()
-                case 1 | 8 | 16 | 32:
-                    return T.f32()
-                case _:
-                    raise ValueError(f"Unsupported integer type width: {ty.width}")
+            return T.f64()
         case ir.FloatType():
             return ty
         case _:
@@ -74,7 +70,7 @@ def _get_float_of_same_size_as(ty: ir.Type) -> ir.Type:
 
 
 def _cast_to_float_of_same_size(value: ir.Value, source_type: types.Type | None = None) -> ir.Value:
-    float_type = _get_float_of_same_size_as(value.type)
+    float_type = _get_float_domain_of(value.type)
     signed = None
     if source_type is not None:
         target_type = types.float32 if float_type == T.f32() else types.float64
@@ -220,13 +216,13 @@ def _operator_mapping() -> dict:
             _make_fcmp(arith.CmpFPredicate.OEQ),
             _make_icmp(arith.CmpIPredicate.eq),
             _make_icmp(arith.CmpIPredicate.eq),
-            None,
+            complex_dialect.eq,
         ),
         operator.ne: OpForType(
             _make_fcmp(arith.CmpFPredicate.UNE),
             _make_icmp(arith.CmpIPredicate.ne),
             _make_icmp(arith.CmpIPredicate.ne),
-            None,
+            complex_dialect.neq,
         ),
         operator.rshift: OpForType(
             None,
@@ -291,6 +287,8 @@ def pow_cg(builder, target, args, kwargs):
     target_type = builder.get_numba_type(target.name)
     target_mlir_type = builder.get_mlir_type(target_type)
     lhs, rhs = args
+    lhs_numba_type = builder.get_numba_type(lhs.name)
+    rhs_numba_type = builder.get_numba_type(rhs.name)
     lhs, rhs = builder.load_var(lhs), builder.load_var(rhs)
     lhs_mlir_type, rhs_mlir_type = lhs.type, rhs.type
     match (lhs_mlir_type, rhs_mlir_type):
@@ -305,16 +303,23 @@ def pow_cg(builder, target, args, kwargs):
             if rhs_mlir_type.width != 32:
                 rhs = convert(rhs, T.i32())
             op = math_dialect.fpowi
+        case (ir.IntegerType(), ir.FloatType()):
+            lhs = _convert_operand(lhs, lhs_numba_type, target_type, target_mlir_type)
+            rhs = builder.mlir_convert(rhs, target_mlir_type)
+            op = math_dialect.powf
         case (ir.IntegerType(), ir.IntegerType()):
-            rhs = builder.mlir_convert(rhs, lhs_mlir_type)
-            op = ipowi
-        case (ir.ComplexType(), ir.ComplexType()):
-            op = complex_dialect.pow
-        case (ir.ComplexType(), ir.IntegerType()):
-            op = complex_dialect.powi
-        case (ir.ComplexType(), ir.FloatType()):
+            lhs = _convert_operand(lhs, lhs_numba_type, target_type, target_mlir_type)
+            rhs = _convert_operand(rhs, rhs_numba_type, target_type, target_mlir_type)
+            # Both operands are now at target_type, so that is the exponent's
+            # signedness.
+            op = functools.partial(ipowi, signed=target_type.signed)
+        case (ir.ComplexType(), ir.ComplexType()) | (ir.ComplexType(), ir.FloatType()):
+            lhs = builder.mlir_convert(lhs, target_mlir_type)
             rhs = builder.mlir_convert(rhs, target_mlir_type)
             op = complex_dialect.pow
+        case (ir.ComplexType(), ir.IntegerType()):
+            lhs = builder.mlir_convert(lhs, target_mlir_type)
+            op = complex_dialect.powi
         case _:
             raise ValueError(f"Unsupported types: {lhs_mlir_type} and {rhs_mlir_type}")
 
@@ -412,10 +417,17 @@ def _bin_op_cg(op, builder, target, args, kwargs):
     if promoted_numba_type is None:
         unified_type = lowering_utilities.numpy_implicit_type_promotion(lhs.type, rhs.type)
 
+    if op in (operator.truediv, operator.itruediv):
+        # Checked before the operands are widened: conversion to the unified
+        # type cannot turn a zero divisor into a nonzero one, or vice versa.
+        lowering_utilities.guard_zero_division(builder, rhs)
+
     trace("op: %s, target_mlir_type: %s", op, target_mlir_type)
     if found_op := _get_operation_for_op_and_type(op, unified_type, is_unsigned):
-        info, op = found_op
-        assert op is not None, "Expected operation"
+        info, operation = found_op
+        if operation is None:
+            raise ValueError(f"No operation found for {op=} and {unified_type=}")
+        op = operation
         if info.cast_to_return_type:
             lhs = _convert_operand(lhs, lhs_type, target_type, target_mlir_type)
             rhs = _convert_operand(rhs, rhs_type, target_type, target_mlir_type)
@@ -620,8 +632,10 @@ def math_ceil_cg(mlir_lower, target, args, kwargs):
     assert not kwargs, "math_ceil_intrinsic does not accept any keyword arguments"
     value = mlir_lower.load_var(args[0])
     if _is_integer_type(value.type):
-        # ceil of an integer is the integer itself, but convert to float for return type
-        result = _cast_to_float_of_same_size(value, mlir_lower.get_numba_type(args[0].name))
+        # ceil of an integer is that integer, and the declared return type
+        # is already the integer type. Going through a float loses values
+        # the float cannot represent exactly.
+        result = value
     else:
         result = math_dialect.ceil(value)
     mlir_lower.store_var(target, result)
@@ -632,8 +646,10 @@ def math_floor_cg(mlir_lower, target, args, kwargs):
     assert not kwargs, "math_floor does not accept any keyword arguments"
     value = mlir_lower.load_var(args[0])
     if _is_integer_type(value.type):
-        # floor of an integer is the integer itself, but convert to float for return type
-        result = _cast_to_float_of_same_size(value, mlir_lower.get_numba_type(args[0].name))
+        # floor of an integer is that integer, and the declared return type
+        # is already the integer type. Going through a float loses values
+        # the float cannot represent exactly.
+        result = value
     else:
         result = math_dialect.floor(value)
     mlir_lower.store_var(target, result)
@@ -644,8 +660,10 @@ def math_trunc_cg(mlir_lower, target, args, kwargs):
     assert not kwargs, "math_trunc does not accept any keyword arguments"
     value = mlir_lower.load_var(args[0])
     if _is_integer_type(value.type):
-        # trunc of an integer is the integer itself, but convert to float for return type
-        result = _cast_to_float_of_same_size(value, mlir_lower.get_numba_type(args[0].name))
+        # trunc of an integer is that integer, and the declared return type
+        # is already the integer type. Going through a float loses values
+        # the float cannot represent exactly.
+        result = value
     else:
         result = math_dialect.trunc(value)
     mlir_lower.store_var(target, result)
@@ -968,6 +986,7 @@ def mod_cg(builder, target, args, kwargs):
     lhs, rhs = args
     lhs = _load_and_convert_operand(builder, lhs, target_type, target_mlir_type)
     rhs = _load_and_convert_operand(builder, rhs, target_type, target_mlir_type)
+    lowering_utilities.guard_zero_division(builder, rhs)
 
     with builder.checked_division_context(operator.mod, target_type, lhs, rhs):
         match target_mlir_type:
@@ -1105,6 +1124,7 @@ def floordiv_cg(builder, target, args, kwargs):
     lhs, rhs = args
     lhs = _load_and_convert_operand(builder, lhs, target_type, target_mlir_type)
     rhs = _load_and_convert_operand(builder, rhs, target_type, target_mlir_type)
+    lowering_utilities.guard_zero_division(builder, rhs)
 
     with builder.checked_division_context(operator.floordiv, target_type, lhs, rhs):
         match target_mlir_type:

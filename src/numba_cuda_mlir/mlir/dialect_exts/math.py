@@ -13,18 +13,24 @@ from numba_cuda_mlir._mlir.dialects.arith import (
 from numba_cuda_mlir._mlir.ir import InsertionPoint, Location, StringAttr
 
 
-def ipowi(base, exp, *, loc: Location = None):
-    """Integer power via binary exponentiation (exponentiation by squaring)."""
+def ipowi(base, exp, *, signed: bool = True, loc: Location = None):
+    """Integer power via binary exponentiation (exponentiation by squaring).
+
+    ``signed`` describes the exponent. MLIR integers carry no signedness, so an
+    unsigned exponent with its top bit set is indistinguishable from a negative
+    one here; asserting on it would reject a legitimate value.
+    """
     int_type = base.type
     one = ConstantOp(int_type, 1, loc=loc).result
     zero = ConstantOp(int_type, 0, loc=loc).result
 
-    is_non_negative = CmpIOp(CmpIPredicate.sge, exp, zero, loc=loc).result
-    cf.assert_(
-        is_non_negative,
-        StringAttr.get("negative exponent not supported for integer exponentiation"),
-        loc=loc,
-    )
+    if signed:
+        is_non_negative = CmpIOp(CmpIPredicate.sge, exp, zero, loc=loc).result
+        cf.assert_(
+            is_non_negative,
+            StringAttr.get("negative exponent not supported for integer exponentiation"),
+            loc=loc,
+        )
 
     while_op = scf.WhileOp(
         [int_type, int_type, int_type],
@@ -35,7 +41,11 @@ def ipowi(base, exp, *, loc: Location = None):
     before_block = while_op.before.blocks.append(int_type, int_type, int_type)
     with InsertionPoint(before_block):
         result_arg, base_arg, exp_arg = before_block.arguments
-        cond = CmpIOp(CmpIPredicate.sgt, exp_arg, zero, loc=loc).result
+        # Iterate until the exponent reaches zero rather than while it is
+        # positive: the body shifts right logically, so this terminates for
+        # either signedness, and `sgt` would skip the loop entirely for an
+        # unsigned exponent above the sign boundary.
+        cond = CmpIOp(CmpIPredicate.ne, exp_arg, zero, loc=loc).result
         scf.condition(cond, [result_arg, base_arg, exp_arg], loc=loc)
 
     after_block = while_op.after.blocks.append(int_type, int_type, int_type)

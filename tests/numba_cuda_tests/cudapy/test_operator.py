@@ -289,7 +289,8 @@ class TestOperatorModule:
             np.testing.assert_allclose(got, expected)
 
     @pytest.mark.xfail(
-        not cc_X_or_above(10, 0), reason="NVVM verify error below compute capability 10.0"
+        not cc_X_or_above(10, 0),
+        reason="NVVM negates float16 with sub.f16 from -0.0 below compute capability 10.0",
     )
     def test_fp16_neg_ptx(self):
         args = (f2[:], f2)

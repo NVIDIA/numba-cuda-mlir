@@ -1075,6 +1075,13 @@ def register_activemask_lowering():
 register_activemask_lowering()
 
 
+@lower(numba_cuda_mlir.cuda.lanemask_lt)
+def lower_cuda_lanemask_lt(builder: MLIRLower, target, args, kwargs):
+    # %lanemask_lt has one bit set for each lane below the calling thread's: (1 << laneid) - 1.
+    result = nvvm.read_ptx_sreg_lanemask_lt()
+    builder.store_var(target, result)
+
+
 def _get_string_value(value: ir.StringAttr | str) -> str:
     match value:
         case ir.StringAttr() as s:
@@ -1169,7 +1176,7 @@ def inline_ptx_intrinsic(typingctx, ptx_code, *args, **kwargs):
             return types.Tuple(result_types)(ptx_code, *args), _cg_inline_ptx
 
 
-def atomic_binop_for_operator(oper, element_type: ir.Type):
+def atomic_binop_for_operator(oper, element_type: ir.Type, signed: bool):
     match oper:
         case cuda.atomic.add | cuda.atomic.sub:
             match element_type:
@@ -1192,25 +1199,25 @@ def atomic_binop_for_operator(oper, element_type: ir.Type):
         case cuda.atomic.min:
             match element_type:
                 case ir.IntegerType():
-                    return llvm.AtomicBinOp.min
+                    return llvm.AtomicBinOp.min if signed else llvm.AtomicBinOp.umin
                 case ir.FloatType():
                     return llvm.AtomicBinOp.fminimum
         case cuda.atomic.max:
             match element_type:
                 case ir.IntegerType():
-                    return llvm.AtomicBinOp.max
+                    return llvm.AtomicBinOp.max if signed else llvm.AtomicBinOp.umax
                 case ir.FloatType():
                     return llvm.AtomicBinOp.fmaximum
         case cuda.atomic.nanmin:
             match element_type:
                 case ir.IntegerType():
-                    return llvm.AtomicBinOp.min
+                    return llvm.AtomicBinOp.min if signed else llvm.AtomicBinOp.umin
                 case ir.FloatType():
                     return llvm.AtomicBinOp.fmin
         case cuda.atomic.nanmax:
             match element_type:
                 case ir.IntegerType():
-                    return llvm.AtomicBinOp.max
+                    return llvm.AtomicBinOp.max if signed else llvm.AtomicBinOp.umax
                 case ir.FloatType():
                     return llvm.AtomicBinOp.fmax
     raise NotImplementedError(f"AtomicRMW {oper=} not implemented for {element_type}")
@@ -1225,10 +1232,14 @@ generic_rmw = region_op(
 def cuda_atomic_inc_body_builder(value_at_index, argument_value):
     """
     Perform array[idx] = (0 if array[idx] >= value else array[idx] + 1).
+
+    cuda.atomic.inc is typed over unsigned integers only, so the comparison
+    is always unsigned. The comparison dunders on an MLIR value would emit a
+    signed predicate.
     """
     value_type = value_at_index.type
     result = arith.select(
-        value_at_index >= argument_value,
+        arith.cmpi(arith.CmpIPredicate.uge, value_at_index, argument_value),
         int_of(0, value_type),
         value_at_index + 1,
     )
@@ -1238,9 +1249,13 @@ def cuda_atomic_inc_body_builder(value_at_index, argument_value):
 def cuda_atomic_dec_body_builder(value_at_index, argument_value):
     """
     Perform array[idx] = (value if (array[idx] == 0) or (array[idx] > value) else array[idx] - 1).
+
+    cuda.atomic.dec is typed over unsigned integers only, so the comparison
+    is always unsigned. The comparison dunders on an MLIR value would emit a
+    signed predicate.
     """
     result = arith.select(
-        (value_at_index == 0) | (value_at_index > argument_value),
+        (value_at_index == 0) | arith.cmpi(arith.CmpIPredicate.ugt, value_at_index, argument_value),
         argument_value,
         value_at_index - 1,
     )
@@ -1252,6 +1267,17 @@ def _require_aligned_array(builder, array_var):
         from numba_cuda_mlir.numba_cuda.core.errors import TypingError
 
         raise TypingError("Atomic operations require an aligned array")
+
+
+def _array_dtype_signed(builder, array_var):
+    """
+    Whether the array's element dtype is a signed integer.
+
+    MLIR integer types are signless, so the memref element type cannot say
+    which ordering an atomic min/max must use. Only the Numba dtype can.
+    """
+    dtype = builder.get_numba_type(array_var.name).dtype
+    return isinstance(dtype, types.Integer) and dtype.signed
 
 
 def cuda_generic_atomic_cg(builder, target, mr, indices, value, body_builder):
@@ -1266,12 +1292,14 @@ def cuda_generic_atomic_cg(builder, target, mr, indices, value, body_builder):
     builder.store_var(target, ir.Value(rmw))
 
 
-def cuda_atomic_cg(oper, builder, target, mr, indices, value):
+def cuda_atomic_cg(oper, builder, target, mr, indices, value, signed):
     value_type = mr.type.element_type
-    binop = atomic_binop_for_operator(oper, value_type)
+    binop = atomic_binop_for_operator(oper, value_type, signed)
     value = convert(value, value_type)
     if oper == cuda.atomic.sub:
-        value = 0 - value
+        # Add -value. Floats flip their sign bit: 0.0 - value would give +0.0 for
+        # value = 0.0, so -0.0 - 0.0 would store +0.0 instead of -0.0.
+        value = arith.negf(value) if isinstance(value_type, ir.FloatType) else 0 - value
     indices = list(map(index_of, indices))
     ptr = memref_to_llvm_ptr(mr, indices)
     result = llvm.atomicrmw(binop, ptr, value, llvm.AtomicOrdering.monotonic)
@@ -1282,15 +1310,17 @@ def _register_cuda_atomic_lowerings(intrin):
     @lower(intrin, types.Array, types.Number, types.Number)
     def _atomic_1d(builder, target, args, kwargs, intrin=intrin):
         _require_aligned_array(builder, args[0])
+        signed = _array_dtype_signed(builder, args[0])
         mr, index, value = builder.load_vars(args)
-        cuda_atomic_cg(intrin, builder, target, mr, [index], value)
+        cuda_atomic_cg(intrin, builder, target, mr, [index], value, signed)
 
     @lower(intrin, types.Array, types.UniTuple, types.Number)
     @lower(intrin, types.Array, types.Tuple, types.Number)
     def _atomic_nd(builder, target, args, kwargs, intrin=intrin):
         _require_aligned_array(builder, args[0])
+        signed = _array_dtype_signed(builder, args[0])
         mr, indices, value = builder.load_vars(args)
-        cuda_atomic_cg(intrin, builder, target, mr, tuple(indices), value)
+        cuda_atomic_cg(intrin, builder, target, mr, tuple(indices), value, signed)
 
 
 for intrin in (
@@ -1447,9 +1477,17 @@ def cbrt(builder, target, args, kwargs):
 def fma(builder, target, args, kwargs):
     from numba_cuda_mlir._mlir.dialects import math
 
-    x, y, z = builder.load_vars(args)
-    res = math.fma(x, y, z)
-    builder.store_var(target, res)
+    result_type = builder.get_numba_type(target.name)
+    mlir_result_type = builder.get_mlir_type(result_type)
+    operands = [
+        convert(
+            builder.load_var(arg),
+            mlir_result_type,
+            signed=get_conversion_signedness(builder.get_numba_type(arg.name), result_type),
+        )
+        for arg in args
+    ]
+    builder.store_var(target, math.fma(*operands))
 
 
 @lower(cuda.ffs, types.Number)
@@ -1498,7 +1536,7 @@ def _lower_fp16_intrinsics():
         (fp16.hsub, operator.sub, 2),
         (fp16.hmul, operator.mul, 2),
         (fp16.hdiv, operator.truediv, 2),
-        (fp16.hneg, lambda x: 0 - x, 1),
+        (fp16.hneg, arith.negf, 1),
         (fp16.habs, math.absf, 1),
         (fp16.hmax, arith.maxnumf, 2),
         (fp16.hmin, arith.minnumf, 2),
@@ -1653,3 +1691,28 @@ def register_cache_hint_lowerings():
 
 
 register_cache_hint_lowerings()
+
+
+def _hint_iterable(builder, target, iterable, count):
+    builder.store_var(target, builder.load_var(iterable))
+    builder._unroll_hints[target.name] = "full = true" if count is None else f"count = {count}"
+
+
+def register_loop_unroll_lowerings():
+    """Register lowerings for the loop unroll hints."""
+    from numba_cuda_mlir.cuda import experimental
+
+    @lower(experimental.unroll, types.Any)
+    @lower(experimental.unroll, types.Any, types.Any)
+    def unroll(builder, target, args, kwargs):
+        count = args[1] if len(args) == 2 else dict(kwargs).get("count")
+        count_type = types.none if count is None else builder.get_numba_type(count.name)
+        count = None if isinstance(count_type, types.NoneType) else count_type.literal_value
+        _hint_iterable(builder, target, args[0], count)
+
+    @lower(experimental.nounroll, types.Any)
+    def nounroll(builder, target, args, kwargs):
+        _hint_iterable(builder, target, args[0], 1)
+
+
+register_loop_unroll_lowerings()

@@ -36,7 +36,7 @@ reviews:
       - "^branch/[0-9]+\\.[0-9]+\\.x$"
     ignore_title_keywords: ["WIP", "[skip review]"]
     labels: ["!do-not-review"]
-  ignore_usernames: ["copy-pr-bot", "dependabot[bot]", "github-actions[bot]", "nv-automation-bot"]
+    ignore_usernames: ["copy-pr-bot", "dependabot[bot]", "github-actions[bot]", "nv-automation-bot"]
 
   path_instructions:
     - path: "**/*"

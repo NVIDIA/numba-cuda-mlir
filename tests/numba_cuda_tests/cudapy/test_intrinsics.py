@@ -12,6 +12,7 @@ import pytest
 from numba_cuda_mlir.numba_cuda.core.errors import TypingError
 from numba_cuda_mlir.numba_cuda.types import f2
 from numba_cuda_mlir.testing import NumbaCUDATestCase
+from numba_cuda_mlir.numba_cuda.testing import cc_X_or_above
 
 
 def simple_threadidx(ary):
@@ -80,6 +81,34 @@ def simple_fma(ary, a, b, c):
     ary[0] = cuda.fma(a, b, c)
 
 
+def simple_fma_literal_a(ary, b, c):
+    ary[0] = cuda.fma(2.0, b, c)
+
+
+def simple_fma_literal_b(ary, a, c):
+    ary[0] = cuda.fma(a, 3.0, c)
+
+
+def simple_fma_literal_c(ary, a, b):
+    ary[0] = cuda.fma(a, b, 4.0)
+
+
+def simple_fma_int_literal_c(ary, a, b):
+    ary[0] = cuda.fma(a, b, 4)
+
+
+def simple_fma_f4_literal_c(ary, a, b):
+    ary[0] = cuda.fma(a, b, np.float32(4.0))
+
+
+def simple_fma_cancelling_literal(ary, a, b):
+    ary[0] = cuda.fma(a, b, -0.1)
+
+
+def simple_fma_cancelling_f4_literal(ary, a, b):
+    ary[0] = cuda.fma(a, b, np.float32(-0.1))
+
+
 def simple_hadd(ary, a, b):
     ary[0] = cuda.fp16.hadd(a[0], b[0])
 
@@ -130,6 +159,12 @@ def simple_hneg(ary, a):
 
 def simple_hneg_scalar(ary, a):
     ary[0] = cuda.fp16.hneg(a)
+
+
+def simple_hneg_kernel(ary, a):
+    i = cuda.grid(1)
+    if i < ary.size:
+        ary[i] = cuda.fp16.hneg(a[i])
 
 
 def simple_habs(ary, a):
@@ -617,6 +652,66 @@ class TestCudaIntrinsic(NumbaCUDATestCase):
         compiled[1, 1](ary, 2.0, 3.0, 4.0)
         np.testing.assert_allclose(ary[0], 2 * 3 + 4)
 
+    def test_fma_f4_literal_a(self):
+        compiled = numba_cuda_mlir.cuda.jit("void(f4[:], f4, f4)")(simple_fma_literal_a)
+        ary = np.zeros(1, dtype=np.float32)
+        compiled[1, 1](ary, np.float32(3.0), np.float32(4.0))
+        np.testing.assert_allclose(ary[0], 2 * 3 + 4)
+
+    def test_fma_f4_literal_b(self):
+        compiled = numba_cuda_mlir.cuda.jit("void(f4[:], f4, f4)")(simple_fma_literal_b)
+        ary = np.zeros(1, dtype=np.float32)
+        compiled[1, 1](ary, np.float32(2.0), np.float32(4.0))
+        np.testing.assert_allclose(ary[0], 2 * 3 + 4)
+
+    def test_fma_f4_literal_c(self):
+        compiled = numba_cuda_mlir.cuda.jit("void(f4[:], f4, f4)")(simple_fma_literal_c)
+        ary = np.zeros(1, dtype=np.float32)
+        compiled[1, 1](ary, np.float32(2.0), np.float32(3.0))
+        np.testing.assert_allclose(ary[0], 2 * 3 + 4)
+
+    def test_fma_f4_int_literal_c(self):
+        compiled = numba_cuda_mlir.cuda.jit("void(f4[:], f4, f4)")(simple_fma_int_literal_c)
+        ary = np.zeros(1, dtype=np.float32)
+        compiled[1, 1](ary, np.float32(2.0), np.float32(3.0))
+        np.testing.assert_allclose(ary[0], 2 * 3 + 4)
+
+    def test_fma_f4_f4_literal_c(self):
+        compiled = numba_cuda_mlir.cuda.jit("void(f4[:], f4, f4)")(simple_fma_f4_literal_c)
+        ary = np.zeros(1, dtype=np.float32)
+        compiled[1, 1](ary, np.float32(2.0), np.float32(3.0))
+        np.testing.assert_allclose(ary[0], 2 * 3 + 4)
+
+    def test_fma_f8_f4_literal_c(self):
+        compiled = numba_cuda_mlir.cuda.jit("void(f8[:], f8, f8)")(simple_fma_f4_literal_c)
+        ary = np.zeros(1, dtype=np.float64)
+        compiled[1, 1](ary, 2.0, 3.0)
+        np.testing.assert_allclose(ary[0], 2 * 3 + 4)
+
+    def test_fma_literal_width_follows_resolved_type(self):
+        """
+        cuda.fma is a ConcreteTemplate offering (f4, f4, f4) -> f4 and
+        (f8, f8, f8) -> f8. A Python float literal is a float64, so a float32
+        argument alongside one resolves to the f8 case and the product is
+        computed in float64, rounding only on the store. Spelling the same
+        constant np.float32 keeps the whole fma in float32.
+
+        1.0 * float32(0.1) cancels float32(-0.1) exactly but is 1.49e-9 away
+        from the float64 -0.1 the literal denotes, so the two spellings
+        legitimately disagree.
+        """
+        a, b = np.float32(1.0), np.float32(0.1)
+
+        compiled = numba_cuda_mlir.cuda.jit("void(f4[:], f4, f4)")(simple_fma_cancelling_f4_literal)
+        ary = np.zeros(1, dtype=np.float32)
+        compiled[1, 1](ary, a, b)
+        self.assertEqual(ary[0], np.float32(0.0))
+
+        compiled = numba_cuda_mlir.cuda.jit("void(f4[:], f4, f4)")(simple_fma_cancelling_literal)
+        ary = np.zeros(1, dtype=np.float32)
+        compiled[1, 1](ary, a, b)
+        self.assertEqual(ary[0], np.float32(np.float64(a) * np.float64(b) - 0.1))
+
     def test_hadd(self):
         compiled = numba_cuda_mlir.cuda.jit("void(f2[:], f2[:], f2[:])")(simple_hadd)
         ary = np.zeros(1, dtype=np.float16)
@@ -747,7 +842,19 @@ class TestCudaIntrinsic(NumbaCUDATestCase):
         ref = -arg1
         np.testing.assert_allclose(ary[0], ref, rtol=self.FLOAT16_RTOL)
 
-    @pytest.mark.xfail(True, reason="NVVM verify failed")
+    def test_hneg_signed_zero(self):
+        # hneg flips the sign, as __hneg does: 0.0 - x would give +0.0 for x = 0.0
+        compiled = numba_cuda_mlir.cuda.jit("void(f2[:], f2[:])")(simple_hneg_kernel)
+        arg = np.array([0.0, -0.0, 1.5, -1.5, np.inf, -np.inf], dtype=np.float16)
+        ary = np.zeros_like(arg)
+        compiled[1, arg.size](ary, arg)
+        np.testing.assert_array_equal(ary, -arg)
+        np.testing.assert_array_equal(np.signbit(ary), np.signbit(-arg))
+
+    @pytest.mark.xfail(
+        not cc_X_or_above(10, 0),
+        reason="NVVM negates float16 with sub.f16 from -0.0 below compute capability 10.0",
+    )
     def test_hneg_ptx(self):
         compiled = numba_cuda_mlir.cuda.jit("void(f2[:], f2)", lto=True)(simple_hneg_scalar)
         args = (f2[:], f2)

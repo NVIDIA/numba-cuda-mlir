@@ -23,6 +23,60 @@
 using namespace llvm70;
 using namespace mlir;
 
+// LLVM 7 prints emission kind 3 (DebugDirectivesOnly) with an empty name, which
+// libnvvm cannot parse. Write the name in.
+static void nameEmissionKind(std::string &ir) {
+  static constexpr llvm::StringLiteral kEmpty = "emissionKind: ,";
+  static constexpr llvm::StringLiteral kFixed =
+      "emissionKind: DebugDirectivesOnly,";
+  size_t pos = 0;
+  while ((pos = ir.find(kEmpty.data(), pos)) != std::string::npos) {
+    size_t bol = ir.rfind('\n', pos);
+    bol = (bol == std::string::npos) ? 0 : bol + 1;
+    if (ir[bol] != '!') {
+      pos += kEmpty.size();
+      continue;
+    }
+    ir.replace(pos, kEmpty.size(), kFixed.data());
+    pos += kFixed.size();
+  }
+}
+
+// The LLVM 7 C API cannot set fast-math flags. tagFastmath names each flagged
+// instruction __fmf.<mask>_<n>, and this function adds the flag keywords after
+// the opcode on each of those lines.
+static std::string injectFastmathFlags(llvm::StringRef ir) {
+  // nnan=1, ninf=2, nsz=4, arcp=8, contract=16, afn=32, reassoc=64.
+  static constexpr const char *kFlags[] = {"nnan",     "ninf", "nsz",    "arcp",
+                                           "contract", "afn",  "reassoc"};
+  llvm::SmallVector<llvm::StringRef> lines;
+  ir.split(lines, '\n');
+  std::string out;
+  out.reserve(ir.size());
+  for (size_t i = 0; i < lines.size(); ++i) {
+    llvm::StringRef line = lines[i];
+    if (i)
+      out += '\n';
+    llvm::StringRef rest = line.ltrim(" \t");
+    unsigned mask = 0, n = 0;
+    if (!rest.consume_front("%__fmf.") || rest.consumeInteger(10, mask) ||
+        !rest.consume_front("_") || rest.consumeInteger(10, n) ||
+        !rest.consume_front(" = ")) {
+      out.append(line.data(), line.size());
+      continue;
+    }
+    size_t opcodeEnd = rest.data() + rest.split(' ').first.size() - line.data();
+    out.append(line.data(), opcodeEnd);
+    for (size_t bit = 0; bit < std::size(kFlags); ++bit)
+      if (mask & (1u << bit)) {
+        out += ' ';
+        out += kFlags[bit];
+      }
+    out.append(line.data() + opcodeEnd, line.size() - opcodeEnd);
+  }
+  return out;
+}
+
 //===----------------------------------------------------------------------===//
 // Public entry points
 //===----------------------------------------------------------------------===//
@@ -51,7 +105,7 @@ llvm::Expected<std::string> llvm70::translateToNVVMIR(gpu::GPUModuleOp gpuMod,
   auto builderOrErr = translateToLLVM70Module(gpuMod, opts);
   if (!builderOrErr)
     return builderOrErr.takeError();
-  return (*builderOrErr)->printModuleToString();
+  return injectFastmathFlags((*builderOrErr)->printModuleToString());
 }
 
 llvm::Expected<std::string> llvm70::translateToPTX(gpu::GPUModuleOp gpuMod,
@@ -74,7 +128,8 @@ llvm::Expected<std::string> llvm70::translateToPTX(gpu::GPUModuleOp gpuMod,
   const char *modData = nullptr;
   size_t modSize = 0;
   if (builder->requiresTextualSerialization()) {
-    moduleText = builder->printModuleToString();
+    moduleText = injectFastmathFlags(builder->printModuleToString());
+    nameEmissionKind(moduleText);
     modData = moduleText.data();
     modSize = moduleText.size();
   } else {
@@ -117,8 +172,9 @@ llvm::Expected<std::string> llvm70::translateToPTX(gpu::GPUModuleOp gpuMod,
 
   std::string computeArch =
       "compute_" + opts.chip.substr(opts.chip.find_first_of("0123456789"));
-  auto ptxOrErr =
-      (*compilerOrErr)->compile(computeArch, modules, opts.optLevel, opts.genLTO);
+  auto ptxOrErr = (*compilerOrErr)
+                      ->compile(computeArch, modules, opts.optLevel,
+                                opts.genLTO, opts.nvvmOptions);
 
   if (buf)
     builder->disposeMemoryBuffer(buf);
@@ -1181,6 +1237,21 @@ llvm::Error MLIRToLLVM70::translateAddressOfOp(Operation *op) {
   return llvm::Error::success();
 }
 
+// Name op's instruction for injectFastmathFlags when op has fast-math flags.
+void MLIRToLLVM70::tagFastmath(Operation *op, LLVMValueRef inst) {
+  if (!inst)
+    return;
+  auto iface = dyn_cast<LLVM::FastmathFlagsInterface>(op);
+  if (!iface)
+    return;
+  unsigned mask = static_cast<unsigned>(iface.getFastmathAttr().getValue());
+  if (!mask)
+    return;
+  std::string name =
+      ("__fmf." + llvm::Twine(mask) + "_" + llvm::Twine(fmfCounter++)).str();
+  b.setFastmathMarkerName(inst, name.c_str());
+}
+
 llvm::Error MLIRToLLVM70::translateArithOp(Operation *op) {
   LLVMValueRef result = nullptr;
 
@@ -1191,6 +1262,7 @@ llvm::Error MLIRToLLVM70::translateArithOp(Operation *op) {
     if (bf)
       operand = bf16ToF32(operand);
     result = b.buildFNeg(operand, "");
+    tagFastmath(op, result);
     if (bf)
       result = f32ToBf16(result);
     mapValue(fneg.getResult(), result);
@@ -1281,6 +1353,7 @@ llvm::Error MLIRToLLVM70::translateArithOp(Operation *op) {
                                    "unhandled arith op: %s",
                                    op->getName().getStringRef().str().c_str());
 
+  tagFastmath(op, result);
   if (bf)
     result = f32ToBf16(result);
 
@@ -1395,6 +1468,7 @@ llvm::Error MLIRToLLVM70::translateFCmpOp(Operation *op) {
     rhsVal = bf16ToF32(rhsVal);
   }
   auto result = b.buildFCmp(lp, lhsVal, rhsVal, "");
+  tagFastmath(op, result);
   mapValue(fcmpOp.getResult(), result);
   return llvm::Error::success();
 }
@@ -1816,6 +1890,7 @@ llvm::Error MLIRToLLVM70::translateUnaryFloatIntrinsic(Operation *op,
   LLVMValueRef arg = lookupValue(in);
   if (bf) arg = bf16ToF32(arg);
   LLVMValueRef result = b.buildCall(fn, &arg, 1, "");
+  tagFastmath(op, result);
   if (bf) result = f32ToBf16(result);
   mapValue(res, result);
   return llvm::Error::success();
@@ -1865,6 +1940,7 @@ llvm::Error MLIRToLLVM70::translateBinaryFloatIntrinsic(Operation *op,
   LLVMValueRef args[2] = {lookupValue(lhs), lookupValue(rhs)};
   if (bf) { args[0] = bf16ToF32(args[0]); args[1] = bf16ToF32(args[1]); }
   LLVMValueRef result = b.buildCall(fn, args, 2, "");
+  tagFastmath(op, result);
   if (bf) result = f32ToBf16(result);
   mapValue(res, result);
   return llvm::Error::success();
@@ -1894,6 +1970,7 @@ llvm::Error MLIRToLLVM70::translateMinimumMaximumOp(Operation *op,
   if (bf) { a = bf16ToF32(a); bv = bf16ToF32(bv); }
   LLVMValueRef args[2] = {a, bv};
   LLVMValueRef mmnResult = b.buildCall(fn, args, 2, "");
+  tagFastmath(op, mmnResult);
   LLVMValueRef isNaN = b.buildFCmp(LLVMRealUNO, a, bv, "");
   LLVMValueRef nanVal = b.buildFAdd(a, bv, "");
   LLVMValueRef result = b.buildSelect(isNaN, nanVal, mmnResult, "");

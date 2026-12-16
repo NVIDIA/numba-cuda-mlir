@@ -221,11 +221,69 @@ def _declare_dynamic_shared_globals(module: ir.Module):
     visit(module.operation)
 
 
+_FAST_FDIVIDEF = "__nv_fast_fdividef"
+
+
+def _fastmath_flag_set(op) -> frozenset:
+    """Return the flag names in an op's ``#llvm.fastmath`` attribute."""
+    attrs = op.operation.attributes
+    if "fastmathFlags" not in attrs:
+        return frozenset()
+    text = str(attrs["fastmathFlags"])  # e.g. "#llvm.fastmath<nnan, arcp>"
+    inner = text[text.index("<") + 1 : text.rindex(">")]
+    return frozenset(flag.strip() for flag in inner.split(",") if flag.strip())
+
+
+def _is_fast_division(op) -> bool:
+    return isinstance(op.results[0].type, ir.F32Type) and bool(
+        _fastmath_flag_set(op) & {"fast", "arcp"}
+    )
+
+
+def _rewrite_fast_divisions(module: ir.Module):
+    """Replace f32 ``llvm.fdiv`` marked ``arcp`` or ``fast`` with ``__nv_fast_fdividef``."""
+    worklist = []
+
+    def collect(op):
+        if op.name == "llvm.fdiv" and _is_fast_division(op):
+            worklist.append(op)
+        return ir.WalkResult.ADVANCE
+
+    module.operation.walk(collect)
+    if not worklist:
+        return
+
+    for gpu_module in module.body:
+        if isinstance(gpu_module, gpu.GPUModuleOp):
+            block = gpu_module.regions[0].blocks[0]
+            has_decl = any(
+                getattr(op, "sym_name", None) and op.sym_name.value == _FAST_FDIVIDEF
+                for op in block
+            )
+            if not has_decl:
+                decl = ir.Operation.parse(f"llvm.func @{_FAST_FDIVIDEF}(f32, f32) -> f32")
+                ir.InsertionPoint.at_block_begin(block).insert(decl)
+
+    for op in worklist:
+        loc = op.operation.location
+        with ir.InsertionPoint(op), loc:
+            call = llvm.CallOp(
+                result=op.results[0].type,
+                callee_operands=[op.operands[0], op.operands[1]],
+                op_bundle_operands=[],
+                op_bundle_sizes=[],
+                callee=_FAST_FDIVIDEF,
+            )
+        op.results[0].replace_all_uses_with(call.results[0])
+        op.operation.erase()
+
+
 def run_pre_codegen_patterns(module: ir.Module):
     fixup_nvvm_arg_attrs(module.operation)
     _declare_dynamic_shared_globals(module)
     _resolve_exotic_float_casts(module)
     _resolve_shared_bit_storage_float_accesses(module)
+    _rewrite_fast_divisions(module)
     # TODO(ajm): why does this not trigger?
     # patterns = RewritePatternSet()
     # patterns.add(gpu.GPUFuncOp, fixup_nvvm_arg_attrs)

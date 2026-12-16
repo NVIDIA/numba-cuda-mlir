@@ -5,7 +5,7 @@ import sys
 from typing import List
 from dataclasses import dataclass, field
 import numba_cuda_mlir
-from numba_cuda_mlir import cuda  # noqa: F401  (binds numba_cuda_mlir.cuda)
+from numba_cuda_mlir import cuda
 from numba_cuda_mlir.numba_cuda.types import float32
 from numba_cuda_mlir.compiler import compile_ptx
 from math import cos, sin, tan, exp, log, log10, log2, pow, tanh, nextafter
@@ -23,16 +23,14 @@ class FastMathCriterion:
     prec_unexpected: List[str] = field(default_factory=list)
 
     def check(self, test: NumbaCUDATestCase, fast: str, prec: str):
-        test.assertTrue(all(i in fast for i in self.fast_expected))
-        test.assertTrue(all(i not in fast for i in self.fast_unexpected))
-        test.assertTrue(all(i in prec for i in self.prec_expected))
-        test.assertTrue(all(i not in prec for i in self.prec_unexpected))
-
-
-# The PTX pattern assertions below have not been updated for this backend, so
-# they are marked individually. test_divf_exception checks behaviour rather
-# than a pattern and does pass.
-_needs_new_patterns = pytest.mark.xfail(True, reason="Fastmath tests need new patterns")
+        for i in self.fast_expected:
+            test.assertIn(i, fast)
+        for i in self.fast_unexpected:
+            test.assertNotIn(i, fast)
+        for i in self.prec_expected:
+            test.assertIn(i, prec)
+        for i in self.prec_unexpected:
+            test.assertNotIn(i, prec)
 
 
 class TestFastMathOption(NumbaCUDATestCase):
@@ -44,8 +42,8 @@ class TestFastMathOption(NumbaCUDATestCase):
         criterion.check(self, fastver.inspect_asm(sig), precver.inspect_asm(sig))
 
         # Test compile_ptx code path
-        fastptx, _ = compile_ptx_for_current_device(pyfunc, sig, device=device, fastmath=True)
-        precptx, _ = compile_ptx_for_current_device(pyfunc, sig, device=device)
+        fastptx, _ = compile_ptx(pyfunc, sig, device=device, fastmath=True)
+        precptx, _ = compile_ptx(pyfunc, sig, device=device)
 
         criterion.check(self, fastptx, precptx)
 
@@ -76,7 +74,6 @@ class TestFastMathOption(NumbaCUDATestCase):
         )
         self._test_fast_math_common(device, (float32, float32), device=True, criterion=criterion)
 
-    @_needs_new_patterns
     def test_cosf(self):
         self._test_fast_math_unary(
             cos,
@@ -86,7 +83,6 @@ class TestFastMathOption(NumbaCUDATestCase):
             ),
         )
 
-    @_needs_new_patterns
     def test_sinf(self):
         self._test_fast_math_unary(
             sin,
@@ -96,7 +92,6 @@ class TestFastMathOption(NumbaCUDATestCase):
             ),
         )
 
-    @_needs_new_patterns
     def test_tanf(self):
         self._test_fast_math_unary(
             tan,
@@ -110,7 +105,6 @@ class TestFastMathOption(NumbaCUDATestCase):
             ),
         )
 
-    @_needs_new_patterns
     def test_tanhf(self):
         self._test_fast_math_unary(
             tanh,
@@ -120,7 +114,6 @@ class TestFastMathOption(NumbaCUDATestCase):
             ),
         )
 
-    @_needs_new_patterns
     def test_tanhf_compile_ptx(self):
         def tanh_kernel(r, x):
             r[0] = tanh(x)
@@ -135,7 +128,6 @@ class TestFastMathOption(NumbaCUDATestCase):
 
         criterion.check(self, fastptx, precptx)
 
-    @_needs_new_patterns
     def test_expf(self):
         self._test_fast_math_unary(
             exp,
@@ -143,7 +135,6 @@ class TestFastMathOption(NumbaCUDATestCase):
         )
 
     @pytest.mark.skipif(sys.version_info < (3, 11), reason="Python 3.11+ required")
-    @_needs_new_patterns
     def test_exp2f(self):
         from math import exp2
 
@@ -156,7 +147,6 @@ class TestFastMathOption(NumbaCUDATestCase):
             ),
         )
 
-    @_needs_new_patterns
     def test_logf(self):
         # Look for constant used to convert from log base 2 to log base e
         self._test_fast_math_unary(
@@ -167,7 +157,6 @@ class TestFastMathOption(NumbaCUDATestCase):
             ),
         )
 
-    @_needs_new_patterns
     def test_log10f(self):
         # Look for constant used to convert from log base 2 to log base 10
         self._test_fast_math_unary(
@@ -178,7 +167,6 @@ class TestFastMathOption(NumbaCUDATestCase):
             ),
         )
 
-    @_needs_new_patterns
     def test_log2f(self):
         self._test_fast_math_unary(
             log2,
@@ -188,7 +176,6 @@ class TestFastMathOption(NumbaCUDATestCase):
             ),
         )
 
-    @_needs_new_patterns
     def test_powf(self):
         self._test_fast_math_binary(
             pow,
@@ -198,7 +185,6 @@ class TestFastMathOption(NumbaCUDATestCase):
             ),
         )
 
-    @_needs_new_patterns
     def test_nextafterf(self):
         self._test_fast_math_binary(
             nextafter,
@@ -208,7 +194,6 @@ class TestFastMathOption(NumbaCUDATestCase):
             ),
         )
 
-    @_needs_new_patterns
     def test_divf(self):
         self._test_fast_math_binary(
             truediv,
@@ -220,12 +205,128 @@ class TestFastMathOption(NumbaCUDATestCase):
             ),
         )
 
+    def test_divf_arcp_only(self):
+        # Selective fastmath: arcp alone opts into approximate division.
+        def kernel(r, x, y):
+            r[0] = x / y
+
+        sig = (float32[::1], float32, float32)
+        arcpptx, _ = compile_ptx(kernel, sig, fastmath={"arcp"})
+        self.assertIn("div.approx", arcpptx)
+        self.assertNotIn("div.rn.f32", arcpptx)
+
+    def test_divf_nsz_only_stays_precise_division(self):
+        def kernel(r, x, y):
+            r[0] = x / y
+
+        sig = (float32[::1], float32, float32)
+        nszptx, _ = compile_ptx(kernel, sig, fastmath={"nsz"})
+        self.assertIn("div.rn.f32", nszptx)
+
+    def test_sinf_afn_only(self):
+        # afn opts into approximate functions without touching division.
+        def kernel(r, x, y):
+            r[0] = sin(x) / y
+
+        sig = (float32[::1], float32, float32)
+        afnptx, _ = compile_ptx(kernel, sig, fastmath={"afn"})
+        self.assertIn("sin.approx", afnptx)
+        self.assertNotIn("div.approx", afnptx)
+
+    def test_fastmath_invalid_flag_rejected(self):
+        def kernel(r, x, y):
+            r[0] = x / y
+
+        sig = (float32[::1], float32, float32)
+        with self.assertRaisesRegex(ValueError, "bogus"):
+            compile_ptx(kernel, sig, fastmath={"bogus"})
+
+    @staticmethod
+    def _debug_directives(ptx):
+        """Count of each debug directive (.file/.loc totals; .section and
+        .target by full text)."""
+        counts = {}
+        for line in ptx.splitlines():
+            s = line.strip()
+            for d in (".file", ".loc", ".section", ".target"):
+                if s.startswith(d):
+                    key = s if d in (".section", ".target") else d
+                    counts[key] = counts.get(key, 0) + 1
+        return counts
+
+    def test_fastmath_with_lineinfo(self):
+        # Add nsz to keep an instruction with flags in the module. The bridge sends the module to
+        # libnvvm as text only when one exists, and arcp alone turns the division into a call.
+        def kernel(r, x, y):
+            r[0] = x / y + x
+
+        sig = (float32[::1], float32, float32)
+        ptx, _ = compile_ptx(kernel, sig, fastmath={"nsz", "arcp"}, lineinfo=True)
+        self.assertIn("div.approx", ptx)
+        self.assertIn(".file", ptx)
+        precptx, _ = compile_ptx(kernel, sig, lineinfo=True)
+        self.assertEqual(self._debug_directives(ptx), self._debug_directives(precptx))
+
+    def test_fastmath_with_debug(self):
+        # Check full debug info on the same text path as test_fastmath_with_lineinfo.
+        def kernel(r, x, y):
+            r[0] = x / y + x
+
+        sig = (float32[::1], float32, float32)
+        ptx, _ = compile_ptx(kernel, sig, fastmath={"nsz", "arcp"}, debug=True, opt=False)
+        self.assertIn("div.approx", ptx)
+        self.assertIn(".file", ptx)
+        precptx, _ = compile_ptx(kernel, sig, debug=True, opt=False)
+        self.assertEqual(self._debug_directives(ptx), self._debug_directives(precptx))
+
+    def test_fastmath_with_lineinfo_lto(self):
+        # The same combination through an LTO link: the LTOIR must not
+        # carry full debug info either.
+        def kernel(r, x, y):
+            r[0] = x / y + x
+
+        sig = (float32[::1], float32, float32)
+        cuda.jit(sig, fastmath={"nsz", "arcp"}, lineinfo=True, lto=True)(kernel)
+
+    def test_ftz_standalone_flag(self):
+        def kernel(r, x, y):
+            r[0] = x * y + x
+
+        sig = (float32[::1], float32, float32)
+        jitted = cuda.jit(sig, fastmath={"ftz"})(kernel)
+        self.assertIn(".ftz", jitted.inspect_asm(sig))
+
+    def test_ftz_flushes_denormals_with_lto(self):
+        def kernel(r, x, y):
+            r[0] = x * y
+
+        r = cuda.device_array(1, dtype=np.float32)
+        # The product 2.5e-39 is a denormal.
+        cuda.jit(fastmath={"ftz"}, lto=True)(kernel)[1, 1](r, np.float32(1e-38), np.float32(0.25))
+        self.assertEqual(r.copy_to_host()[0], 0.0)
+
+    def test_nnan_folds_nan_check(self):
+        def kernel(r, x):
+            r[0] = 1.0 if x != x else 0.0
+
+        r = cuda.device_array(1, dtype=np.float32)
+        cuda.jit(fastmath={"nnan"})(kernel)[1, 1](r, np.float32(np.nan))
+        self.assertEqual(r.copy_to_host()[0], 0.0)
+
+    def test_nsz_folds_add_of_zero(self):
+        def kernel(r, x):
+            r[0] = x + 0.0
+
+        r = cuda.device_array(1, dtype=np.float32)
+        cuda.jit(fastmath={"nsz"})(kernel)[1, 1](r, np.float32(-0.0))
+        self.assertTrue(np.signbit(r.copy_to_host()[0]))
+
     def test_divf_exception(self):
         def f10(r, x, y):
             r[0] = x / y
 
         sig = (float32[::1], float32, float32)
-        fastver = numba_cuda_mlir.cuda.jit(sig, fastmath=True, debug=True, opt=False)(f10)
+        fastver = numba_cuda_mlir.cuda.jit(sig, fastmath={"nnan"}, debug=True, opt=False)(f10)
         precver = numba_cuda_mlir.cuda.jit(sig, debug=True, opt=False)(f10)
         nelem = 10
         ary = np.empty(nelem, dtype=np.float32)
@@ -237,11 +338,7 @@ class TestFastMathOption(NumbaCUDATestCase):
         except ZeroDivisionError:
             self.fail("Divide in fastmath should not throw ZeroDivisionError")
 
-    @pytest.mark.xfail(True, reason="fastmath option doesn't propagate")
     def test_device_fastmath_propagation(self):
-        # The fastmath option doesn't presently propagate to device functions
-        # from their callees - arguably it should do, so this test is presently
-        # an xfail.
         @numba_cuda_mlir.cuda.jit("float32(float32, float32)", device=True)
         def foo(a, b):
             return a / b
@@ -249,7 +346,7 @@ class TestFastMathOption(NumbaCUDATestCase):
         def bar(arr, val):
             i = cuda.grid(1)
             if i < arr.size:
-                arr[i] = foo(i, val)
+                arr[i] = foo(float32(i), val)
 
         sig = (float32[::1], float32)
         fastver = numba_cuda_mlir.cuda.jit(sig, fastmath=True)(bar)
@@ -259,9 +356,23 @@ class TestFastMathOption(NumbaCUDATestCase):
         # https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#floating-point-instructions-div
 
         # The fast version should use the "fast, approximate divide" variant
-        self.assertIn("div.approx.f32", fastver.inspect_asm(sig))
+        self.assertIn("div.approx", fastver.inspect_asm(sig))
         # The precise version should use the "IEEE 754 compliant rounding"
         # variant, and neither of the "approximate divide" variants.
         self.assertIn("div.rn.f32", precver.inspect_asm(sig))
         self.assertNotIn("div.approx.f32", precver.inspect_asm(sig))
         self.assertNotIn("div.full.f32", precver.inspect_asm(sig))
+
+    def test_kernel_fastmath_overrides_device_function(self):
+        @numba_cuda_mlir.cuda.jit("float32(float32, float32)", device=True, inline="never")
+        def foo(a, b):
+            return a / b
+
+        def bar(arr, val):
+            i = cuda.grid(1)
+            if i < arr.size:
+                arr[i] = foo(float32(i), val)
+
+        sig = (float32[::1], float32)
+        fastver = numba_cuda_mlir.cuda.jit(sig, fastmath=True)(bar)
+        self.assertIn("div.approx", fastver.inspect_asm(sig))

@@ -4059,6 +4059,9 @@ class GPULower(MLIRLower):
             ptxas_options=self.targetoptions.get("ptxas_options", None),
             max_registers=self.targetoptions.get("max_registers", None),
         )
+        from numba_cuda_mlir.fastmath import nvvm_fastmath_options
+
+        self._linker_config.update(nvvm_fastmath_options(self.targetoptions.get("fastmath", False)))
         return list(self.targetoptions.get("link", []))
 
     def _create_linker(self, link_plan):

@@ -7,6 +7,7 @@ from io import StringIO
 from numba_cuda_mlir.numba_cuda.core import sigutils
 from numba_cuda_mlir.numba_cuda.core import ir
 from numba_cuda_mlir.numba_cuda import types as numba_types
+from numba_cuda_mlir.numba_cuda.core.options import FastMathOptions
 from numba_cuda_mlir.numba_cuda.core.typeinfer import register_dispatcher
 from numba_cuda_mlir.numba_cuda.decorators import jit as numba_cuda_jit
 from numba_cuda_mlir.numba_cuda.dispatcher import Dispatcher
@@ -272,9 +273,12 @@ def _get_schema() -> tuple[MLIRJITOption, ...]:
         ),
         MLIRJITOption(
             name="fastmath",
-            types=bool,
+            types=(bool, set, dict, FastMathOptions),
             default_value=False,
-            help="Use faster approximations for floating-point arithmetic",
+            help=(
+                "Fast-math flags: a bool, or a set or dict of names from fast, nnan, ninf, nsz, "
+                "arcp, contract, afn, reassoc and ftz. True enables all except nnan and ninf."
+            ),
         ),
         MLIRJITOption(
             name="device",
@@ -323,7 +327,7 @@ def _get_schema() -> tuple[MLIRJITOption, ...]:
         ),
         MLIRJITOption(
             name="fast_math",
-            types=(bool, type(None)),
+            types=(bool, set, dict, FastMathOptions, type(None)),
             default_value=None,
             help="Alias for fastmath",
             hidden=True,
@@ -584,6 +588,7 @@ def verify_target_options(kws: dict[str, Any]) -> dict[str, Any]:
     # Handle compatibility mappings
     if targetoptions.get("fast_math") is not None:
         targetoptions["fastmath"] = targetoptions["fast_math"]
+    targetoptions["fastmath"] = FastMathOptions(targetoptions.get("fastmath", False))
     if targetoptions.get("opt") is not None:
         targetoptions["opt_level"] = 3 if targetoptions["opt"] else 0
 

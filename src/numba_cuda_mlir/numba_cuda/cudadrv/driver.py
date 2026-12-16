@@ -2176,6 +2176,21 @@ class CudaPythonFunction:
 Function = CudaPythonFunction
 
 
+class _NumericBoolLinkerOptions(LinkerOptions):
+    """Linker options that write -ftz, -prec-div, -prec-sqrt and -fma as 1 or 0 for nvJitLink."""
+
+    def _prepare_nvjitlink_options(self, *args, **kwargs):
+        options = []
+        for option in super()._prepare_nvjitlink_options(*args, **kwargs):
+            is_bytes = isinstance(option, bytes)
+            text = option.decode() if is_bytes else option
+            name = text.partition("=")[0]
+            if name in ("-ftz", "-prec-div", "-prec-sqrt", "-fma"):
+                text = text.replace("=true", "=1").replace("=false", "=0")
+            options.append(text.encode() if is_bytes else text)
+        return options
+
+
 class _Linker:
     def __init__(
         self,
@@ -2430,7 +2445,7 @@ class _Linker:
         else:
             opt_level = self._optimization_level
 
-        options = LinkerOptions(
+        options = _NumericBoolLinkerOptions(
             max_register_count=self.max_registers,
             lineinfo=self.lineinfo,
             arch=self.arch,

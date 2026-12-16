@@ -238,8 +238,7 @@ public:
                                    size_t linkageNameLen, LLVMMetadataRef file,
                                    unsigned lineNo, LLVMMetadataRef type);
   LLVMMetadataRef createDILexicalBlockFile(LLVMMetadataRef scope,
-                                           LLVMMetadataRef file,
-                                           unsigned discriminator = 0);
+                                           LLVMMetadataRef file);
   void setSubprogram(LLVMValueRef fn, LLVMMetadataRef sp);
   void setDebugLocation(unsigned line, unsigned col, LLVMMetadataRef scope);
   void clearDebugLocation();

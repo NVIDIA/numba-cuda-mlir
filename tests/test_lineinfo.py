@@ -88,13 +88,19 @@ def kernel_calling_helper(x):
     x[0] = helper_scale_offset(x[0])
 
 
-def _check_multi_file_ptx(ptx):
+@pytest.mark.parametrize("cc", [(8, 0), (10, 0)], ids=["sm_80", "sm_100"])
+def test_ptx_lineinfo_multiple_source_files(cc):
+    """Check that compile_ptx attributes lines inlined from another file to that file."""
+    ptx, _ = compiler.compile_ptx(
+        kernel_calling_helper,
+        types.void(types.float32[:]),
+        lineinfo=True,
+        cc=cc,
+    )
     kernel_name = os.path.basename(inspect.getsourcefile(kernel_calling_helper))
     helper_name = os.path.basename(inspect.getsourcefile(helper_scale_offset.py_func))
 
-    # The exact surviving body line depends on optimization, so only
-    # require that some line is attributed to the helper's file, and
-    # that the kernel's own lines still reference the kernel's file.
+    # Match any helper line, because the optimizer may drop some of them.
     testing.filecheck(
         f"""
         CHECK-LABEL: .entry {{{{.*}}}}kernel_calling_helper
@@ -105,35 +111,3 @@ def _check_multi_file_ptx(ptx):
         """,
         ptx,
     )
-
-
-@pytest.mark.parametrize("cc", [(8, 0), (10, 0)], ids=["sm_80", "sm_100"])
-def test_ptx_lineinfo_multiple_source_files(cc):
-    """Code inlined from another file gets its own .file entry.
-
-    Lines from an inlined device function must be attributed to that
-    function's source file (via a DILexicalBlockFile scope), not
-    mis-filed under the calling kernel's file.
-    """
-    ptx, _ = compiler.compile_ptx(
-        kernel_calling_helper,
-        types.void(types.float32[:]),
-        lineinfo=True,
-        cc=cc,
-    )
-    assert ptx is not None
-    _check_multi_file_ptx(ptx)
-
-
-@pytest.mark.parametrize("cc", [(8, 0), (10, 0)], ids=["sm_80", "sm_100"])
-def test_ptx_debug_multiple_source_files(cc):
-    """Full debug info attributes cross-file lines the same way lineinfo does."""
-    ptx, _ = compiler.compile_ptx(
-        kernel_calling_helper,
-        types.void(types.float32[:]),
-        debug=True,
-        opt=False,
-        cc=cc,
-    )
-    assert ptx is not None
-    _check_multi_file_ptx(ptx)

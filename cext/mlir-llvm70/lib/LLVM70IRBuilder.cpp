@@ -803,9 +803,9 @@ LLVMMetadataRef LLVM70IRBuilder::createDIFunction(
       /*ScopeLine=*/lineNo, LLVMDIFlagZero, /*IsOptimized=*/false);
 }
 LLVMMetadataRef LLVM70IRBuilder::createDILexicalBlockFile(
-    LLVMMetadataRef scope, LLVMMetadataRef file, unsigned discriminator) {
+    LLVMMetadataRef scope, LLVMMetadataRef file) {
   return fnDIBuilderCreateLexicalBlockFile(diBuilder, scope, file,
-                                           discriminator);
+                                           /*Discriminator=*/0);
 }
 void LLVM70IRBuilder::setSubprogram(LLVMValueRef fn, LLVMMetadataRef sp) {
   fnSetSubprogram(fn, sp);

@@ -36,7 +36,7 @@ wheel="${wheels[0]}"
 
 pip install "${wheel}" --group "test-cu${TEST_CUDA_MAJOR}" \
   "cuda-bindings==${TEST_CUDA_MAJOR}.${TEST_CUDA_MINOR}.*" \
-  "cuda-core[cu${TEST_CUDA_MAJOR}]"
+  "cuda-core[minimal-sysctk${TEST_CUDA_MAJOR}]"
 
 echo "Running cuda-gdb tests"
 export NUMBA_CUDA_MLIR_GDB_BINARY="${CUDA_GDB_BINARY}"

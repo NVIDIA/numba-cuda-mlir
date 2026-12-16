@@ -4,6 +4,7 @@ import re
 
 import numpy as np
 import pytest
+from gpu_utils import requires_nvvm_arch
 from numba_cuda_mlir import compiler, cuda, tools, types
 from numba_cuda_mlir.caching import MLIRCacheImpl
 from numba_cuda_mlir.numba_cuda.core import config
@@ -246,7 +247,10 @@ def test_static_and_dynamic_shared_are_disjoint(dtype, static_first):
     np.testing.assert_array_equal(extent.copy_to_host(), [32])
 
 
-@pytest.mark.parametrize("cc", [(9, 0), (12, 0)])
+@pytest.mark.parametrize(
+    "cc",
+    [(9, 0), pytest.param((12, 0), marks=requires_nvvm_arch("120"))],
+)
 @pytest.mark.parametrize("static_first", [True, False])
 def test_dynamic_shared_ptx_uses_external_region_and_launch_extent(monkeypatch, cc, static_first):
     # A target snapshot suffices for compilation; no CUDA context is needed.
@@ -266,7 +270,10 @@ def test_dynamic_shared_ptx_uses_external_region_and_launch_extent(monkeypatch, 
     assert "ld.shared" in ptx
 
 
-@pytest.mark.parametrize("cc", [(9, 0), (12, 0)])
+@pytest.mark.parametrize(
+    "cc",
+    [(9, 0), pytest.param((12, 0), marks=requires_nvvm_arch("120a"))],
+)
 def test_explicit_alignment_reaches_ptx_and_optimized_ir(monkeypatch, cc):
     monkeypatch.setattr(
         tools,
@@ -419,7 +426,10 @@ def test_remaining_extent_after_conditional_allocation(take_branch):
     )
 
 
-@pytest.mark.parametrize("cc", [(9, 0), (12, 0)])
+@pytest.mark.parametrize(
+    "cc",
+    [(9, 0), pytest.param((12, 0), marks=requires_nvvm_arch("120"))],
+)
 @pytest.mark.parametrize("runtime_sized", [False, True])
 @pytest.mark.parametrize(
     "dtype,alignment",

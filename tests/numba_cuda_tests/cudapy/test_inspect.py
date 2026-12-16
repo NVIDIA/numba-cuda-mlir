@@ -20,6 +20,7 @@ from numba_cuda_mlir.numba_cuda.types import (
 from numba_cuda_mlir.compiler import declare_device
 from numba_cuda_mlir.testing import NumbaCUDATestCase
 from numba_cuda_mlir.numba_cuda.testing import (
+    skip_if_nvjitlink_missing,
     skip_with_nvdisasm,
     skip_without_nvdisasm,
 )
@@ -135,6 +136,7 @@ class TestInspect(NumbaCUDATestCase):
         self.assertIn("BRA", sass)  # Branch
         self.assertIn("EXIT", sass)  # Exit program
 
+    @skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
     def test_inspect_lto_asm(self):
         ffi = cffi.FFI()
 

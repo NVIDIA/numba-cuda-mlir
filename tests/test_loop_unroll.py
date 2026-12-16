@@ -9,6 +9,7 @@ import pytest
 from numba_cuda_mlir import cuda, testing
 from numba_cuda_mlir.cuda.experimental import nounroll, unroll
 from numba_cuda_mlir.numba_cuda.core.errors import TypingError
+from numba_cuda_mlir.numba_cuda.testing import skip_if_nvjitlink_missing
 
 N = 16
 LATCH = "llvm.br ^bb{{[0-9]+}} {loop_annotation = #loop_annotation}"
@@ -142,6 +143,7 @@ def test_unroll_count_shapes_ptx():
     assert ptx.count("ld.global") == 4
 
 
+@skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
 def test_nounroll_survives_lto():
     @cuda.jit(lto=True)
     def kernel(x, out):

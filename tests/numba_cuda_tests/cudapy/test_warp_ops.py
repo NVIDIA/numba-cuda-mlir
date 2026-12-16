@@ -8,6 +8,7 @@ import numba_cuda_mlir
 from numba_cuda_mlir import cuda
 from numba_cuda_mlir.numba_cuda.types import int32, int64, float32, float64
 from numba_cuda_mlir.compiler import compile_ptx
+from gpu_utils import requires_nvvm_arch
 from numba_cuda_mlir.testing import NumbaCUDATestCase
 from numba_cuda_mlir.numba_cuda.core import errors
 import pytest
@@ -172,6 +173,7 @@ class TestCudaWarpOperations(NumbaCUDATestCase):
                     mode_arg = arglist[1]
                     self.assertNotIn("%", mode_arg)
 
+    @requires_nvvm_arch("100")
     def test_shfl_sync_const_mode_val_sm100(self):
         # Test shfl_sync compiles with cc=(10, 0)
         subtest = [
@@ -253,6 +255,7 @@ class TestCudaWarpOperations(NumbaCUDATestCase):
                     mode_arg = arglist[1]
                     self.assertNotIn("%", mode_arg)
 
+    @requires_nvvm_arch("100")
     def test_vote_sync_const_mode_val_sm100(self):
         subtest = [
             (use_vote_sync_all, "void(int32[:], int32[:])"),

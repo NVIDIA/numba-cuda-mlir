@@ -11,6 +11,7 @@ import tempfile
 import logging
 from numba_cuda_mlir import linker
 from numba_cuda_mlir.numba_cuda.cudadrv.driver import CudaAPIError, LinkerError
+from numba_cuda_mlir.numba_cuda.testing import skip_if_nvjitlink_missing
 
 logging.basicConfig(level=logging.DEBUG)
 
@@ -182,6 +183,7 @@ def test_link_void_return():
     assert x[0] == 50
 
 
+@skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
 def test_ffi_from_buffer_shared_memory_ltoir_cabi():
     """ffi.from_buffer preserves shared-memory pointers passed to C ABI LTOIR."""
     cffi = pytest.importorskip("cffi")
@@ -215,6 +217,7 @@ def test_ffi_from_buffer_shared_memory_ltoir_cabi():
     np.testing.assert_equal(got[1:], np.full(15, -1, dtype=np.int32))
 
 
+@skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
 def test_ltoir_cabi_preserves_float16_shared_init_stores():
     """C ABI LTOIR calls do not make LTO drop preceding float16 shared stores."""
     cffi = pytest.importorskip("cffi")

@@ -3,7 +3,7 @@
 
 import pytest
 
-from gpu_utils import requires_llvm70
+from gpu_utils import requires_llvm70, requires_nvvm_arch
 from numba_cuda_mlir import cuda, types
 from numba_cuda_mlir.tools import generate_mangled_name
 
@@ -12,7 +12,13 @@ from numba_cuda_mlir.tools import generate_mangled_name
     "chip,source_filename,ptr_type",
     [
         pytest.param("sm_90", "llvm70_module", "i8*", id="typed-pointers", marks=requires_llvm70),
-        pytest.param("sm_100", "LLVMDialectModule", "ptr %0", id="opaque-pointers"),
+        pytest.param(
+            "sm_100",
+            "LLVMDialectModule",
+            "ptr %0",
+            id="opaque-pointers",
+            marks=requires_nvvm_arch("100"),
+        ),
     ],
 )
 def test_inspect_llvm_uses_architecture_natural_ir(chip, source_filename, ptr_type):

@@ -50,12 +50,12 @@ fi
 
 if [[ "${LOCAL_CTK}" == 1 ]]; then
   pip install "${pip_wheel}" --group "test-cu${TEST_CUDA_MAJOR}" \
-    "${CUDA_BINDINGS_SPEC}" "cuda-core[cu${TEST_CUDA_MAJOR}]" \
+    "${CUDA_BINDINGS_SPEC}" "cuda-core[minimal-sysctk${TEST_CUDA_MAJOR}]" \
     "${LOCAL_CTK_PINS[@]}" "${CUDA_PINS[@]}" \
     "${coverage_packages[@]}"
 else
   pip install "${pip_wheel}[cu${TEST_CUDA_MAJOR}]" --group "test-cu${TEST_CUDA_MAJOR}" \
-    "${CUDA_BINDINGS_SPEC}" "cuda-core[cu${TEST_CUDA_MAJOR}]" \
+    "${CUDA_BINDINGS_SPEC}" "cuda-core[minimal-sysctk${TEST_CUDA_MAJOR}]" \
     "${CUDA_TOOLKIT_SPEC}" "${CUDA_PINS[@]}" \
     "${coverage_packages[@]}"
 fi

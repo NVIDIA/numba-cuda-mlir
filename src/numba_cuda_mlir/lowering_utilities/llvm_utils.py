@@ -9,7 +9,20 @@ NVPTX64_DATALAYOUT = (
     "-i128:128:128-f32:32:32-f64:64:64-f128:128:128-v16:16:16-v32:32:32"
     "-v64:64:64-v128:128:128-n16:32:64-a:8:8"
 )
+NVPTX64_LEGACY_DATALAYOUT = (
+    "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64"
+    "-i128:128:128-f32:32:32-f64:64:64-v16:16:16-v32:32:32"
+    "-v64:64:64-v128:128:128-n16:32:64"
+)
 NVPTX64_TRIPLE = "nvptx64-nvidia-cuda"
+
+
+def get_nvptx64_datalayout(nvvm_ir_version=None):
+    # CTK 12.2-12.6 libNVVM reports NVVM IR version (2, 0, 3, 1) and rejects
+    # the p6/f128/a:8:8 additions introduced in CTK 12.8 ((2, 0, 3, 2)).
+    if nvvm_ir_version is not None and nvvm_ir_version < (2, 0, 3, 2):
+        return NVPTX64_LEGACY_DATALAYOUT
+    return NVPTX64_DATALAYOUT
 
 
 def _find_mlir_capi_lib():

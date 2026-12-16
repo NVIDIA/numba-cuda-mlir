@@ -1297,7 +1297,9 @@ def cuda_atomic_cg(oper, builder, target, mr, indices, value, signed):
     binop = atomic_binop_for_operator(oper, value_type, signed)
     value = convert(value, value_type)
     if oper == cuda.atomic.sub:
-        value = 0 - value
+        # Add -value. Floats flip their sign bit: 0.0 - value would give +0.0 for
+        # value = 0.0, so -0.0 - 0.0 would store +0.0 instead of -0.0.
+        value = arith.negf(value) if isinstance(value_type, ir.FloatType) else 0 - value
     indices = list(map(index_of, indices))
     ptr = memref_to_llvm_ptr(mr, indices)
     result = llvm.atomicrmw(binop, ptr, value, llvm.AtomicOrdering.monotonic)
@@ -1534,7 +1536,7 @@ def _lower_fp16_intrinsics():
         (fp16.hsub, operator.sub, 2),
         (fp16.hmul, operator.mul, 2),
         (fp16.hdiv, operator.truediv, 2),
-        (fp16.hneg, lambda x: 0 - x, 1),
+        (fp16.hneg, arith.negf, 1),
         (fp16.habs, math.absf, 1),
         (fp16.hmax, arith.maxnumf, 2),
         (fp16.hmin, arith.minnumf, 2),
@@ -1689,3 +1691,28 @@ def register_cache_hint_lowerings():
 
 
 register_cache_hint_lowerings()
+
+
+def _hint_iterable(builder, target, iterable, count):
+    builder.store_var(target, builder.load_var(iterable))
+    builder._unroll_hints[target.name] = "full = true" if count is None else f"count = {count}"
+
+
+def register_loop_unroll_lowerings():
+    """Register lowerings for the loop unroll hints."""
+    from numba_cuda_mlir.cuda import experimental
+
+    @lower(experimental.unroll, types.Any)
+    @lower(experimental.unroll, types.Any, types.Any)
+    def unroll(builder, target, args, kwargs):
+        count = args[1] if len(args) == 2 else dict(kwargs).get("count")
+        count_type = types.none if count is None else builder.get_numba_type(count.name)
+        count = None if isinstance(count_type, types.NoneType) else count_type.literal_value
+        _hint_iterable(builder, target, args[0], count)
+
+    @lower(experimental.nounroll, types.Any)
+    def nounroll(builder, target, args, kwargs):
+        _hint_iterable(builder, target, args[0], 1)
+
+
+register_loop_unroll_lowerings()

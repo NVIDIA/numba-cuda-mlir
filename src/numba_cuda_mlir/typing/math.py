@@ -50,7 +50,6 @@ POW_INT32_EXPONENTS = (types.int8, types.int16, types.int32, types.uint8, types.
 
 
 def _pow_result_type(base, exponent):
-    """Return the base type when the base is a float and the exponent converts safely to int32."""
     if isinstance(base, types.Float) and exponent in POW_INT32_EXPONENTS:
         return base
     return _binary_real_result_type(base, exponent)
@@ -85,13 +84,9 @@ def _make_unary_math_template(key, return_type_fn=None):
     return template
 
 
-def _same_return_type(arg_type):
-    return arg_type
-
-
 # Functions that return their argument's type (matching numba-cuda)
 for func in [math.ceil, math.floor, math.trunc]:
-    _make_unary_math_template(func, _same_return_type)
+    _make_unary_math_template(func, lambda arg_type: arg_type)
 
 
 # Functions that return the same type as input

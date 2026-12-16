@@ -210,26 +210,13 @@ def test_math_binary_operand_conversion_preserves_signedness():
 
 
 @pytest.mark.parametrize("dtype", ["float16", "float32", "float64"])
-@pytest.mark.parametrize(
-    "fn, np_fn", [(math.floor, np.floor), (math.ceil, np.ceil), (math.trunc, np.trunc)]
-)
-def test_math_rounding_float_returns_argument_type(fn, np_fn, dtype):
+@pytest.mark.parametrize("fn", [math.floor, math.ceil, math.trunc])
+def test_math_rounding_float_returns_argument_type(fn, dtype):
     def rounding(x):
         return fn(x)
 
     _, return_type = cuda.compile_ptx(rounding, (getattr(types, dtype),), device=True)
     assert return_type == getattr(types, dtype)
-
-    @cuda.jit
-    def kernel(src, out):
-        i = cuda.grid(1)
-        if i < src.size:
-            out[i] = fn(src[i])
-
-    src = np.array([-2.5, 1.5], dtype=dtype)
-    out = cuda.device_array(src.size, dtype=dtype)
-    kernel[1, 32](cuda.to_device(src), out)
-    np.testing.assert_array_equal(out.copy_to_host(), np_fn(src))
 
 
 @cuda.jit

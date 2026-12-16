@@ -24,9 +24,11 @@ def test_compile_frees_caller_locals_without_collector():
         kernel[1, 4](np.zeros(4, dtype=np.float32))
         return weakref.ref(local)
 
+    gc_was_enabled = gc.isenabled()
     gc.disable()
     try:
         local_ref = launch()
         assert local_ref() is None
     finally:
-        gc.enable()
+        if gc_was_enabled:
+            gc.enable()

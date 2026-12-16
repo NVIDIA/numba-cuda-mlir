@@ -26,17 +26,17 @@
   </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
-<link href="_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+  <link href="_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+<link href="_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
   
   <!-- So that users can add custom icons -->
-  <script defer src="_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
-<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
+<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
 
 
 
@@ -45,7 +45,7 @@
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'genindex';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = 'https://nvidia.github.io/numba-cuda-mlir/versions.json';
         DOCUMENTATION_OPTIONS.theme_switcher_version_match = '0.6.1';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
@@ -417,6 +417,7 @@
 <li class="toctree-l2"><a class="reference internal" href="reference/compilation.html">Compilation API</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/kernel.html">CUDA Kernel API</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/cache_hints.html">Cache Hints for Memory Operations</a></li>
+<li class="toctree-l2"><a class="reference internal" href="reference/loop_unroll.html">Loop Unrolling</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/types.html">CUDA-Specific Types</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/libdevice.html">Libdevice functions</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/envvars.html">Environment Variables</a></li>
@@ -745,6 +746,12 @@
         <li><a href="reference/kernel.html#numba_cuda_mlir.cuda.const.array_like">numba_cuda_mlir.cuda.const.array_like()</a>
 </li>
         <li><a href="reference/kernel.html#numba_cuda_mlir.cuda.eq_sync">numba_cuda_mlir.cuda.eq_sync()</a>
+</li>
+        <li><a href="reference/loop_unroll.html#numba_cuda_mlir.cuda.experimental.consteval">numba_cuda_mlir.cuda.experimental.consteval()</a>
+</li>
+        <li><a href="reference/loop_unroll.html#numba_cuda_mlir.cuda.experimental.nounroll">numba_cuda_mlir.cuda.experimental.nounroll()</a>
+</li>
+        <li><a href="reference/loop_unroll.html#numba_cuda_mlir.cuda.experimental.unroll">numba_cuda_mlir.cuda.experimental.unroll()</a>
 </li>
         <li><a href="reference/kernel.html#numba_cuda_mlir.cuda.ffs">numba_cuda_mlir.cuda.ffs()</a>
 </li>
@@ -1664,8 +1671,6 @@
         <li><a href="reference/types.html#numba_cuda_mlir.cuda.bf16.htanh_approx">built-in function</a>
 </li>
       </ul></li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     numba_cuda_mlir.cuda.bf16.htrunc()
 
@@ -1673,6 +1678,8 @@
         <li><a href="reference/types.html#numba_cuda_mlir.cuda.bf16.htrunc">built-in function</a>
 </li>
       </ul></li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     numba_cuda_mlir.cuda.bf16.int16_as_bfloat16()
 
@@ -1897,6 +1904,27 @@
 
       <ul>
         <li><a href="reference/kernel.html#numba_cuda_mlir.cuda.eq_sync">built-in function</a>
+</li>
+      </ul></li>
+      <li>
+    numba_cuda_mlir.cuda.experimental.consteval()
+
+      <ul>
+        <li><a href="reference/loop_unroll.html#numba_cuda_mlir.cuda.experimental.consteval">built-in function</a>
+</li>
+      </ul></li>
+      <li>
+    numba_cuda_mlir.cuda.experimental.nounroll()
+
+      <ul>
+        <li><a href="reference/loop_unroll.html#numba_cuda_mlir.cuda.experimental.nounroll">built-in function</a>
+</li>
+      </ul></li>
+      <li>
+    numba_cuda_mlir.cuda.experimental.unroll()
+
+      <ul>
+        <li><a href="reference/loop_unroll.html#numba_cuda_mlir.cuda.experimental.unroll">built-in function</a>
 </li>
       </ul></li>
       <li>
@@ -2467,8 +2495,8 @@
   
 
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
-<script defer src="_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
+<script defer src="_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
 
 
   <footer class="bd-footer">

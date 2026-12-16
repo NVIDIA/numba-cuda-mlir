@@ -288,14 +288,10 @@ class StoragePrimitiveModel(PrimitiveModel):
         return self.get_value_type()
 
     def as_stack_slot(self, builder, value):
-        from numba_cuda_mlir.lowering_utilities import convert
-
-        return convert(value, self.get_value_type())
+        return value
 
     def from_stack_slot(self, builder, value):
-        from numba_cuda_mlir.lowering_utilities import convert
-
-        return convert(value, self.get_value_type())
+        return value
 
 
 @register_model(types.DTypeSpec)

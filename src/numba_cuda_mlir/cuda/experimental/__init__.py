@@ -104,13 +104,25 @@ def local_array_from(iterable, dtype):
     pass
 
 
+def unroll(iterable, count=None):
+    """Iterate `iterable` with an `llvm.loop.unroll.full` hint, or `.count` when given."""
+    return iterable
+
+
+def nounroll(iterable):
+    """Iterate `iterable` as `unroll(iterable, 1)` does."""
+    return iterable
+
+
 __all__ = [
     "consteval",
     "current_target_options",
     "inline_ptx",
     "intrin",
     "local_array_from",
+    "nounroll",
     "struct",
     "tcgen05_descriptors",
     "union",
+    "unroll",
 ]

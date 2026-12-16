@@ -67,23 +67,35 @@ llvm::Expected<std::string> llvm70::translateToPTX(gpu::GPUModuleOp gpuMod,
                  << builder->printModuleToString() << "\n";
   });
 
-  // Serialize to bitcode
-  LLVMMemoryBufferRef buf = builder->writeBitcodeToMemoryBuffer();
-  const char *bcData = builder->getBufferStart(buf);
-  size_t bcSize = builder->getBufferSize(buf);
+  // Serialize to bitcode, except for the modules LLVM 7 bitcode cannot carry
+  // losslessly, which go as text; libnvvm accepts either.
+  LLVMMemoryBufferRef buf = nullptr;
+  std::string moduleText;
+  const char *modData = nullptr;
+  size_t modSize = 0;
+  if (builder->requiresTextualSerialization()) {
+    moduleText = builder->printModuleToString();
+    modData = moduleText.data();
+    modSize = moduleText.size();
+  } else {
+    buf = builder->writeBitcodeToMemoryBuffer();
+    modData = builder->getBufferStart(buf);
+    modSize = builder->getBufferSize(buf);
+  }
   if (nvvmBitcode)
-    nvvmBitcode->assign(bcData, bcSize);
+    nvvmBitcode->assign(modData, modSize);
 
-  // Collect modules: our bitcode + any link libraries
+  // Collect modules: ours + any link libraries
   llvm::SmallVector<std::pair<const char *, size_t>> modules;
-  modules.push_back({bcData, bcSize});
+  modules.push_back({modData, modSize});
 
   // Read link libraries (libdevice, runtime BCs)
   llvm::SmallVector<std::string> libBuffers;
   for (const auto &libPath : opts.linkLibs) {
     std::ifstream file(libPath, std::ios::binary | std::ios::ate);
     if (!file.is_open()) {
-      builder->disposeMemoryBuffer(buf);
+      if (buf)
+        builder->disposeMemoryBuffer(buf);
       return llvm::createStringError(llvm::inconvertibleErrorCode(),
                                      "cannot open link library: %s",
                                      libPath.c_str());
@@ -98,7 +110,8 @@ llvm::Expected<std::string> llvm70::translateToPTX(gpu::GPUModuleOp gpuMod,
   // Compile via libnvvm
   auto compilerOrErr = LibNVVMCompiler::create(opts.libnvvmPath);
   if (!compilerOrErr) {
-    builder->disposeMemoryBuffer(buf);
+    if (buf)
+      builder->disposeMemoryBuffer(buf);
     return compilerOrErr.takeError();
   }
 
@@ -107,7 +120,8 @@ llvm::Expected<std::string> llvm70::translateToPTX(gpu::GPUModuleOp gpuMod,
   auto ptxOrErr =
       (*compilerOrErr)->compile(computeArch, modules, opts.optLevel, opts.genLTO);
 
-  builder->disposeMemoryBuffer(buf);
+  if (buf)
+    builder->disposeMemoryBuffer(buf);
   return ptxOrErr;
 }
 
@@ -855,9 +869,39 @@ llvm::Error MLIRToLLVM70::translateReturnOp(Operation *op) {
   return llvm::Error::success();
 }
 
+LLVMValueRef MLIRToLLVM70::loopMetadataFor(LLVM::LoopAnnotationAttr attr) {
+  LLVMValueRef &node = loopMetadata[attr];
+  if (node)
+    return node;
+
+  llvm::SmallVector<LLVMValueRef> properties;
+  auto mdString = [&](llvm::StringRef name) {
+    return b.mdString(name.data(), name.size());
+  };
+  auto addFlag = [&](llvm::StringRef name) {
+    LLVMValueRef str = mdString(name);
+    properties.push_back(b.mdNode(&str, 1));
+  };
+  auto isTrue = [](BoolAttr flag) { return flag && flag.getValue(); };
+  if (LLVM::LoopUnrollAttr unroll = attr.getUnroll()) {
+    if (IntegerAttr count = unroll.getCount()) {
+      LLVMValueRef ops[2] = {
+          mdString("llvm.loop.unroll.count"),
+          b.constInt(b.i32Ty(), count.getValue().getZExtValue(), false)};
+      properties.push_back(b.mdNode(ops, 2));
+    }
+    if (isTrue(unroll.getFull()))
+      addFlag("llvm.loop.unroll.full");
+  }
+  node = b.selfReferentialMDNode(properties.data(), properties.size());
+  return node;
+}
+
 llvm::Error MLIRToLLVM70::translateBrOp(Operation *op) {
   auto brOp = cast<LLVM::BrOp>(op);
-  b.buildBr(blockMap[brOp.getDest()]);
+  LLVMValueRef br = b.buildBr(blockMap[brOp.getDest()]);
+  if (LLVM::LoopAnnotationAttr attr = brOp.getLoopAnnotationAttr())
+    b.setInstructionMetadata(br, "llvm.loop", loopMetadataFor(attr));
   return llvm::Error::success();
 }
 
@@ -2327,8 +2371,9 @@ llvm::Error MLIRToLLVM70::translateAtomicCmpXchgOp(Operation *op) {
 llvm::Error MLIRToLLVM70::translateSregOp(Operation *op) {
   // Lower all special-register reads to inline PTX directly, bypassing
   // libnvvm intrinsics which aren't reliably recognized across versions.
-  using SregMap =
-      std::pair<llvm::function_ref<bool(Operation *)>, const char *>;
+  // Plain function pointers: the lambdas below are temporaries, and a
+  // function_ref to one would dangle once this array is initialized.
+  using SregMap = std::pair<bool (*)(Operation *), const char *>;
   const SregMap sregOps[] = {
       {[](Operation *o) { return isa<NVVM::ThreadIdXOp>(o); },
        "mov.u32 $0, %tid.x;"},
@@ -2358,6 +2403,8 @@ llvm::Error MLIRToLLVM70::translateSregOp(Operation *op) {
        "mov.u32 $0, %warpid;"},
       {[](Operation *o) { return isa<NVVM::LaneIdOp>(o); },
        "mov.u32 $0, %laneid;"},
+      {[](Operation *o) { return isa<NVVM::LaneMaskLtOp>(o); },
+       "mov.u32 $0, %lanemask_lt;"},
       {[](Operation *o) { return isa<NVVM::WarpSizeOp>(o); },
        "mov.u32 $0, WARP_SZ;"},
       {[](Operation *o) { return isa<NVVM::SmIdOp>(o); },
@@ -2669,7 +2716,7 @@ llvm::Error MLIRToLLVM70::translateNVVMOp(Operation *op) {
             NVVM::BlockIdXOp, NVVM::BlockIdYOp, NVVM::BlockIdZOp,
             NVVM::GridDimXOp, NVVM::GridDimYOp, NVVM::GridDimZOp,
             NVVM::WarpIdOp, NVVM::WarpDimOp, NVVM::LaneIdOp, NVVM::WarpSizeOp,
-            NVVM::SmIdOp, NVVM::DynamicSmemSize,
+            NVVM::LaneMaskLtOp, NVVM::SmIdOp, NVVM::DynamicSmemSize,
             NVVM::ClusterIdXOp, NVVM::ClusterIdYOp, NVVM::ClusterIdZOp,
             NVVM::ClusterDimXOp, NVVM::ClusterDimYOp, NVVM::ClusterDimZOp,
             NVVM::ClusterDimBlocksXOp, NVVM::ClusterDimBlocksYOp,
@@ -2696,6 +2743,15 @@ llvm::Error MLIRToLLVM70::translateNVVMOp(Operation *op) {
         LLVMTypeRef fnTy = b.funcTy(b.voidTy(), nullptr, 0, false);
         LLVMValueRef asmVal =
             b.constInlineAsm(fnTy, "brkpt;", "", true, false);
+        b.buildCall(asmVal, nullptr, 0, "");
+        return llvm::Error::success();
+      })
+      .Case<NVVM::Exit>([&](auto) {
+        // Inline PTX rather than llvm.nvvm.exit, which postdates LLVM 7.
+        // Same reason the barrier and breakpoint paths above use asm.
+        LLVMTypeRef fnTy = b.funcTy(b.voidTy(), nullptr, 0, false);
+        LLVMValueRef asmVal =
+            b.constInlineAsm(fnTy, "exit;", "", true, false);
         b.buildCall(asmVal, nullptr, 0, "");
         return llvm::Error::success();
       })
@@ -2740,11 +2796,23 @@ MLIRToLLVM70::convertDIDerivedType(LLVM::DIDerivedTypeAttr attr) {
     return b.createDIPointerType(baseType, size ? size : 64,
                                  attr.getAlignInBits(),
                                  /*addressSpace=*/0, name.data(), name.size());
-  case llvm::dwarf::DW_TAG_member:
-    return b.createDIMemberType(diCompileUnit, name.data(), name.size(),
-                                diFileOf(attr.getFile()), attr.getLine(), size,
-                                attr.getAlignInBits(), attr.getOffsetInBits(),
-                                baseType);
+  case llvm::dwarf::DW_TAG_member: {
+    // An integer extraData on a member is the discriminant value selecting it
+    // within a variant part. A bit-field also carries an integer there, for its
+    // storage offset, but says so in its flags.
+    auto discriminant = dyn_cast_or_null<IntegerAttr>(attr.getExtraData());
+    if (discriminant && b.supportsDIVariantParts() &&
+        !LLVM::bitEnumContainsAny(attr.getFlags(), LLVM::DIFlags::BitField))
+      return b.createDIVariantMemberType(
+          diCompileUnit, name.data(), name.size(), diFileOf(attr.getFile()),
+          attr.getLine(), size, attr.getAlignInBits(), attr.getOffsetInBits(),
+          discriminant.getValue().getZExtValue(),
+          discriminant.getValue().getBitWidth(), baseType);
+    return b.createDIMemberType(
+        diCompileUnit, name.data(), name.size(), diFileOf(attr.getFile()),
+        attr.getLine(), size, attr.getAlignInBits(), attr.getOffsetInBits(),
+        static_cast<LLVMDIFlags>(attr.getFlags()), baseType);
+  }
   default:
     return baseType ? baseType : opaqueDIType(size);
   }
@@ -2786,6 +2854,37 @@ MLIRToLLVM70::convertDICompositeType(LLVM::DICompositeTypeAttr attr) {
                                subscripts.size());
   }
 
+  // Elements are members, except that a composite among them is a nested
+  // DW_TAG_variant_part. Keeping only the members would leave a discriminated
+  // union as a struct holding nothing but its discriminator.
+  auto convertElements = [&]() {
+    llvm::SmallVector<LLVMMetadataRef> converted;
+    for (LLVM::DINodeAttr element : attr.getElements()) {
+      if (!isa<LLVM::DIDerivedTypeAttr, LLVM::DICompositeTypeAttr>(element))
+        continue;
+      if (LLVMMetadataRef elementTy =
+              getOrCreateDIType(cast<LLVM::DITypeAttr>(element)))
+        converted.push_back(elementTy);
+    }
+    return converted;
+  };
+
+  if (tag == llvm::dwarf::DW_TAG_variant_part) {
+    // Nothing in the LLVM 7 C API builds one of these, so a libLLVM that does
+    // not also export the C++ DIBuilder has to go without: the wrapper struct
+    // still describes the storage, just not which member currently holds it.
+    if (!b.supportsDIVariantParts())
+      return nullptr;
+    LLVMMetadataRef discriminator =
+        attr.getDiscriminator() ? getOrCreateDIType(attr.getDiscriminator())
+                                : nullptr;
+    llvm::SmallVector<LLVMMetadataRef> variants = convertElements();
+    return b.createDIVariantPart(diCompileUnit, name.data(), name.size(),
+                                 diFile, attr.getLine(), size, align,
+                                 discriminator, variants.data(),
+                                 variants.size());
+  }
+
   bool isStructLike = tag == llvm::dwarf::DW_TAG_structure_type ||
                       tag == llvm::dwarf::DW_TAG_class_type ||
                       tag == llvm::dwarf::DW_TAG_union_type;
@@ -2803,13 +2902,7 @@ MLIRToLLVM70::convertDICompositeType(LLVM::DICompositeTypeAttr attr) {
     diRecursionStack[recId] = placeholder;
   }
 
-  llvm::SmallVector<LLVMMetadataRef> elements;
-  for (LLVM::DINodeAttr element : attr.getElements()) {
-    if (auto member = dyn_cast<LLVM::DIDerivedTypeAttr>(element)) {
-      if (LLVMMetadataRef converted = getOrCreateDIType(member))
-        elements.push_back(converted);
-    }
-  }
+  llvm::SmallVector<LLVMMetadataRef> elements = convertElements();
 
   LLVMMetadataRef composite =
       tag == llvm::dwarf::DW_TAG_union_type

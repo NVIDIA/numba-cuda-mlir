@@ -10,11 +10,39 @@ from numba_cuda_mlir.numba_cuda.typing.templates import (
 )
 from numba_cuda_mlir.numba_cuda import types
 from numba_cuda_mlir.numba_cuda.types.ext_types import Bfloat16
+from numba_cuda_mlir.type_defs.float_types import SpecialFloatType
 
 registry = Registry()
 
 # Mapping of function names to their templates
 _math_functions = {}
+
+
+def _real_result_type(arg_type):
+    """The type a math function returns for this argument.
+
+    An integer argument gives a float64 result, matching CPython and stock
+    numba-cuda. Declaring the result to be the integer that was passed in
+    truncates the value as soon as it is used in another expression.
+    """
+    return types.float64 if isinstance(arg_type, types.Integer) else arg_type
+
+
+def _binary_real_result_type(lhs, rhs):
+    """The promoted floating-point return type for a binary math function.
+
+    Integer operands map to float64 first, then distinct float operands are
+    promoted to match lowering's ``numpy_implicit_type_promotion`` rule:
+    float32 when the wider operand is 32-bit, otherwise float64.
+    """
+    lhs, rhs = _real_result_type(lhs), _real_result_type(rhs)
+    if lhs == rhs:
+        return lhs
+    if isinstance(lhs, (types.Float, Bfloat16, SpecialFloatType)) and isinstance(
+        rhs, (types.Float, Bfloat16, SpecialFloatType)
+    ):
+        return types.float32 if max(lhs.bitwidth, rhs.bitwidth) == 32 else types.float64
+    return types.float64
 
 
 def _make_unary_math_template(key, return_type_fn=None):
@@ -32,7 +60,9 @@ def _make_unary_math_template(key, return_type_fn=None):
     class UnaryMathTemplate(AbstractTemplate):
         def generic(self, args, kws):
             if len(args) == 1 and isinstance(args[0], acceptable):
-                return_type = return_type_fn(args[0]) if return_type_fn else args[0]
+                return_type = (
+                    return_type_fn(args[0]) if return_type_fn else _real_result_type(args[0])
+                )
                 return signature(return_type, args[0])
 
     UnaryMathTemplate.key = key
@@ -113,7 +143,10 @@ def _make_binary_math_template(key, return_type_fn=None):
                 and isinstance(args[0], types.Number)
                 and isinstance(args[1], types.Number)
             ):
-                return_type = return_type_fn(args[0], args[1]) if return_type_fn else args[0]
+                if return_type_fn:
+                    return_type = return_type_fn(args[0], args[1])
+                else:
+                    return_type = _binary_real_result_type(args[0], args[1])
                 return signature(return_type, args[0], args[1])
 
     BinaryMathTemplate.key = key

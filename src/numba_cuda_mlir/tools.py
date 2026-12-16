@@ -26,14 +26,27 @@ def format_arch(cc: tuple[int, int] | tuple[int, int, str]) -> str:
     return f"sm_{cc[0]}{cc[1]}{suffix}"
 
 
-def resolve_gpu_target(targetoptions: dict | None = None) -> dict[str, object]:
+def resolve_gpu_target(
+    targetoptions: dict | None = None, *, for_linking: bool = False
+) -> dict[str, object]:
     if targetoptions is None:
         targetoptions = {}
 
-    host_cc = get_gpu_compute_capability(tuple)
-    host_specific_cc = (*host_cc, "a") if host_cc >= (9, 0) else host_cc
-    host_arch = format_arch(host_specific_cc)
+    host_cc = host_specific_cc = host_arch = None
     chip = targetoptions.get("chip")
+    if not chip:
+        host_cc = get_gpu_compute_capability(tuple)
+    elif for_linking and targetoptions.get("_compile_output") is None:
+        from numba_cuda_mlir.numba_cuda.cudadrv.error import CudaSupportError
+
+        try:
+            host_cc = get_gpu_compute_capability(tuple)
+        except CudaSupportError:
+            # An explicit target is sufficient when no host device is available.
+            pass
+    if host_cc is not None:
+        host_specific_cc = (*host_cc, "a") if host_cc >= (9, 0) else host_cc
+        host_arch = format_arch(host_specific_cc)
     if chip:
         arch = chip
         cc = parse_compute_capability(arch)
@@ -44,7 +57,7 @@ def resolve_gpu_target(targetoptions: dict | None = None) -> dict[str, object]:
         arch = host_arch
         arch_specific_cc = host_specific_cc
 
-    if cc < host_cc and targetoptions.get("_compile_output") is None:
+    if host_cc is not None and cc < host_cc and targetoptions.get("_compile_output") is None:
         linker_cc = host_specific_cc
         linker_arch = host_arch
     else:

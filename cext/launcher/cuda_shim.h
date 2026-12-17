@@ -49,8 +49,6 @@ typedef enum {
     CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y              = 6,
     CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z              = 7,
     CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK      = 12,
-    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR     = 75,
-    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR     = 76,
     CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN = 97,
 } CUdevice_attribute;
 
@@ -125,7 +123,6 @@ typedef struct {
  * via cuGetProcAddress.
  */
 
-CUresult cuInit(unsigned int Flags);
 CUresult cuLibraryLoadData(CUlibrary *library, const void *code,
     void *jitOptions, void *jitOptionsValues, unsigned int numJitOptions,
     void *libraryOptions, void *libraryOptionValues, unsigned int numLibraryOptions);
@@ -150,13 +147,9 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute, CUdevi
 CUresult cuCtxPushCurrent(CUcontext ctx);
 CUresult cuCtxPopCurrent(CUcontext *pctx);
 CUresult cuCtxGetCurrent(CUcontext *pctx);
-CUresult cuCtxSetCurrent(CUcontext ctx);
 CUresult cuCtxSynchronize(void);
 CUresult cuCtxGetDevice(CUdevice *device);
-CUresult cuDeviceGet(CUdevice *device, int ordinal);
 CUresult cuDeviceGetAttribute(int *pi, CUdevice_attribute attrib, CUdevice dev);
-CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
-CUresult cuDevicePrimaryCtxRelease(CUdevice dev);
 CUresult cuKernelGetFunction(CUfunction *pFunc, CUkernel kernel);
 CUresult cuFuncSetAttribute(CUfunction hfunc, CUfunction_attribute attrib, int value);
 CUresult cuFuncGetAttribute(int *pi, CUfunction_attribute attrib, CUfunction hfunc);

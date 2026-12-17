@@ -27,6 +27,7 @@ from numba_cuda_mlir._mlir.dialects import (
     llvm,
     builtin,
     complex as complex_dialect,
+    math as math_dialect,
     nvvm,
     vector as vector_dialect,
 )
@@ -450,6 +451,34 @@ def llvm_struct_to_complex(value, complex_type):
         position=ir.DenseI64ArrayAttr.get([1]),
     )
     return complex_dialect.create_(complex=complex_type, real=real, imaginary=imag)
+
+
+def hypot_float(x: ir.Value, y: ir.Value) -> ir.Value:
+    """Compute ``sqrt(x*x + y*y)`` without spurious overflow or underflow.
+
+    Evaluates ``big * sqrt(1 + (small / big)**2)``, where ``big`` and ``small``
+    are the larger and smaller of ``|x|`` and ``|y|``. Handles ``(0, 0) -> 0``
+    and the C99/IEEE 754 rule that an infinite operand yields ``+inf`` even
+    when the other operand is NaN.
+    """
+    a = math_dialect.absf(x)
+    b = math_dialect.absf(y)
+    big = arith.maximumf(a, b)
+    small = arith.minimumf(a, b)
+    zero = float_of(0.0, x.type)
+    ratio = arith.divf(small, big)
+    result = arith.mulf(
+        big,
+        math_dialect.sqrt(arith.addf(float_of(1.0, x.type), arith.mulf(ratio, ratio))),
+    )
+    result = arith.select(arith.cmpf(arith.CmpFPredicate.OEQ, big, zero), zero, result)
+    is_inf = arith.ori(math_dialect.isinf(x), math_dialect.isinf(y))
+    return arith.select(is_inf, float_of(float("inf"), x.type), result)
+
+
+def complex_modulus(z: ir.Value) -> ir.Value:
+    """Compute the C99/IEEE 754 modulus ``|z|`` of an MLIR complex value."""
+    return hypot_float(complex_dialect.re(z), complex_dialect.im(z))
 
 
 def get_type_size_bytes(ty: ir.Type) -> int:

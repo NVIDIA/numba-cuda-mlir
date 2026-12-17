@@ -44,7 +44,7 @@ from numba_cuda_mlir.lowering_utilities.type_conversions import (
 )
 from numba_cuda_mlir.descriptor import MLIRTargetContext
 from numba_cuda_mlir.mlir_lowering import MLIRLower
-from numba_cuda_mlir._mlir.dialects import arith, builtin, func, memref, gpu, nvvm, llvm
+from numba_cuda_mlir._mlir.dialects import arith, builtin, func, math, memref, gpu, nvvm, llvm
 from numba_cuda_mlir._mlir.extras import types as T
 import numba_cuda_mlir._mlir.ir as ir
 from numba_cuda_mlir.lowering_registry import LoweringRegistry
@@ -1468,8 +1468,13 @@ def decnd(builder, target, args, kwargs):
 @lower(cuda.cbrt, types.Number)
 @lower(cuda.cbrt, types.Boolean)
 def cbrt(builder, target, args, kwargs):
-    from numba_cuda_mlir._mlir.dialects import math
+    """Lower ``cuda.cbrt(x)`` by coercing ``x`` to the resolved float type before ``math.cbrt``.
 
+    Typing resolves ``cuda.cbrt`` against ``float32``/``float64`` signatures via
+    implicit casting; lowering performs the corresponding signedness-aware
+    integer/boolean conversion or half-float widening before emitting the
+    floating-point MLIR op.
+    """
     result_type = builder.get_numba_type(target.name)
     mlir_result_type = builder.get_mlir_type(result_type)
     arg_type = builder.get_numba_type(args[0].name)
@@ -1482,8 +1487,7 @@ def cbrt(builder, target, args, kwargs):
 
 
 def fma(builder, target, args, kwargs):
-    from numba_cuda_mlir._mlir.dialects import math
-
+    """Lower ``cuda.fma(a, b, c)`` by coercing all three operands to the resolved float type."""
     result_type = builder.get_numba_type(target.name)
     mlir_result_type = builder.get_mlir_type(result_type)
     operands = [

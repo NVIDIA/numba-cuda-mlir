@@ -1813,7 +1813,6 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         return _cext.KernelDispatcher(
             self._compile,
             constant_args,
-            _ensure_numba_cuda_context,
             debug=bool(self.targetoptions.get("debug", False)),
             literal_arg_flags=tuple(literal_args),
         )
@@ -3057,6 +3056,13 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 print(f"Profile saved to: {profile_opt}", file=sys.stderr)
 
     def _compile(self, args):
+        # Loading the compiled module needs a current context, and a module
+        # stays bound to the one it was loaded into, so this is the point that
+        # needs it: a kernel the launcher already holds was loaded against a
+        # live context and the launch switches back to it. Establishing it per
+        # launch instead cost a call into numba's device bookkeeping, measured
+        # at 2.7us against a 1.75us launch.
+        _ensure_numba_cuda_context()
         with global_compiler_lock:
             result = self._compile_impl(args)
             cubin, func_name, cooperative = result

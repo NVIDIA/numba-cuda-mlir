@@ -232,6 +232,28 @@ def byte_array_view(array_type, backing, shape):
     )
 
 
+def _strided_reinterpret_cast(array, offset, sizes, strides):
+    rank = len(sizes)
+    dyn_size = ir.ShapedType.get_dynamic_size()
+    dyn_stride = ir.ShapedType.get_dynamic_stride_or_offset()
+    view_type = ir.MemRefType.get(
+        [dyn_size] * rank,
+        array.type.element_type,
+        layout=ir.StridedLayoutAttr.get(dyn_stride, [dyn_stride] * rank),
+        memory_space=array.type.memory_space,
+    )
+    return memref.reinterpret_cast(
+        view_type,
+        array,
+        offsets=[offset],
+        sizes=sizes,
+        strides=strides,
+        static_offsets=[dyn_stride],
+        static_sizes=[dyn_size] * rank,
+        static_strides=[dyn_stride] * rank,
+    )
+
+
 def strided_view(array, offsets, sizes, strides, dropped_dims=None):
     """Return a view of a ranked memref that shares its storage.
 
@@ -267,24 +289,116 @@ def strided_view(array, offsets, sizes, strides, dropped_dims=None):
             view_sizes.append(index_of(size))
             view_strides.append(arith.muli(source_stride, index_of(stride)))
 
-    dyn_size = ir.ShapedType.get_dynamic_size()
-    dyn_stride = ir.ShapedType.get_dynamic_stride_or_offset()
-    view_rank = len(view_sizes)
-    view_type = ir.MemRefType.get(
-        [dyn_size] * view_rank,
-        array.type.element_type,
-        layout=ir.StridedLayoutAttr.get(dyn_stride, [dyn_stride] * view_rank),
-        memory_space=array.type.memory_space,
-    )
-    return memref.reinterpret_cast(
-        view_type,
+    return _strided_reinterpret_cast(array, view_offset, view_sizes, view_strides)
+
+
+def transpose_view(array, permutation=None, *, builder=None):
+    """Return a transposed view of a ranked memref that shares its storage.
+
+    Parameters
+    ----------
+    array : ir.Value
+        The memref to transpose.
+    permutation : Sequence[int | ir.Value], optional
+        Axis order for the view. Defaults to reversing all axes.
+    builder : MLIRLower, optional
+        When provided and ``permutation`` contains runtime or invalid axis
+        values, invalid permutations record a ``ValueError`` and return an
+        empty view so subsequent writes cannot touch storage.
+
+    Returns
+    -------
+    ir.Value
+        A view aliasing ``array`` with permuted sizes and strides, preserving
+        ``array``'s element type and memory space. Returns ``array`` directly
+        for 0-D and 1-D memrefs when ``permutation`` is omitted or statically
+        valid.
+    """
+    rank = array.type.rank
+    if permutation is None:
+        if rank <= 1:
+            return array
+        perm = list(reversed(range(rank)))
+        metadata = memref.extract_strided_metadata(array)
+        source_sizes = metadata[2 : 2 + rank]
+        source_strides = metadata[2 + rank : 2 + 2 * rank]
+        return _strided_reinterpret_cast(
+            array,
+            metadata[1],
+            [source_sizes[i] for i in perm],
+            [source_strides[i] for i in perm],
+        )
+
+    if len(permutation) != rank:
+        raise ValueError(
+            f"transpose permutation length {len(permutation)} does not match array rank {rank}"
+        )
+
+    const_axes = [
+        axis if isinstance(axis, int) and not isinstance(axis, bool) else try_extract_constant(axis)
+        for axis in permutation
+    ]
+    if all(isinstance(axis, int) and not isinstance(axis, bool) for axis in const_axes):
+        perm = [axis + rank if axis < 0 else axis for axis in const_axes]
+        if all(0 <= axis < rank for axis in perm) and len(set(perm)) == rank:
+            if rank <= 1:
+                return array
+            metadata = memref.extract_strided_metadata(array)
+            source_sizes = metadata[2 : 2 + rank]
+            source_strides = metadata[2 + rank : 2 + 2 * rank]
+            return _strided_reinterpret_cast(
+                array,
+                metadata[1],
+                [source_sizes[i] for i in perm],
+                [source_strides[i] for i in perm],
+            )
+        if builder is None:
+            raise ValueError(f"invalid transpose permutation {tuple(const_axes)} for rank {rank}")
+
+    metadata = memref.extract_strided_metadata(array)
+    source_sizes = list(metadata[2 : 2 + rank])
+    source_strides = list(metadata[2 + rank : 2 + 2 * rank])
+    zero = index_of(0)
+    rank_idx = index_of(rank)
+    valid = arith.cmpi(arith.CmpIPredicate.eq, zero, zero)
+    normalized_axes = []
+    sizes, strides = [], []
+    for axis in permutation:
+        axis = index_of(axis)
+        axis = arith.select(
+            arith.cmpi(arith.CmpIPredicate.slt, axis, zero),
+            arith.addi(axis, rank_idx),
+            axis,
+        )
+        valid = arith.andi(
+            valid,
+            arith.andi(
+                arith.cmpi(arith.CmpIPredicate.sge, axis, zero),
+                arith.cmpi(arith.CmpIPredicate.slt, axis, rank_idx),
+            ),
+        )
+        for previous in normalized_axes:
+            valid = arith.andi(valid, arith.cmpi(arith.CmpIPredicate.ne, axis, previous))
+        normalized_axes.append(axis)
+        size, stride = zero, zero
+        for i in range(rank):
+            selected = arith.cmpi(arith.CmpIPredicate.eq, axis, index_of(i))
+            size = arith.select(selected, source_sizes[i], size)
+            stride = arith.select(selected, source_strides[i], stride)
+        sizes.append(size)
+        strides.append(stride)
+
+    if builder is not None and builder._mlir_gpu_module is not None:
+        from numba_cuda_mlir.mlir_lowering import KERNEL_ERROR_CODES
+
+        with scf.if_ctx_manager(arith.xori(valid, arith.cmpi(arith.CmpIPredicate.eq, zero, zero))):
+            builder.set_error_code(KERNEL_ERROR_CODES[ValueError])
+            scf.yield_([])
+    return _strided_reinterpret_cast(
         array,
-        offsets=[view_offset],
-        sizes=view_sizes,
-        strides=view_strides,
-        static_offsets=[dyn_stride],
-        static_sizes=[dyn_size] * view_rank,
-        static_strides=[dyn_stride] * view_rank,
+        metadata[1],
+        [arith.select(valid, size, zero) for size in sizes],
+        [arith.select(valid, stride, zero) for stride in strides],
     )
 
 

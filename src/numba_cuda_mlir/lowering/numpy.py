@@ -75,7 +75,6 @@ from numba_cuda_mlir.lowering_utilities.linalg_lowering import (
     lower_np_binop,
     lower_matmul,
     lower_linalg_dot,
-    lower_transpose,
 )
 
 ufunc_registry = UFuncRegistry("numpy")
@@ -3187,72 +3186,27 @@ def np_dot_array_lower(builder, target, args, kwargs):
 
 
 @lower(np.transpose, types.Array)
+@lower(np.transpose, types.Array, types.Any)
 def np_transpose_lower(builder, target, args, kwargs):
-    """Lower np.transpose for arrays"""
-    assert len(args) == 1, "np.transpose expects 1 argument"
-    lower_transpose(builder, target, args[0])
+    """Lower np.transpose for arrays."""
+    kw = dict(kwargs)
+    call_args = list(args) if args else [kw["a"]]
+    if "axes" in kw:
+        call_args.append(kw["axes"])
+    _array_transpose_cg(builder, target, call_args, [])
 
 
 def _array_transpose_cg(builder, target, args, kwargs):
     array = builder.load_var(args[0])
-    rank = array.type.rank
     axes = builder.load_vars(args[1:])
     if not axes or (len(axes) == 1 and isinstance(axes[0], ir.NoneType)):
-        axes = list(reversed(range(rank)))
-    elif len(axes) == 1 and isinstance(axes[0], (tuple, list)):
+        builder.store_var(target, lowering_utilities.transpose_view(array))
+        return
+    if len(axes) == 1 and isinstance(axes[0], (tuple, list)):
         axes = list(axes[0])
-    if len(axes) != rank:
+    if len(axes) != array.type.rank:
         raise errors.TypingError("transpose axes must match the array rank")
-
-    metadata = memref_dialect.extract_strided_metadata(array)
-    source_sizes = list(metadata[2 : 2 + rank])
-    source_strides = list(metadata[2 + rank : 2 + 2 * rank])
-    zero = index_of(0)
-    valid = arith.cmpi(arith.CmpIPredicate.eq, zero, zero)
-    normalized_axes = []
-    sizes, strides = [], []
-    for axis in axes:
-        axis = index_of(axis)
-        axis = arith.select(
-            arith.cmpi(arith.CmpIPredicate.slt, axis, zero), axis + index_of(rank), axis
-        )
-        valid = arith.andi(
-            valid,
-            arith.andi(
-                arith.cmpi(arith.CmpIPredicate.sge, axis, zero),
-                arith.cmpi(arith.CmpIPredicate.slt, axis, index_of(rank)),
-            ),
-        )
-        for previous in normalized_axes:
-            valid = arith.andi(valid, arith.cmpi(arith.CmpIPredicate.ne, axis, previous))
-        normalized_axes.append(axis)
-        size, stride = zero, zero
-        for i in range(rank):
-            selected = arith.cmpi(arith.CmpIPredicate.eq, axis, index_of(i))
-            size = arith.select(selected, source_sizes[i], size)
-            stride = arith.select(selected, source_strides[i], stride)
-        sizes.append(size)
-        strides.append(stride)
-
-    error_memref = builder._get_or_create_error_global()
-    with scf.if_ctx_manager(arith.xori(valid, arith.cmpi(arith.CmpIPredicate.eq, zero, zero))):
-        set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
-        scf.yield_([])
-    result_type = builder.get_mlir_type(builder.get_numba_type(target))
-    result_type = ir.MemRefType.get(
-        result_type.shape, result_type.element_type, result_type.layout, array.type.memory_space
-    )
-    result = memref_dialect.reinterpret_cast(
-        result_type,
-        array,
-        offsets=[metadata[1]],
-        sizes=[arith.select(valid, size, zero) for size in sizes],
-        strides=[arith.select(valid, stride, zero) for stride in strides],
-        static_offsets=[ir.ShapedType.get_dynamic_stride_or_offset()],
-        static_sizes=[ir.ShapedType.get_dynamic_size()] * rank,
-        static_strides=[ir.ShapedType.get_dynamic_stride_or_offset()] * rank,
-    )
-    builder.store_var(target, result)
+    builder.store_var(target, lowering_utilities.transpose_view(array, axes, builder=builder))
 
 
 @lower_getattr(types.Array, "transpose")

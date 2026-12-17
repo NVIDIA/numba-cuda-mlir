@@ -301,44 +301,6 @@ def lower_np_binop(mlir_lower, target, target_type, args, linalg_op):
     mlir_lower.store_var(target, value_tensor_to_storage_memref(target_type, result_tensor))
 
 
-def lower_transpose(mlir_lower, target, array):
-    input_array = mlir_lower.load_var(array)
-    input_type = mlir_lower.get_numba_type(array.name)
-    if ArrayStorageLayout(input_type).byte_addressed:
-        source_type = input_array.type
-        target_type = mlir_lower.get_mlir_type(mlir_lower.get_numba_type(target))
-        target_type = ir.MemRefType.get(
-            target_type.shape,
-            source_type.element_type,
-            layout=target_type.layout,
-            memory_space=source_type.memory_space,
-        )
-        permutation = ir.AffineMap.get_permutation(list(reversed(range(source_type.rank))))
-        result = memref.transpose(target_type, input_array, permutation)
-        mlir_lower.store_var(target, result)
-        return
-
-    input_tensor = memref_to_tensor(input_array)
-
-    dims = []
-    for i in range(input_type.ndim):
-        dim = memref.dim(
-            source=input_array, index=arith.constant(result=ir.IndexType.get(), value=i)
-        )
-        dims.append(dim)
-
-    empty_tensor = tensor.empty(
-        sizes=list(reversed(dims)),
-        element_type=mlir_lower.get_storage_type(input_type.dtype),
-    )
-    transpose_op = linalg.transpose(
-        input=input_tensor,
-        outs=[empty_tensor],
-        permutation=list(reversed(range(input_type.ndim))),
-    )
-    mlir_lower.store_var(target, tensor_to_memref(transpose_op.results[0]))
-
-
 def lower_linalg_dot(mlir_lower, target, target_type, args):
     lhs_type = mlir_lower.get_numba_type(args[0].name)
     rhs_type = mlir_lower.get_numba_type(args[1].name)

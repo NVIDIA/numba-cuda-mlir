@@ -55,10 +55,12 @@ from numba_cuda_mlir.numba_cuda.np.arrayobj import (
 from .ufunc_registry import UFuncRegistry
 
 from numba_cuda_mlir.lowering_utilities import (
+    complex_modulus,
     tensor_to_memref,
     convert,
     constant,
     float_of,
+    hypot_float,
     memref_to_tensor,
     DeferredMethodCall,
     index_of,
@@ -2476,9 +2478,11 @@ def np_abs_cg(builder, target, args, kwargs):
         target_mlir_type,
         in_elem,
     ):
-        """Select absf for floats, absi for integers, with type conversion if needed"""
+        """Select complex_modulus for complex, absf for floats, absi for integers."""
         # Apply abs operation on input type
-        if isinstance(input_element_type, types.Float):
+        if isinstance(input_element_type, types.Complex):
+            result = complex_modulus(in_elem)
+        elif isinstance(input_element_type, types.Float):
             result = math_dialect.absf(in_elem)
         else:
             result = math_dialect.absi(in_elem)
@@ -3017,7 +3021,9 @@ def np_absolute_scalar_lower(builder, target, args, kwargs):
     assert len(args) == 1, "np.absolute expects 1 argument"
     value = builder.load_var(args[0])
     value_type = builder.get_numba_type(args[0].name)
-    if isinstance(value_type, types.Float):
+    if isinstance(value_type, types.Complex):
+        result = complex_modulus(value)
+    elif isinstance(value_type, types.Float):
         result = math_dialect.absf(value)
     elif isinstance(value_type, types.Integer) and not value_type.signed:
         # Already non-negative. math.absi would read the operand as signed and
@@ -4182,30 +4188,7 @@ def np_arctan2_array_to_array_cg(builder, target, args, kwargs):
     )
 
 
-# hypot lowerings (implemented as sqrt(x*x + y*y))
-
-
-def _hypot_fn(x, y):
-    """Compute hypot(x, y) = sqrt(x*x + y*y) without overflow or underflow.
-
-    It is evaluated as big * sqrt(1 + (small / big)**2), where big and small are
-    the larger and smaller of |x| and |y|; squaring x and y directly gives inf
-    for hypot(1e200, 1e200) and 0 for hypot(3e-200, 4e-200).
-    """
-    a = math_dialect.absf(x)
-    b = math_dialect.absf(y)
-    big = arith.maximumf(a, b)
-    small = arith.minimumf(a, b)
-    zero = float_of(0.0, x.type)
-    ratio = arith.divf(small, big)
-    result = arith.mulf(
-        big, math_dialect.sqrt(arith.addf(float_of(1.0, x.type), arith.mulf(ratio, ratio)))
-    )
-    # hypot(0, 0) is 0 rather than 0 * sqrt(1 + nan), and an infinite argument
-    # gives inf even when the other one is nan
-    result = arith.select(arith.cmpf(arith.CmpFPredicate.OEQ, big, zero), zero, result)
-    is_inf = arith.ori(math_dialect.isinf(x), math_dialect.isinf(y))
-    return arith.select(is_inf, float_of(float("inf"), x.type), result)
+# hypot lowerings
 
 
 @lower(np.hypot, types.Float, types.Float)
@@ -4214,7 +4197,7 @@ def np_hypot_scalar_cg(builder, target, args, kwargs):
     assert len(args) == 2 and len(kwargs) == 0
     x = builder.load_var(args[0])
     y = builder.load_var(args[1])
-    result = _hypot_fn(x, y)
+    result = hypot_float(x, y)
     result = convert(result, builder.get_mlir_type(target))
     builder.store_var(target, result)
 
@@ -4222,20 +4205,20 @@ def np_hypot_scalar_cg(builder, target, args, kwargs):
 @lower(np.hypot, types.Float, types.Float, types.Array)
 def np_hypot_scalar_to_array_cg(builder, target, args, kwargs):
     """hypot(x, y, out_array) - compute hypot and store in output array"""
-    create_binary_scalar_to_output_array(builder, target, args, _hypot_fn, "np.hypot")
+    create_binary_scalar_to_output_array(builder, target, args, hypot_float, "np.hypot")
 
 
 @ufunc_registry.register(np.hypot)
 @lower(np.hypot, types.Array, types.Array)
 def np_hypot_array_cg(builder, target, args, kwargs):
     """Element-wise hypot using linalg.GenericOp."""
-    create_binary_elementwise_op(builder, target, args, kwargs, _hypot_fn, "np.hypot")
+    create_binary_elementwise_op(builder, target, args, kwargs, hypot_float, "np.hypot")
 
 
 @lower(np.hypot, types.Array, types.Array, types.Array)
 def np_hypot_array_to_array_cg(builder, target, args, kwargs):
     """hypot(x_array, y_array, out_array) - element-wise hypot"""
-    create_binary_elementwise_op_with_output(builder, target, args, _hypot_fn, "np.hypot")
+    create_binary_elementwise_op_with_output(builder, target, args, hypot_float, "np.hypot")
 
 
 # Comparison ufuncs
@@ -5191,7 +5174,7 @@ for _ufunc, _fn in (
 ):
     lower(_ufunc, types.Integer, types.Integer)(_binary_scalar_ufunc(_fn))
 # The (Float, Float) forms already exist; these cover integer arguments
-for _ufunc, _fn in ((np.arctan2, math_dialect.atan2), (np.hypot, _hypot_fn)):
+for _ufunc, _fn in ((np.arctan2, math_dialect.atan2), (np.hypot, hypot_float)):
     for _a, _b in (
         (types.Integer, types.Integer),
         (types.Integer, types.Float),

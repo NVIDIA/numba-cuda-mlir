@@ -1811,8 +1811,8 @@ def compile_to_numba_ir(
     # rename all variables to avoid conflict
     var_table = get_name_var_table(f_ir.blocks)
     new_var_dict = {}
-    for name in var_table.keys():
-        new_var_dict[name] = mk_unique_var(name)
+    for name, var in var_table.items():
+        new_var_dict[name] = var.scope.redefine(mk_unique_var(name), var.loc).name
     replace_var_names(f_ir.blocks, new_var_dict)
 
     # perform type inference if typingctx is available and update type

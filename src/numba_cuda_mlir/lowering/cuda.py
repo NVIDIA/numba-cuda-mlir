@@ -953,26 +953,56 @@ def register_syncthreads_variants():
 register_syncthreads_variants()
 
 
+def _prepare_warp_mask(builder: MLIRLower, mask_var):
+    mask = builder.load_var(mask_var)
+    mask_type = builder.get_numba_type(mask_var)
+    return convert(
+        mask,
+        T.i32(),
+        signed=get_conversion_signedness(mask_type, types.int32),
+    )
+
+
+def _prepare_match_sync_value(builder: MLIRLower, value_var):
+    value = builder.load_var(value_var)
+    val_type = value.type
+    if isinstance(val_type, ir.FloatType):
+        # Preserve raw IEEE-754 bit patterns (+0.0 != -0.0, identical NaN bits match).
+        bits_type = ir.IntegerType.get_signless(val_type.width)
+        bits = arith.bitcast(out=bits_type, in_=value)
+        if val_type.width < 32:
+            bits = arith.extui(out=T.i32(), in_=bits)
+        return bits
+    if isinstance(val_type, ir.IntegerType):
+        if val_type.width in (32, 64):
+            return value
+        if val_type.width < 32:
+            val_numba_type = builder.get_numba_type(value_var)
+            return convert(
+                value,
+                T.i32(),
+                signed=get_conversion_signedness(val_numba_type, types.int32),
+            )
+    raise InternalCompilerError(
+        f"match_sync value must lower to an integer or float MLIR type of width <= 64, got {val_type}"
+    )
+
+
 def register_vote_sync_lowerings():
     from numba_cuda_mlir import cuda
     from numba_cuda_mlir._mlir.dialects import nvvm, arith
-    from numba_cuda_mlir._mlir.ir import IntegerType
 
     def _prepare_vote_sync_args(builder: MLIRLower, args):
         """Prepare mask and predicate for vote_sync operations."""
-        mask = builder.load_var(args[0])
+        mask = _prepare_warp_mask(builder, args[0])
         pred = builder.load_var(args[1])
 
-        i32_type = IntegerType.get_signless(32)
-
-        # Convert mask to i32 if needed
-        if mask.type != i32_type:
-            mask = arith.trunci(i32_type, mask)
-
-        # Convert predicate to i1 if needed
-        pred_type = builder.get_numba_type(args[1])
-        if not isinstance(pred_type, types.Boolean):
-            zero = arith.constant(result=pred.type, value=0)
+        if not isinstance(pred.type, ir.IntegerType):
+            raise InternalCompilerError(
+                f"vote_sync predicate must lower to an integer MLIR type, got {pred.type}"
+            )
+        if pred.type != T.bool():
+            zero = constant(0, pred.type)
             pred = arith.cmpi(arith.CmpIPredicate.ne, pred, zero)
 
         return mask, pred
@@ -999,9 +1029,12 @@ def register_vote_sync_lowerings():
         (cuda.any_sync, nvvm.VoteSyncKind.any),
         (cuda.eq_sync, nvvm.VoteSyncKind.uni),
     ]:
-        lower(intrin, types.Integer, types.Any)(make_vote_sync_predicate_lowering(kind))
+        lowering = make_vote_sync_predicate_lowering(kind)
+        for pred_type in (types.Integer, types.Boolean):
+            lower(intrin, types.Integer, pred_type)(lowering)
 
-    lower(cuda.ballot_sync, types.Integer, types.Any)(ballot_sync_lowering)
+    for pred_type in (types.Integer, types.Boolean):
+        lower(cuda.ballot_sync, types.Integer, pred_type)(ballot_sync_lowering)
 
 
 register_vote_sync_lowerings()
@@ -1009,45 +1042,31 @@ register_vote_sync_lowerings()
 
 def register_match_sync_lowerings():
     from numba_cuda_mlir import cuda
-    from numba_cuda_mlir._mlir.dialects import nvvm, arith
-    from numba_cuda_mlir._mlir.ir import IntegerType
+    from numba_cuda_mlir._mlir.dialects import nvvm
 
     def match_any_sync_lowering(builder: MLIRLower, target, args, kwargs):
-        mask = builder.load_var(args[0])
-        value = builder.load_var(args[1])
-
-        i32_type = IntegerType.get_signless(32)
-
-        # Convert mask to i32 if needed
-        if mask.type != i32_type:
-            mask = arith.trunci(i32_type, mask)
+        mask = _prepare_warp_mask(builder, args[0])
+        value = _prepare_match_sync_value(builder, args[1])
 
         # match_any_sync returns i32 directly (the matching mask)
         result = nvvm.match_sync(mask, value, nvvm.MatchSyncKind.any)
         builder.store_var(target, result)
 
     def match_all_sync_lowering(builder: MLIRLower, target, args, kwargs):
-        mask = builder.load_var(args[0])
-        value = builder.load_var(args[1])
-
-        i32_type = IntegerType.get_signless(32)
-        i1_type = IntegerType.get_signless(1)
-
-        # Convert mask to i32 if needed
-        if mask.type != i32_type:
-            mask = arith.trunci(i32_type, mask)
+        mask = _prepare_warp_mask(builder, args[0])
+        value = _prepare_match_sync_value(builder, args[1])
 
         # match_all_sync returns {i32, i1} - matching mask and predicate
         result = nvvm.match_sync(mask, value, nvvm.MatchSyncKind.all)
 
         # Extract the mask and predicate
-        match_mask = llvm.extractvalue(i32_type, result, [0])
-        pred = llvm.extractvalue(i1_type, result, [1])
+        match_mask = llvm.extractvalue(T.i32(), result, [0])
+        pred = llvm.extractvalue(T.bool(), result, [1])
 
         # Return as Python tuple of MLIR values (numba_cuda_mlir stores tuples this way)
         builder.store_var(target, (match_mask, pred))
 
-    for val_type in [types.Integer, types.Float]:
+    for val_type in (types.Integer, types.Float, types.Boolean):
         lower(cuda.match_any_sync, types.Integer, val_type)(match_any_sync_lowering)
         lower(cuda.match_all_sync, types.Integer, val_type)(match_all_sync_lowering)
 

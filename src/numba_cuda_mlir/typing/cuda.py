@@ -801,15 +801,24 @@ def register_shfl_sync_intrinsics():
 register_shfl_sync_intrinsics()
 
 
+def _validate_vote_sync_args(mask, predicate):
+    from numba_cuda_mlir.numba_cuda.core.errors import NumbaTypeError
+    from numba_cuda_mlir.numba_cuda.types import integer_domain, unliteral
+
+    if unliteral(mask) not in integer_domain:
+        raise NumbaTypeError(f"Mask type must be an integer. Got {mask}")
+    if unliteral(predicate) not in (integer_domain | {types.boolean}):
+        raise NumbaTypeError(f"Predicate must be an integer or boolean. Got {predicate}")
+
+
 class VoteSyncPredicateTemplate(AbstractTemplate):
     """Template for vote_sync operations that return a boolean predicate (all_sync, any_sync, eq_sync)."""
 
     def generic(self, args, kws):
-        if len(args) != 2:
+        if kws or len(args) != 2:
             return None
         mask, predicate = args
-        if not isinstance(mask, types.Integer):
-            return None
+        _validate_vote_sync_args(mask, predicate)
         return signature(types.boolean, mask, predicate)
 
 
@@ -839,11 +848,10 @@ class BallotSyncTemplate(AbstractTemplate):
     key = cuda.ballot_sync
 
     def generic(self, args, kws):
-        if len(args) != 2:
+        if kws or len(args) != 2:
             return None
         mask, predicate = args
-        if not isinstance(mask, types.Integer):
-            return None
+        _validate_vote_sync_args(mask, predicate)
         return signature(types.uint32, mask, predicate)
 
 
@@ -855,12 +863,12 @@ class MatchAnySyncTemplate(AbstractTemplate):
     key = cuda.match_any_sync
 
     def generic(self, args, kws):
-        if len(args) != 2:
+        if kws or len(args) != 2:
             return None
         mask, value = args
         if not isinstance(mask, types.Integer):
             return None
-        if not isinstance(value, (types.Integer, types.Float)):
+        if not isinstance(value, (types.Integer, types.Float, types.Boolean)):
             return None
         return signature(types.uint32, mask, value)
 
@@ -873,12 +881,12 @@ class MatchAllSyncTemplate(AbstractTemplate):
     key = cuda.match_all_sync
 
     def generic(self, args, kws):
-        if len(args) != 2:
+        if kws or len(args) != 2:
             return None
         mask, value = args
         if not isinstance(mask, types.Integer):
             return None
-        if not isinstance(value, (types.Integer, types.Float)):
+        if not isinstance(value, (types.Integer, types.Float, types.Boolean)):
             return None
         return signature(types.Tuple([types.uint32, types.boolean]), mask, value)
 

@@ -15,9 +15,6 @@ Status ensure_cuda_available();
 
 #define FOREACH_CUDA_FUNCTION_TO_LOAD(X) \
     X(cuInit, 2000) \
-    X(cuLibraryLoadData, 12000) \
-    X(cuLibraryUnload, 12000) \
-    X(cuLibraryGetKernel, 12000) \
     X(cuLibraryGetModule, 12000) \
     X(cuModuleGetGlobal, 3020) \
     X(cuGetErrorString, 6000) \

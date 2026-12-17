@@ -954,6 +954,13 @@ register_syncthreads_variants()
 
 
 def _prepare_warp_mask(builder: MLIRLower, mask_var):
+    """Normalize a warp-collective lane mask to the 32-bit integer NVVM expects.
+
+    Warp-sync instructions (``vote_sync``, ``match_sync``) take a 32-bit
+    bitmask identifying which lanes in the 32-thread warp participate. Narrow
+    integer masks are widened (preserving signedness) and 64-bit masks are
+    truncated to ``i32``.
+    """
     mask = builder.load_var(mask_var)
     mask_type = builder.get_numba_type(mask_var)
     return convert(
@@ -964,10 +971,21 @@ def _prepare_warp_mask(builder: MLIRLower, mask_var):
 
 
 def _prepare_match_sync_value(builder: MLIRLower, value_var):
+    """Pack a ``match_sync`` operand into the untyped 32- or 64-bit register NVVM expects.
+
+    PTX ``match.{any,all}.sync`` compares raw 32- or 64-bit bit patterns across
+    participating lanes without interpreting them numerically:
+
+    - Floats (f16/f32/f64) are bitcast to integer bits of the same width so raw
+      IEEE-754 equality is preserved (``+0.0 != -0.0`` and identical NaN bit
+      patterns match); 16-bit float bits are zero-extended to ``i32``.
+    - Narrow integers and booleans (width < 32) are widened to ``i32``
+      respecting Numba signedness.
+    - 32- and 64-bit integers are passed through directly.
+    """
     value = builder.load_var(value_var)
     val_type = value.type
     if isinstance(val_type, ir.FloatType):
-        # Preserve raw IEEE-754 bit patterns (+0.0 != -0.0, identical NaN bits match).
         bits_type = ir.IntegerType.get_signless(val_type.width)
         bits = arith.bitcast(out=bits_type, in_=value)
         if val_type.width < 32:
@@ -989,11 +1007,13 @@ def _prepare_match_sync_value(builder: MLIRLower, value_var):
 
 
 def register_vote_sync_lowerings():
-    from numba_cuda_mlir import cuda
-    from numba_cuda_mlir._mlir.dialects import nvvm, arith
-
     def _prepare_vote_sync_args(builder: MLIRLower, args):
-        """Prepare mask and predicate for vote_sync operations."""
+        """Normalize ``(mask, predicate)`` for ``nvvm.vote_sync``.
+
+        Converts the lane mask to ``i32`` and converts any integer predicate to
+        a 1-bit truth value (``pred != 0``) so each participating lane casts a
+        boolean vote.
+        """
         mask = _prepare_warp_mask(builder, args[0])
         pred = builder.load_var(args[1])
 
@@ -1041,9 +1061,6 @@ register_vote_sync_lowerings()
 
 
 def register_match_sync_lowerings():
-    from numba_cuda_mlir import cuda
-    from numba_cuda_mlir._mlir.dialects import nvvm
-
     def match_any_sync_lowering(builder: MLIRLower, target, args, kwargs):
         mask = _prepare_warp_mask(builder, args[0])
         value = _prepare_match_sync_value(builder, args[1])

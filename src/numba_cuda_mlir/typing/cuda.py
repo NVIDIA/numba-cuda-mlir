@@ -3,6 +3,8 @@
 from functools import lru_cache
 import inspect
 from numba_cuda_mlir.errors import ForceLiteralArg
+from numba_cuda_mlir.numba_cuda.core.errors import NumbaTypeError
+from numba_cuda_mlir.numba_cuda.types import integer_domain, unliteral
 from numba_cuda_mlir.numba_cuda.typing import typeof
 from numba_cuda_mlir.numba_cuda.misc.special import literal_unroll
 from numba_cuda_mlir.numba_cuda.misc.special import literally
@@ -802,9 +804,7 @@ register_shfl_sync_intrinsics()
 
 
 def _validate_vote_sync_args(mask, predicate):
-    from numba_cuda_mlir.numba_cuda.core.errors import NumbaTypeError
-    from numba_cuda_mlir.numba_cuda.types import integer_domain, unliteral
-
+    """Enforce the warp-vote typing contract: integer lane mask and integer/boolean predicate."""
     if unliteral(mask) not in integer_domain:
         raise NumbaTypeError(f"Mask type must be an integer. Got {mask}")
     if unliteral(predicate) not in (integer_domain | {types.boolean}):

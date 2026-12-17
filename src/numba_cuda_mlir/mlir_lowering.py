@@ -198,6 +198,10 @@ class MLIRLower(object):
                 if self._debug_full:
                     # Variable-level debug info only for full debug, not lineinfo-only
                     self._collect_debug_variables()
+                # build() parses every scope at once, so register the files first.
+                for block in self.blocks.values():
+                    for inst in block.body:
+                        self._di_builder.add_source_file(inst.loc.filename)
                 self._di_subprogram = self._di_builder.build()
                 self.mlir_loc = ir.Location.fused(
                     [self.mlir_loc], metadata=self._di_subprogram, context=ctx
@@ -923,6 +927,9 @@ extern "C" __global__ void
                         line=self.loc.line,
                         col=self.loc.col,
                     )
+                    file_scope = self._di_builder.di_file_scopes.get(self.loc.filename)
+                    if file_scope is not None:
+                        inst_loc = ir.Location.fused([inst_loc], metadata=file_scope)
                     with inst_loc:
                         self.lower_inst(inst)
                 else:

@@ -3961,7 +3961,9 @@ def np_log_array_to_array_cg(builder, target, args, kwargs):
 # Binary ufunc helpers
 
 
-def create_binary_elementwise_op(builder, target, args, kwargs, math_fn, op_name):
+def create_binary_elementwise_op(
+    builder, target, args, kwargs, math_fn, op_name, convert_inputs=True
+):
     """
     Helper for implementing binary element-wise operations using linalg.GenericOp.
 
@@ -3975,6 +3977,8 @@ def create_binary_elementwise_op(builder, target, args, kwargs, math_fn, op_name
         kwargs: Keyword arguments (should be empty)
         math_fn: Function(in1_elem, in2_elem) -> result
         op_name: Name of the operation for error messages
+        convert_inputs: If True, convert inputs to target element type before
+                        calling math_fn using signedness from the Numba types.
     """
     assert len(args) == 2 and len(kwargs) == 0, f"{op_name} takes exactly two arguments"
     in1_arg, in2_arg = args
@@ -4035,10 +4039,18 @@ def create_binary_elementwise_op(builder, target, args, kwargs, math_fn, op_name
     in1_elem = block.arguments[0]
     in2_elem = block.arguments[1]
     with ir.InsertionPoint(block):
-        # Convert inputs to target type
-        in1_elem_conv = lowering_utilities.convert(in1_elem, target_mlir_type)
-        in2_elem_conv = lowering_utilities.convert(in2_elem, target_mlir_type)
-        result = math_fn(in1_elem_conv, in2_elem_conv)
+        if convert_inputs:
+            in1_elem = lowering_utilities.convert(
+                in1_elem,
+                target_mlir_type,
+                signed=get_conversion_signedness(in1_element_type, target_element_type),
+            )
+            in2_elem = lowering_utilities.convert(
+                in2_elem,
+                target_mlir_type,
+                signed=get_conversion_signedness(in2_element_type, target_element_type),
+            )
+        result = math_fn(in1_elem, in2_elem)
         result = lowering_utilities.convert(result, target_mlir_type)
         linalg.yield_([result])
 
@@ -4057,13 +4069,16 @@ def create_binary_scalar_to_output_array(builder, target, args, math_fn, op_name
     assert len(args) == 3, f"{op_name} expects 3 arguments (in1, in2, output)"
     in1_arg, in2_arg, output_arg = args
 
+    in1_type = builder.get_numba_type(in1_arg.name)
+    in2_type = builder.get_numba_type(in2_arg.name)
     in1_val = builder.load_var(in1_arg)
     in2_val = builder.load_var(in2_arg)
     out_arr = builder.load_var(output_arg)
     output_array_type = builder.get_numba_type(output_arg.name)
-    elem_type = builder.get_value_type(output_array_type.dtype)
-    in1_val = convert(in1_val, elem_type)
-    in2_val = convert(in2_val, elem_type)
+    out_type = output_array_type.dtype
+    elem_type = builder.get_value_type(out_type)
+    in1_val = convert(in1_val, elem_type, signed=get_conversion_signedness(in1_type, out_type))
+    in2_val = convert(in2_val, elem_type, signed=get_conversion_signedness(in2_type, out_type))
     result_val = math_fn(in1_val, in2_val)
     result_val = convert(result_val, elem_type)
     _store_first_output_value(builder, output_arg, out_arr, result_val)
@@ -4079,7 +4094,7 @@ def create_binary_elementwise_op_with_output(
 
     Args:
         convert_inputs: If True, convert inputs to output type before operation.
-                       Set to False for comparisons where inputs stay in original type.
+                       Set to False when math_fn handles operand promotion itself.
     """
     assert len(args) == 3, f"{op_name} expects 3 arguments (in1, in2, output)"
     in1_arg, in2_arg, output_arg = args
@@ -4133,8 +4148,16 @@ def create_binary_elementwise_op_with_output(
     in2_elem = block.arguments[1]
     with ir.InsertionPoint(block):
         if convert_inputs:
-            in1_elem = convert(in1_elem, output_mlir_elem_type)
-            in2_elem = convert(in2_elem, output_mlir_elem_type)
+            in1_elem = convert(
+                in1_elem,
+                output_mlir_elem_type,
+                signed=get_conversion_signedness(in1_array_type.dtype, output_array_type.dtype),
+            )
+            in2_elem = convert(
+                in2_elem,
+                output_mlir_elem_type,
+                signed=get_conversion_signedness(in2_array_type.dtype, output_array_type.dtype),
+            )
         result = math_fn(in1_elem, in2_elem)
         result = convert(result, output_mlir_elem_type)
         result = lowering_utilities.value_to_storage(output_array_type.dtype, result)
@@ -4255,7 +4278,23 @@ _UNSIGNED_CMPI_PREDICATES = {
 }
 
 
-def _cmpi(predicate, a, b, signed):
+def _lower_scalar_pair(ufunc, *trailing_types):
+    """Register a lowering for all Number/Boolean scalar operand pairs."""
+
+    def decorate(fn):
+        for a_ty, b_ty in (
+            (types.Number, types.Number),
+            (types.Boolean, types.Boolean),
+            (types.Boolean, types.Number),
+            (types.Number, types.Boolean),
+        ):
+            lower(ufunc, a_ty, b_ty, *trailing_types)(fn)
+        return fn
+
+    return decorate
+
+
+def _cmpi(predicate, a, b, *, signed):
     """arith.cmpi with a signed predicate, comparing as unsigned if not signed."""
     if not signed:
         predicate = _UNSIGNED_CMPI_PREDICATES.get(predicate, predicate)
@@ -4265,17 +4304,18 @@ def _cmpi(predicate, a, b, signed):
 def _create_comparison_fn(int_pred, float_pred, complex_fn=None):
     """Create a comparison function for int, float, and complex types.
 
-    Integers compare as signed unless the function is called with signed=False.
+    Callers must pass signed explicitly so integer signedness is always derived
+    from the Numba types rather than defaulted.
     """
 
-    def cmp_fn(a, b, signed=True):
+    def cmp_fn(a, b, *, signed):
         if isinstance(a.type, ir.IntegerType):
-            return _cmpi(int_pred, a, b, signed)
+            return _cmpi(int_pred, a, b, signed=signed)
         elif _is_complex_type(a.type):
             if complex_fn is not None:
                 return complex_fn(a, b)
             else:
-                raise NotImplementedError(f"Ordering comparison not supported for complex types")
+                raise NotImplementedError("Ordering comparison not supported for complex types")
         else:
             return arith.cmpf(float_pred, a, b)
 
@@ -4357,26 +4397,67 @@ _not_equal_fn = _create_comparison_fn(
 )
 
 
+def _comparison_op(builder, cmp_fn, a_type, b_type, out_type):
+    """Compare values of scalar types a_type and b_type, yielding an out_type value.
+
+    Promotes operands to the common type NumPy compares in, deriving both
+    operand conversion signedness and integer comparison signedness from the
+    Numba types.
+    """
+    common = np.promote_types(numpy_support.as_dtype(a_type), numpy_support.as_dtype(b_type))
+    if (
+        common.kind == "f"
+        and isinstance(a_type, types.Integer)
+        and isinstance(b_type, types.Integer)
+    ):
+        # A signed integer and a uint64, which NumPy compares exactly rather
+        # than as floats: 128 signed bits hold both ranges without loss.
+        value_type = ir.IntegerType.get_signless(128)
+        signed = True
+        a_signed = a_type.signed
+        b_signed = b_type.signed
+    else:
+        common_type = numpy_support.from_dtype(common)
+        value_type = builder.get_value_type(common_type)
+        signed = common.kind not in ("u", "b")
+        a_signed = get_conversion_signedness(a_type, common_type)
+        b_signed = get_conversion_signedness(b_type, common_type)
+    out_value_type = builder.get_value_type(out_type)
+
+    def op(a, b):
+        a = convert(a, value_type, signed=a_signed)
+        b = convert(b, value_type, signed=b_signed)
+        return _bool_to_value_type(cmp_fn(a, b, signed=signed), out_value_type)
+
+    return op
+
+
 def _create_comparison_scalar_lowering(cmp_fn, op_name):
     """Create a scalar comparison lowering that stores result in output array."""
 
     def lowering(builder, target, args, kwargs):
         assert len(args) == 3 and len(kwargs) == 0
-        a = builder.load_var(args[0])
-        b = builder.load_var(args[1])
+        a_type, b_type = (builder.get_numba_type(arg.name) for arg in args[:2])
+        out_type = builder.get_numba_type(args[2].name).dtype
+        op = _comparison_op(builder, cmp_fn, a_type, b_type, out_type)
+        result = op(builder.load_var(args[0]), builder.load_var(args[1]))
         out_arr = builder.load_var(args[2])
-        result = cmp_fn(a, b)
-        # Convert i1 result to output value type, then to storage.
-        output_array_type = builder.get_numba_type(args[2].name)
-        elem_type = builder.get_value_type(output_array_type.dtype)
-        result = _bool_to_value_type(result, elem_type)
         _store_first_output_value(builder, args[2], out_arr, result)
         builder.store_var(target, out_arr)
 
     return lowering
 
 
-@lower(np.greater, types.Number, types.Number, types.Array)
+def _comparison_array_to_array(builder, target, args, cmp_fn, op_name):
+    assert len(args) == 3
+    a_type, b_type, out_type = (builder.get_numba_type(arg.name).dtype for arg in args)
+    op = _comparison_op(builder, cmp_fn, a_type, b_type, out_type)
+    create_binary_elementwise_op_with_output(
+        builder, target, args, op, op_name, convert_inputs=False
+    )
+
+
+@_lower_scalar_pair(np.greater, types.Array)
 def np_greater_scalar_to_array_cg(builder, target, args, kwargs):
     """greater(a, b, out) - scalar a > b to output array"""
     _create_comparison_scalar_lowering(_greater_fn, "np.greater")(builder, target, args, kwargs)
@@ -4385,12 +4466,10 @@ def np_greater_scalar_to_array_cg(builder, target, args, kwargs):
 @lower(np.greater, types.Array, types.Array, types.Array)
 def np_greater_array_to_array_cg(builder, target, args, kwargs):
     """greater(a, b, out) - element-wise a > b"""
-    create_binary_elementwise_op_with_output(
-        builder, target, args, _greater_fn, "np.greater", convert_inputs=False
-    )
+    _comparison_array_to_array(builder, target, args, _greater_fn, "np.greater")
 
 
-@lower(np.greater_equal, types.Number, types.Number, types.Array)
+@_lower_scalar_pair(np.greater_equal, types.Array)
 def np_greater_equal_scalar_to_array_cg(builder, target, args, kwargs):
     _create_comparison_scalar_lowering(_greater_equal_fn, "np.greater_equal")(
         builder, target, args, kwargs
@@ -4400,17 +4479,10 @@ def np_greater_equal_scalar_to_array_cg(builder, target, args, kwargs):
 @lower(np.greater_equal, types.Array, types.Array, types.Array)
 def np_greater_equal_array_to_array_cg(builder, target, args, kwargs):
     """greater_equal(a, b, out) - element-wise a >= b"""
-    create_binary_elementwise_op_with_output(
-        builder,
-        target,
-        args,
-        _greater_equal_fn,
-        "np.greater_equal",
-        convert_inputs=False,
-    )
+    _comparison_array_to_array(builder, target, args, _greater_equal_fn, "np.greater_equal")
 
 
-@lower(np.less, types.Number, types.Number, types.Array)
+@_lower_scalar_pair(np.less, types.Array)
 def np_less_scalar_to_array_cg(builder, target, args, kwargs):
     _create_comparison_scalar_lowering(_less_fn, "np.less")(builder, target, args, kwargs)
 
@@ -4418,12 +4490,10 @@ def np_less_scalar_to_array_cg(builder, target, args, kwargs):
 @lower(np.less, types.Array, types.Array, types.Array)
 def np_less_array_to_array_cg(builder, target, args, kwargs):
     """less(a, b, out) - element-wise a < b"""
-    create_binary_elementwise_op_with_output(
-        builder, target, args, _less_fn, "np.less", convert_inputs=False
-    )
+    _comparison_array_to_array(builder, target, args, _less_fn, "np.less")
 
 
-@lower(np.less_equal, types.Number, types.Number, types.Array)
+@_lower_scalar_pair(np.less_equal, types.Array)
 def np_less_equal_scalar_to_array_cg(builder, target, args, kwargs):
     _create_comparison_scalar_lowering(_less_equal_fn, "np.less_equal")(
         builder, target, args, kwargs
@@ -4433,12 +4503,10 @@ def np_less_equal_scalar_to_array_cg(builder, target, args, kwargs):
 @lower(np.less_equal, types.Array, types.Array, types.Array)
 def np_less_equal_array_to_array_cg(builder, target, args, kwargs):
     """less_equal(a, b, out) - element-wise a <= b"""
-    create_binary_elementwise_op_with_output(
-        builder, target, args, _less_equal_fn, "np.less_equal", convert_inputs=False
-    )
+    _comparison_array_to_array(builder, target, args, _less_equal_fn, "np.less_equal")
 
 
-@lower(np.equal, types.Number, types.Number, types.Array)
+@_lower_scalar_pair(np.equal, types.Array)
 def np_equal_scalar_to_array_cg(builder, target, args, kwargs):
     _create_comparison_scalar_lowering(_equal_fn, "np.equal")(builder, target, args, kwargs)
 
@@ -4446,12 +4514,10 @@ def np_equal_scalar_to_array_cg(builder, target, args, kwargs):
 @lower(np.equal, types.Array, types.Array, types.Array)
 def np_equal_array_to_array_cg(builder, target, args, kwargs):
     """equal(a, b, out) - element-wise a == b"""
-    create_binary_elementwise_op_with_output(
-        builder, target, args, _equal_fn, "np.equal", convert_inputs=False
-    )
+    _comparison_array_to_array(builder, target, args, _equal_fn, "np.equal")
 
 
-@lower(np.not_equal, types.Number, types.Number, types.Array)
+@_lower_scalar_pair(np.not_equal, types.Array)
 def np_not_equal_scalar_to_array_cg(builder, target, args, kwargs):
     _create_comparison_scalar_lowering(_not_equal_fn, "np.not_equal")(builder, target, args, kwargs)
 
@@ -4459,9 +4525,7 @@ def np_not_equal_scalar_to_array_cg(builder, target, args, kwargs):
 @lower(np.not_equal, types.Array, types.Array, types.Array)
 def np_not_equal_array_to_array_cg(builder, target, args, kwargs):
     """not_equal(a, b, out) - element-wise a != b"""
-    create_binary_elementwise_op_with_output(
-        builder, target, args, _not_equal_fn, "np.not_equal", convert_inputs=False
-    )
+    _comparison_array_to_array(builder, target, args, _not_equal_fn, "np.not_equal")
 
 
 # Logical ufuncs
@@ -4595,9 +4659,9 @@ def _float_min_max(a, b, predicate, nan_operand):
     return arith.select(keep_a, a, b)
 
 
-def _maximum_fn(a, b, signed=True):
+def _maximum_fn(a, b, *, signed):
     if isinstance(a.type, ir.IntegerType):
-        cmp = _cmpi(arith.CmpIPredicate.sgt, a, b, signed)
+        cmp = _cmpi(arith.CmpIPredicate.sgt, a, b, signed=signed)
     elif _is_complex_type(a.type):
         cmp = _complex_greater(a, b)
     else:
@@ -4605,9 +4669,9 @@ def _maximum_fn(a, b, signed=True):
     return arith.select(cmp, a, b)
 
 
-def _minimum_fn(a, b, signed=True):
+def _minimum_fn(a, b, *, signed):
     if isinstance(a.type, ir.IntegerType):
-        cmp = _cmpi(arith.CmpIPredicate.slt, a, b, signed)
+        cmp = _cmpi(arith.CmpIPredicate.slt, a, b, signed=signed)
     elif _is_complex_type(a.type):
         cmp = _complex_less(a, b)
     else:
@@ -4615,11 +4679,11 @@ def _minimum_fn(a, b, signed=True):
     return arith.select(cmp, a, b)
 
 
-def _fmax_fn(a, b, signed=True):
+def _fmax_fn(a, b, *, signed):
     """fmax ignores NaN: if one is NaN, return the other"""
     if isinstance(a.type, ir.IntegerType):
         # For integers, same as maximum
-        cmp = _cmpi(arith.CmpIPredicate.sgt, a, b, signed)
+        cmp = _cmpi(arith.CmpIPredicate.sgt, a, b, signed=signed)
         return arith.select(cmp, a, b)
     elif _is_complex_type(a.type):
         # For complex, compare like maximum
@@ -4629,11 +4693,11 @@ def _fmax_fn(a, b, signed=True):
         return _float_min_max(a, b, arith.CmpFPredicate.OGE, b)
 
 
-def _fmin_fn(a, b, signed=True):
+def _fmin_fn(a, b, *, signed):
     """fmin ignores NaN: if one is NaN, return the other"""
     if isinstance(a.type, ir.IntegerType):
         # For integers, same as minimum
-        cmp = _cmpi(arith.CmpIPredicate.slt, a, b, signed)
+        cmp = _cmpi(arith.CmpIPredicate.slt, a, b, signed=signed)
         return arith.select(cmp, a, b)
     elif _is_complex_type(a.type):
         # For complex, compare like minimum
@@ -4643,56 +4707,113 @@ def _fmin_fn(a, b, signed=True):
         return _float_min_max(a, b, arith.CmpFPredicate.OLE, b)
 
 
+def _min_max_op(builder, ufunc, min_max_fn, a_type, b_type, out_type):
+    """Min/max ufunc for scalar types a_type and b_type, yielding an out_type value.
+
+    Resolves the ufunc loop from the input Numba types, computes in the loop's
+    type with its signedness (unsigned for both unsigned integers and bool),
+    and converts the result to out_type.
+    """
+    loop = numpy_support.ufunc_find_matching_loop(ufunc, (a_type, b_type))
+    loop_type = loop.outputs[0]
+    value_type = builder.get_value_type(loop_type)
+    out_value_type = builder.get_value_type(out_type)
+    signed = isinstance(loop_type, types.Integer) and loop_type.signed
+    a_signed = get_conversion_signedness(a_type, loop_type)
+    b_signed = get_conversion_signedness(b_type, loop_type)
+    out_signed = get_conversion_signedness(loop_type, out_type)
+
+    def op(a, b):
+        a = convert(a, value_type, signed=a_signed)
+        b = convert(b, value_type, signed=b_signed)
+        result = min_max_fn(a, b, signed=signed)
+        if isinstance(loop_type, (types.Boolean, types.BooleanLiteral)):
+            return _bool_to_value_type(result, out_value_type)
+        return convert(result, out_value_type, signed=out_signed)
+
+    return op
+
+
+def _min_max_array(builder, target, args, kwargs, ufunc, min_max_fn):
+    assert len(args) == 2 and len(kwargs) == 0
+    a_type, b_type = (builder.get_numba_type(arg.name).dtype for arg in args)
+    out_type = builder.get_numba_type(target.name).dtype
+    op = _min_max_op(builder, ufunc, min_max_fn, a_type, b_type, out_type)
+    create_binary_elementwise_op(
+        builder, target, args, kwargs, op, f"np.{ufunc.__name__}", convert_inputs=False
+    )
+
+
+def _min_max_array_to_array(builder, target, args, ufunc, min_max_fn):
+    assert len(args) == 3
+    a_type, b_type, out_type = (builder.get_numba_type(arg.name).dtype for arg in args)
+    op = _min_max_op(builder, ufunc, min_max_fn, a_type, b_type, out_type)
+    create_binary_elementwise_op_with_output(
+        builder, target, args, op, f"np.{ufunc.__name__}", convert_inputs=False
+    )
+
+
+def _min_max_scalar_to_array(builder, target, args, ufunc, min_max_fn):
+    assert len(args) == 3
+    a_type, b_type = (builder.get_numba_type(arg.name) for arg in args[:2])
+    out_type = builder.get_numba_type(args[2].name).dtype
+    op = _min_max_op(builder, ufunc, min_max_fn, a_type, b_type, out_type)
+    result = op(builder.load_var(args[0]), builder.load_var(args[1]))
+    out_arr = builder.load_var(args[2])
+    _store_first_output_value(builder, args[2], out_arr, result)
+    builder.store_var(target, out_arr)
+
+
 @ufunc_registry.register(np.maximum)
 @lower(np.maximum, types.Array, types.Array)
 def np_maximum_array_cg(builder, target, args, kwargs):
     """Element-wise maximum using linalg.GenericOp."""
-    create_binary_elementwise_op(builder, target, args, kwargs, _maximum_fn, "np.maximum")
+    _min_max_array(builder, target, args, kwargs, np.maximum, _maximum_fn)
 
 
 @lower(np.maximum, types.Array, types.Array, types.Array)
 def np_maximum_array_to_array_cg(builder, target, args, kwargs):
     """maximum(a, b, out) - element-wise max(a, b)"""
-    create_binary_elementwise_op_with_output(builder, target, args, _maximum_fn, "np.maximum")
+    _min_max_array_to_array(builder, target, args, np.maximum, _maximum_fn)
 
 
 @ufunc_registry.register(np.minimum)
 @lower(np.minimum, types.Array, types.Array)
 def np_minimum_array_cg(builder, target, args, kwargs):
     """Element-wise minimum using linalg.GenericOp."""
-    create_binary_elementwise_op(builder, target, args, kwargs, _minimum_fn, "np.minimum")
+    _min_max_array(builder, target, args, kwargs, np.minimum, _minimum_fn)
 
 
 @lower(np.minimum, types.Array, types.Array, types.Array)
 def np_minimum_array_to_array_cg(builder, target, args, kwargs):
     """minimum(a, b, out) - element-wise min(a, b)"""
-    create_binary_elementwise_op_with_output(builder, target, args, _minimum_fn, "np.minimum")
+    _min_max_array_to_array(builder, target, args, np.minimum, _minimum_fn)
 
 
 @ufunc_registry.register(np.fmax)
 @lower(np.fmax, types.Array, types.Array)
 def np_fmax_array_cg(builder, target, args, kwargs):
     """Element-wise fmax using linalg.GenericOp."""
-    create_binary_elementwise_op(builder, target, args, kwargs, _fmax_fn, "np.fmax")
+    _min_max_array(builder, target, args, kwargs, np.fmax, _fmax_fn)
 
 
 @lower(np.fmax, types.Array, types.Array, types.Array)
 def np_fmax_array_to_array_cg(builder, target, args, kwargs):
     """fmax(a, b, out) - element-wise fmax (NaN-ignoring max)"""
-    create_binary_elementwise_op_with_output(builder, target, args, _fmax_fn, "np.fmax")
+    _min_max_array_to_array(builder, target, args, np.fmax, _fmax_fn)
 
 
 @ufunc_registry.register(np.fmin)
 @lower(np.fmin, types.Array, types.Array)
 def np_fmin_array_cg(builder, target, args, kwargs):
     """Element-wise fmin using linalg.GenericOp."""
-    create_binary_elementwise_op(builder, target, args, kwargs, _fmin_fn, "np.fmin")
+    _min_max_array(builder, target, args, kwargs, np.fmin, _fmin_fn)
 
 
 @lower(np.fmin, types.Array, types.Array, types.Array)
 def np_fmin_array_to_array_cg(builder, target, args, kwargs):
     """fmin(a, b, out) - element-wise fmin (NaN-ignoring min)"""
-    create_binary_elementwise_op_with_output(builder, target, args, _fmin_fn, "np.fmin")
+    _min_max_array_to_array(builder, target, args, np.fmin, _fmin_fn)
 
 
 # Bitwise ufuncs
@@ -5013,42 +5134,31 @@ def np_logical_not_scalar_to_array_cg(builder, target, args, kwargs):
 
 def _create_binary_scalar_to_output_array(builder, target, args, math_fn, op_name):
     """Helper for binary scalar operations that write to an output array."""
-    assert len(args) == 3
-    a = builder.load_var(args[0])
-    b = builder.load_var(args[1])
-    out_arr = builder.load_var(args[2])
-    output_array_type = builder.get_numba_type(args[2].name)
-    elem_type = builder.get_value_type(output_array_type.dtype)
-    a = convert(a, elem_type)
-    b = convert(b, elem_type)
-    result = math_fn(a, b)
-    result = convert(result, elem_type)
-    _store_first_output_value(builder, args[2], out_arr, result)
-    builder.store_var(target, out_arr)
+    create_binary_scalar_to_output_array(builder, target, args, math_fn, op_name)
 
 
-@lower(np.maximum, types.Number, types.Number, types.Array)
+@_lower_scalar_pair(np.maximum, types.Array)
 def np_maximum_scalar_to_array_cg(builder, target, args, kwargs):
     """maximum(a, b, out) - scalar max(a, b) to output array"""
-    _create_binary_scalar_to_output_array(builder, target, args, _maximum_fn, "np.maximum")
+    _min_max_scalar_to_array(builder, target, args, np.maximum, _maximum_fn)
 
 
-@lower(np.minimum, types.Number, types.Number, types.Array)
+@_lower_scalar_pair(np.minimum, types.Array)
 def np_minimum_scalar_to_array_cg(builder, target, args, kwargs):
     """minimum(a, b, out) - scalar min(a, b) to output array"""
-    _create_binary_scalar_to_output_array(builder, target, args, _minimum_fn, "np.minimum")
+    _min_max_scalar_to_array(builder, target, args, np.minimum, _minimum_fn)
 
 
-@lower(np.fmax, types.Number, types.Number, types.Array)
+@_lower_scalar_pair(np.fmax, types.Array)
 def np_fmax_scalar_to_array_cg(builder, target, args, kwargs):
     """fmax(a, b, out) - scalar fmax(a, b) to output array"""
-    _create_binary_scalar_to_output_array(builder, target, args, _fmax_fn, "np.fmax")
+    _min_max_scalar_to_array(builder, target, args, np.fmax, _fmax_fn)
 
 
-@lower(np.fmin, types.Number, types.Number, types.Array)
+@_lower_scalar_pair(np.fmin, types.Array)
 def np_fmin_scalar_to_array_cg(builder, target, args, kwargs):
     """fmin(a, b, out) - scalar fmin(a, b) to output array"""
-    _create_binary_scalar_to_output_array(builder, target, args, _fmin_fn, "np.fmin")
+    _min_max_scalar_to_array(builder, target, args, np.fmin, _fmin_fn)
 
 
 @lower(np.bitwise_and, types.Integer, types.Integer, types.Array)
@@ -5101,16 +5211,15 @@ def _binary_scalar_ufunc(math_fn):
     return lowering
 
 
-def _min_max_scalar_ufunc(min_max_fn):
-    """Min/max ufunc on scalars, compared in the result type and its signedness."""
+def _min_max_scalar_ufunc(ufunc, min_max_fn):
+    """Min/max ufunc on scalars, evaluated in the matched loop type."""
 
     def lowering(builder, target, args, kwargs):
         assert len(args) == 2 and len(kwargs) == 0
-        value_type = builder.get_mlir_type(target)
-        a, b = (_load_scalar_as(builder, arg, value_type) for arg in args)
-        result_type = builder.get_numba_type(target.name)
-        signed = not isinstance(result_type, types.Integer) or result_type.signed
-        builder.store_var(target, min_max_fn(a, b, signed=signed))
+        a_type, b_type = (builder.get_numba_type(arg.name) for arg in args)
+        out_type = builder.get_numba_type(target.name)
+        op = _min_max_op(builder, ufunc, min_max_fn, a_type, b_type, out_type)
+        builder.store_var(target, op(builder.load_var(args[0]), builder.load_var(args[1])))
 
     return lowering
 
@@ -5121,21 +5230,9 @@ def _comparison_scalar_ufunc(cmp_fn):
     def lowering(builder, target, args, kwargs):
         assert len(args) == 2 and len(kwargs) == 0
         a_type, b_type = (builder.get_numba_type(arg.name) for arg in args)
-        common = np.promote_types(numpy_support.as_dtype(a_type), numpy_support.as_dtype(b_type))
-        if (
-            common.kind == "f"
-            and isinstance(a_type, types.Integer)
-            and isinstance(b_type, types.Integer)
-        ):
-            # A signed integer and a uint64, which NumPy compares exactly rather
-            # than as floats: 128 bits hold both
-            value_type, signed = ir.IntegerType.get_signless(128), True
-        else:
-            value_type = builder.get_value_type(numpy_support.from_dtype(common))
-            signed = common.kind != "u"
-        a, b = (_load_scalar_as(builder, arg, value_type) for arg in args)
-        result = _bool_to_value_type(cmp_fn(a, b, signed=signed), builder.get_mlir_type(target))
-        builder.store_var(target, result)
+        out_type = builder.get_numba_type(target.name)
+        op = _comparison_op(builder, cmp_fn, a_type, b_type, out_type)
+        builder.store_var(target, op(builder.load_var(args[0]), builder.load_var(args[1])))
 
     return lowering
 
@@ -5183,7 +5280,7 @@ for _ufunc, _fn in (
     (np.fmax, _fmax_fn),
     (np.fmin, _fmin_fn),
 ):
-    lower(_ufunc, types.Number, types.Number)(_min_max_scalar_ufunc(_fn))
+    _lower_scalar_pair(_ufunc)(_min_max_scalar_ufunc(_ufunc, _fn))
 for _ufunc, _fn in (
     (np.bitwise_and, arith.andi),
     (np.bitwise_or, arith.ori),
@@ -5206,7 +5303,7 @@ for _ufunc, _fn in (
     (np.equal, _equal_fn),
     (np.not_equal, _not_equal_fn),
 ):
-    lower(_ufunc, types.Number, types.Number)(_comparison_scalar_ufunc(_fn))
+    _lower_scalar_pair(_ufunc)(_comparison_scalar_ufunc(_fn))
 for _ufunc, _fn in (
     (np.logical_and, _logical_and_fn),
     (np.logical_or, _logical_or_fn),

@@ -105,9 +105,11 @@ def test_boolean_integer_closure_comparisons(validwhen):
     [
         (np.int64, [-1, 0, 1, 2]),
         (np.uint64, [0, 1, 2, 2**63, 2**64 - 1]),
+        (np.float32, [0.0, 0.5, 1.0, np.nan]),
+        (np.float64, [0.0, 0.5, 1.0, np.nan]),
     ],
 )
-def test_boolean_runtime_integer_comparisons(dtype, values):
+def test_boolean_runtime_number_comparisons(dtype, values):
     @cuda.jit
     def kernel(a, b, out):
         out[0] = a == b
@@ -141,6 +143,23 @@ def test_boolean_runtime_integer_comparisons(dtype, values):
                 b > a,
                 b >= a,
             ]
+            np.testing.assert_array_equal(out.copy_to_host(), expected)
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_boolean_runtime_complex_comparisons(dtype):
+    @cuda.jit
+    def kernel(a, b, out):
+        out[0] = a == b
+        out[1] = a != b
+        out[2] = b == a
+        out[3] = b != a
+
+    out = cuda.device_array(4, dtype=np.bool_)
+    for a in [False, True]:
+        for b in [0j, 1 + 0j, 1 + 1j, complex(1, np.nan)]:
+            kernel[1, 1](a, dtype(b), out)
+            expected = [a == b, a != b, b == a, b != a]
             np.testing.assert_array_equal(out.copy_to_host(), expected)
 
 

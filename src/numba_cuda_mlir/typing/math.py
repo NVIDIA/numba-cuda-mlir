@@ -45,6 +45,16 @@ def _binary_real_result_type(lhs, rhs):
     return types.float64
 
 
+# Exponent types that convert safely to int32
+POW_INT32_EXPONENTS = (types.int8, types.int16, types.int32, types.uint8, types.uint16)
+
+
+def _pow_result_type(base, exponent):
+    if isinstance(base, types.Float) and exponent in POW_INT32_EXPONENTS:
+        return base
+    return _binary_real_result_type(base, exponent)
+
+
 def _make_unary_math_template(key, return_type_fn=None):
     """
     Create a typing template for unary math functions.
@@ -74,18 +84,9 @@ def _make_unary_math_template(key, return_type_fn=None):
     return template
 
 
-def _float_to_integer_return_type(arg_type):
-    if isinstance(arg_type, types.Integer):
-        return arg_type
-    elif arg_type in (types.float16, types.float32):
-        return types.int32
-    else:
-        return types.int64
-
-
-# Functions that return integer (matching Python 3 behavior)
+# Functions that return their argument's type (matching numba-cuda)
 for func in [math.ceil, math.floor, math.trunc]:
-    _make_unary_math_template(func, _float_to_integer_return_type)
+    _make_unary_math_template(func, lambda arg_type: arg_type)
 
 
 # Functions that return the same type as input
@@ -164,10 +165,11 @@ for func in [
     math.hypot,
     math.fmod,
     math.remainder,
-    math.pow,
     math.nextafter,
 ]:
     _make_binary_math_template(func)
+
+_make_binary_math_template(math.pow, _pow_result_type)
 
 
 # Special case: frexp returns a tuple (mantissa: float, exponent: int32)

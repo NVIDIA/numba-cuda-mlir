@@ -30,6 +30,7 @@ from numba_cuda_mlir._mlir.dialects import (
     llvm,
 )
 from numba_cuda_mlir.mlir.dialect_exts.math import ipowi
+from numba_cuda_mlir.typing.math import POW_INT32_EXPONENTS
 import numba_cuda_mlir._mlir.ir as ir
 import operator
 
@@ -1391,6 +1392,14 @@ def math_pow_cg(mlir_lower, target, args, kwargs):
     """math.pow(x, y) - x raised to power y"""
     assert not kwargs, "math_pow does not accept any keyword arguments"
     assert len(args) == 2, "math_pow expects 2 arguments"
+    base_type = mlir_lower.get_numba_type(args[0].name)
+    if isinstance(base_type, types.Float) and (
+        mlir_lower.get_numba_type(args[1].name) in POW_INT32_EXPONENTS
+    ):
+        x = mlir_lower.load_var(args[0])
+        y = _load_and_convert_operand(mlir_lower, args[1], types.int32, T.i32())
+        mlir_lower.store_var(target, math_dialect.fpowi(x, y))
+        return
     x = _load_as_float(mlir_lower, args[0])
     y = _load_as_float(mlir_lower, args[1])
     unified_type = lowering_utilities.numpy_implicit_type_promotion(x.type, y.type)

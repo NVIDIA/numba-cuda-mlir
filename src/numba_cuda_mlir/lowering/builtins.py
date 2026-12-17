@@ -48,14 +48,16 @@ from .ufunc_registry import UFuncRegistry
 ufunc_registry = UFuncRegistry("builtins")
 
 
-def _get_range_object(builder, args: list[ir.Value]) -> tuple[ir.Value, ir.Value, ir.Value]:
+def _get_range_object(
+    builder, args: list[ir.Value], int_type: ir.Type
+) -> tuple[ir.Value, ir.Value, ir.Value]:
     match args:
         case [stop]:
             stop_type = builder.get_mlir_type(stop)
             return (
-                int_of(0, ty=stop_type),
+                int_of(0, ty=int_type),
                 int_of(builder.load_var(stop), ty=stop_type, signed=True),
-                int_of(1, ty=stop_type),
+                int_of(1, ty=int_type),
             )
         case [start, stop]:
             start_type = builder.get_mlir_type(start)
@@ -63,7 +65,7 @@ def _get_range_object(builder, args: list[ir.Value]) -> tuple[ir.Value, ir.Value
             return (
                 int_of(builder.load_var(start), ty=start_type, signed=True),
                 int_of(builder.load_var(stop), ty=stop_type, signed=True),
-                int_of(1, ty=stop_type),
+                int_of(1, ty=int_type),
             )
         case [start, stop, step]:
             return (
@@ -165,9 +167,9 @@ def lower_tuple_ne(builder, target, args, kwargs):
 @lower(range, types.Number, types.Number)
 @lower(range, types.Number, types.Number, types.Number)
 def lower_range(builder: MLIRLower, target, args, kwargs):
-    start, stop, step = _get_range_object(builder, args)
     dtype = builder.get_numba_type(target.name).dtype
     element_type = builder.get_mlir_type(dtype)
+    start, stop, step = _get_range_object(builder, args, element_type)
     source_types = [builder.get_numba_type(arg.name) for arg in args]
     if len(args) == 1:
         source_types = [dtype, source_types[0], dtype]

@@ -5,7 +5,7 @@ import logging
 logging.basicConfig(level=logging.DEBUG)
 import math
 import operator
-from numba_cuda_mlir import cuda
+from numba_cuda_mlir import cuda, types
 import numpy as np
 import pytest
 
@@ -207,6 +207,42 @@ def test_math_binary_operand_conversion_preserves_signedness():
     out = cuda.device_array(1, dtype=np.float64)
     kernel[1, 1](x, y, out)
     np.testing.assert_allclose(out.copy_to_host()[0], BIG_UINT64_AS_FLOAT, rtol=1e-6)
+
+
+@pytest.mark.parametrize("dtype", ["float16", "float32", "float64"])
+@pytest.mark.parametrize("fn", [math.floor, math.ceil, math.trunc])
+def test_math_rounding_float_returns_argument_type(fn, dtype):
+    def rounding(x):
+        return fn(x)
+
+    _, return_type = cuda.compile_ptx(rounding, (getattr(types, dtype),), device=True)
+    assert return_type == getattr(types, dtype)
+
+
+@cuda.jit
+def _pow_kernel(src, exponents, out):
+    i = cuda.grid(1)
+    if i < src.size:
+        out[i] = math.pow(src[i], exponents[i])
+
+
+@pytest.mark.parametrize("exponent_dtype", ["int8", "int16", "int32", "uint8", "uint16"])
+@pytest.mark.parametrize("base_dtype", ["float16", "float32"])
+def test_math_pow_integer_exponent_returns_base_type(base_dtype, exponent_dtype):
+    def power(x, n):
+        return math.pow(x, n)
+
+    base_type = getattr(types, base_dtype)
+    _, return_type = cuda.compile_ptx(
+        power, (base_type, getattr(types, exponent_dtype)), device=True
+    )
+    assert return_type == base_type
+
+    src = np.array([-1.5], dtype=base_dtype)
+    exponents = np.array([3], dtype=exponent_dtype)
+    out = cuda.device_array(src.size, dtype=base_dtype)
+    _pow_kernel[1, 32](cuda.to_device(src), cuda.to_device(exponents), out)
+    np.testing.assert_array_equal(out.copy_to_host(), np.power(src, exponents))
 
 
 def test_math_ceil():

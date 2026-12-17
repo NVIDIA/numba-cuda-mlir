@@ -2304,11 +2304,12 @@ def test_compile_impl_discards_callbacks_after_generation_retry(monkeypatch):
         descriptor_mod.NumbaPerformanceWarning,
         match="Persistent disk cache is disabled for launch-config-specialized compiles",
     ):
-        assert dispatcher._compile_impl([1]) == (b"accepted", "kernel", False)
+        result = dispatcher._compile_impl([1])
+        assert result == (b"accepted", "kernel", False)
 
     assert len(compile_calls) == 2
-    assert stale_setup_callback not in dispatcher._module_setup_callbacks
-    assert accepted_setup_callback in dispatcher._module_setup_callbacks
+    assert stale_setup_callback not in result.setup_callbacks
+    assert accepted_setup_callback in result.setup_callbacks
 
 
 def test_compile_impl_discards_callbacks_from_duplicate_launch_compile(monkeypatch):
@@ -2347,8 +2348,9 @@ def test_compile_impl_discards_callbacks_from_duplicate_launch_compile(monkeypat
     descriptor_mod._compile_arg_types.types = (types.int32,)
     descriptor_mod._compile_arg_types.launch_config = launch_config
 
-    assert dispatcher._compile_impl([1]) == (b"winner", "kernel", False)
-    assert losing_setup_callback not in dispatcher._module_setup_callbacks
+    result = dispatcher._compile_impl([1])
+    assert result == (b"winner", "kernel", False)
+    assert losing_setup_callback not in result.setup_callbacks
 
 
 def test_literalize_argtypes_matches_numba_scalar_literal_semantics():
@@ -2853,14 +2855,15 @@ def test_compile_impl_retries_only_after_promoted_config_generation_changes(monk
         descriptor_mod.NumbaPerformanceWarning,
         match="Persistent disk cache is disabled for launch-config-specialized compiles",
     ):
-        assert dispatcher._compile_impl([1]) == (b"accepted", "kernel", False)
+        result = dispatcher._compile_impl([1])
+        assert result == (b"accepted", "kernel", False)
 
     assert len(compile_calls) == 2
     assert "__launch_config__" not in compile_calls[0]
     assert compile_calls[1]["__launch_config__"] == launch_config
     assert dispatcher._requires_launch_config is True
-    assert stale_setup_callback not in dispatcher._module_setup_callbacks
-    assert accepted_setup_callback in dispatcher._module_setup_callbacks
+    assert stale_setup_callback not in result.setup_callbacks
+    assert accepted_setup_callback in result.setup_callbacks
 
 
 def test_compile_impl_reports_unavailable_launch_request(monkeypatch):

@@ -6,6 +6,7 @@
 
 #include "check.h"
 #include "cuda_loader.h"
+#include "cuda_core.h"
 #include "cuda_helper.h"
 #include "ref_ptr.h"
 
@@ -87,82 +88,31 @@ void free_aligned_storage(void* ptr) {
 
 // Forward declarations
 class CudaLibrary;
-Status check_kernel_error_code(const CudaLibrary& lib);
-
-
-// RAII wrapper around CUlibrary
-class CudaLibrary {
-public:
-    explicit CudaLibrary(CUlibrary lib, CUcontext ctx) : lib_(lib), ctx_(ctx) {}
-
-    CudaLibrary(CudaLibrary&& other) : lib_(other.lib_), ctx_(other.ctx_) {
-        other.lib_ = nullptr;
-        other.ctx_ = nullptr;
-    }
-
-    CudaLibrary(const CudaLibrary&) = delete;
-    void operator=(const CudaLibrary&) = delete;
-
-    ~CudaLibrary() {
-        if (lib_) {
-            CUresult res = g_cuLibraryUnload(lib_);
-            CHECK(res == CUDA_SUCCESS);
-        }
-    }
-
-    const CUlibrary& get() const {
-        return lib_;
-    }
-
-    CUcontext context() const {
-        return ctx_;
-    }
-
-private:
-    CUlibrary lib_;
-    CUcontext ctx_;
+// A kernel loaded by cuda.core, as this extension needs to see it.
+//
+// Loading a cubin, and keeping the module alive for exactly as long as the
+// kernel is reachable, is cuda.core's: `obj` is a cuda.core.Kernel, which holds
+// its ObjectCode, which unloads the library when the last reference goes. The
+// raw handles are cached off it so the launch path does not re-enter Python.
+struct LoadedKernel {
+    PyPtr obj;        // cuda.core.Kernel
+    CUkernel kernel;
+    CUlibrary lib;    // for the debug error-code global
+    CUcontext ctx;    // the context it was loaded into, and must launch in
 };
 
-Result<CudaLibrary> load_cuda_library(const void* cubin) {
-    if (!ensure_cuda_available())
-        return ErrorRaised;
-    // Get current context to associate with library.
-    // We require that CUDA is already initialized and a context exists.
-    // This is typically done by numba's driver or by the user.
-    CUcontext ctx;
-    CUresult res = g_cuCtxGetCurrent(&ctx);
-    if (res != CUDA_SUCCESS || ctx == nullptr) {
-        return raise(PyExc_RuntimeError,
-            "No CUDA context available. Ensure CUDA is initialized before launching kernels. "
-            "This typically happens automatically when using numba_cuda_mlir operations.");
-    }
+Status check_kernel_error_code(const LoadedKernel& loaded);
 
-    CUlibrary lib;
-    res = g_cuLibraryLoadData(&lib, cubin, nullptr, nullptr, 0,
-                              nullptr, nullptr, 0);
-    if (res == CUDA_SUCCESS)
-        return CudaLibrary(lib, ctx);
-
-    return raise(PyExc_RuntimeError, "Failed to load CUDA library from binary data: %s",
-                 get_cuda_error(res));
-}
-
-struct CudaKernel {
-    CudaLibrary lib;
-    CUkernel kernel;
-};
-
-Result<CudaKernel> load_cuda_kernel(const void* cubin, const char* func_name) {
-    Result<CudaLibrary> lib = load_cuda_library(cubin);
-    if (!lib.is_ok()) return ErrorRaised;
-
-    CUkernel kernel;
-    CUresult res = g_cuLibraryGetKernel(&kernel, lib->get(), func_name);
-    if (res == CUDA_SUCCESS)
-        return CudaKernel{std::move(*lib), kernel};
-
-    return raise(PyExc_RuntimeError, "Failed to get kernel '%s' from library: %s",
-                 func_name, get_cuda_error(res));
+// Pulls the driver handle out of a cuda.core object's `handle` property, which
+// is a cuda.bindings handle and converts to its address with int().
+Result<uintptr_t> handle_address(PyObject* obj) {
+    PyPtr handle = getattr(obj, "handle");
+    if (!handle) return ErrorRaised;
+    PyPtr as_int = steal(PyNumber_Long(handle.get()));
+    if (!as_int) return ErrorRaised;
+    uintptr_t address = static_cast<uintptr_t>(PyLong_AsUnsignedLongLong(as_int.get()));
+    if (PyErr_Occurred()) return ErrorRaised;
+    return address;
 }
 
 Status raise_kernel_error(int32_t code) {
@@ -176,10 +126,10 @@ Status raise_kernel_error(int32_t code) {
     }
 }
 
-Status check_kernel_error_code(const CudaLibrary& lib) {
+Status check_kernel_error_code(const LoadedKernel& loaded) {
     // Get error global from module
     CUmodule mod;
-    CUresult err_res = g_cuLibraryGetModule(&mod, lib.get());
+    CUresult err_res = g_cuLibraryGetModule(&mod, loaded.lib);
     if (err_res != CUDA_SUCCESS)
         return OK;
 
@@ -195,7 +145,7 @@ Status check_kernel_error_code(const CudaLibrary& lib) {
     if (err_res != CUDA_SUCCESS)
         return OK;
 
-    CUcontext lib_ctx = lib.context();
+    CUcontext lib_ctx = loaded.ctx;
     bool need_ctx_switch = (current_ctx != lib_ctx);
     CUcontext old_ctx = nullptr;
 
@@ -326,7 +276,7 @@ struct HashVector {
 };
 
 struct CudaKernelHandle {
-    CudaKernel cukernel;
+    LoadedKernel cukernel;
     PyPtr post_load_callback;
     bool cooperative = false;
     bool has_runtime_sized_shared_memory = false;
@@ -1680,39 +1630,49 @@ Result<CudaKernelHandle> compile(PyObject* compile_func,
         return raise(PyExc_TypeError, "Expected compile() to return a tuple, got %s",
                      Py_TYPE(compile_result.get())->tp_name);
 
+    // (kernel, library_handle, cooperative, post_load_callback). The kernel is
+    // a cuda.core.Kernel: the cubin is loaded on the Python side of this call,
+    // so the module's lifetime is the kernel object's.
     Py_ssize_t tuple_size = PyTuple_GET_SIZE(compile_result.get());
-    if (tuple_size < 3 || tuple_size > 6)
-        return raise(PyExc_TypeError, "Expected compile() to return a 3-, 4-, 5-, or 6-tuple, got length %zd",
+    if (tuple_size < 4 || tuple_size > 6)
+        return raise(PyExc_TypeError, "Expected compile() to return a 4-, 5-, or 6-tuple, got length %zd",
                      tuple_size);
 
-    PyObject* py_cubin = PyTuple_GET_ITEM(compile_result.get(), 0);
-    PyObject* py_cufunc_name = PyTuple_GET_ITEM(compile_result.get(), 1);
+    PyObject* py_kernel = PyTuple_GET_ITEM(compile_result.get(), 0);
+    PyObject* py_library = PyTuple_GET_ITEM(compile_result.get(), 1);
     PyObject* py_cooperative = PyTuple_GET_ITEM(compile_result.get(), 2);
+    PyObject* post_load_cb = PyTuple_GET_ITEM(compile_result.get(), 3);
 
-    if (!PyBytes_Check(py_cubin) || !PyUnicode_Check(py_cufunc_name))
-        return raise(PyExc_TypeError,
-                     "Expected compile() to return (bytes, str, ...) for (cubin, func_name, ...),"
-                     " got %s, %s",
-                     Py_TYPE(py_cubin)->tp_name,
-                     Py_TYPE(py_cufunc_name)->tp_name);
+    // Everything the launch path reaches for in cuda.core is resolved here,
+    // once, while a failure can still be reported against the compile rather
+    // than against a launch.
+    if (!cuda_core_ensure_available()) return ErrorRaised;
 
-    const void* cubin = PyBytes_AsString(py_cubin);
-    if (!cubin) return ErrorRaised;
+    Result<uintptr_t> kernel_handle = handle_address(py_kernel);
+    if (!kernel_handle.is_ok()) return ErrorRaised;
 
-    const char* cufunc_name = PyUnicode_AsUTF8(py_cufunc_name);
-    if (!cufunc_name) return ErrorRaised;
+    uintptr_t library_handle = static_cast<uintptr_t>(PyLong_AsUnsignedLongLong(py_library));
+    if (PyErr_Occurred()) return ErrorRaised;
 
-    bool cooperative = (py_cooperative == Py_True);
-
-    Result<CudaKernel> cukernel = load_cuda_kernel(cubin, cufunc_name);
-    if (!cukernel.is_ok()) return ErrorRaised;
-
-    CudaKernelHandle handle{std::move(*cukernel), {}, cooperative};
-    if (tuple_size >= 4) {
-        PyObject* post_load_cb = PyTuple_GET_ITEM(compile_result.get(), 3);
-        if (post_load_cb != Py_None && PyCallable_Check(post_load_cb))
-            handle.post_load_callback = newref(post_load_cb);
+    // A module is bound to the context it was loaded into, which is whichever
+    // was current when get_kernel ran, on the Python side of this call.
+    CUcontext ctx = nullptr;
+    if (g_cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || !ctx) {
+        return raise(PyExc_RuntimeError,
+            "No CUDA context available. Ensure CUDA is initialized before launching kernels. "
+            "This typically happens automatically when using numba_cuda_mlir operations.");
     }
+
+    LoadedKernel loaded{
+        newref(py_kernel),
+        reinterpret_cast<CUkernel>(*kernel_handle),
+        reinterpret_cast<CUlibrary>(library_handle),
+        ctx,
+    };
+
+    CudaKernelHandle handle{std::move(loaded), {}, (py_cooperative == Py_True)};
+    if (post_load_cb != Py_None && PyCallable_Check(post_load_cb))
+        handle.post_load_callback = newref(post_load_cb);
     if (tuple_size >= 5) {
         PyObject* abi = PyTuple_GET_ITEM(compile_result.get(), 4);
         if (!PyTuple_Check(abi)) return raise(PyExc_TypeError, "Expected array ABI tuple");
@@ -1724,7 +1684,7 @@ Result<CudaKernelHandle> compile(PyObject* compile_func,
             handle.array_abi.emplace_back(unit, alignment);
         }
     }
-    if (tuple_size == 6)
+    if (tuple_size >= 6)
         handle.has_runtime_sized_shared_memory = PyTuple_GET_ITEM(compile_result.get(), 5) == Py_True;
     return handle;
 }
@@ -1958,8 +1918,32 @@ bool try_clarify_launch_out_of_resources_error(CUkernel kernel, const Grid& bloc
     return true;
 }
 
+// A configured kernel reuses one cuda.core LaunchConfig for its geometry.
+// Rebuilding it per launch would cost more than the launch call it describes.
+// cooperative is a property of the compiled kernel rather than of the
+// geometry, so both variants are built on demand and kept.
+struct CoreConfigCache {
+    PyPtr plain;
+    PyPtr cooperative;
+
+    Result<PyObject*> config_for(const Grid& grid, const Grid& block,
+                                 const std::optional<Grid>& cluster,
+                                 int sharedmem, bool coop) {
+        PyPtr& slot = coop ? cooperative : plain;
+        if (!slot) {
+            Result<PyPtr> built = cuda_core_make_launch_config(
+                    grid.dims, block.dims,
+                    cluster.has_value() ? cluster->dims : nullptr, sharedmem, coop);
+            if (!built.is_ok()) return ErrorRaised;
+            slot = std::move(*built);
+        }
+        return slot.get();
+    }
+};
+
 Status launch(KernelDispatcher& dispatcher, Grid grid, Grid block, std::optional<Grid> cluster,
               std::optional<CUstream> stream, int sharedmem, uint64_t dispatch_token,
+              CoreConfigCache& config_cache,
               PyObject* const* pyargs, Py_ssize_t num_pyargs) {
     LaunchHelperPtr helper = launch_helper_get();
     get_pyarg_types(pyargs, num_pyargs, helper->pyarg_types);
@@ -2060,7 +2044,7 @@ Status launch(KernelDispatcher& dispatcher, Grid grid, Grid block, std::optional
             kernel_iter = it;
             if (inserted && post_load_cb) {
                 PyPtr py_handle = steal(PyLong_FromVoidPtr(
-                        static_cast<void*>(kernel_iter->second.cukernel.lib.get())));
+                        static_cast<void*>(kernel_iter->second.cukernel.lib)));
                 if (!py_handle) return ErrorRaised;
                 PyPtr cb_result = steal(
                         PyObject_CallOneArg(post_load_cb.get(), py_handle.get()));
@@ -2068,7 +2052,7 @@ Status launch(KernelDispatcher& dispatcher, Grid grid, Grid block, std::optional
             }
         }
 
-        if (!maybe_switch_context(kernel_iter->second.cukernel.lib.context(), ctx_guard))
+        if (!maybe_switch_context(kernel_iter->second.cukernel.ctx, ctx_guard))
             return ErrorRaised;
     } else {
         // Standard path: full extraction with per-type switch
@@ -2101,7 +2085,7 @@ Status launch(KernelDispatcher& dispatcher, Grid grid, Grid block, std::optional
             kernel_iter = it;
             if (inserted && post_load_cb) {
                 PyPtr py_handle = steal(PyLong_FromVoidPtr(
-                        static_cast<void*>(kernel_iter->second.cukernel.lib.get())));
+                        static_cast<void*>(kernel_iter->second.cukernel.lib)));
                 if (!py_handle) return ErrorRaised;
                 PyPtr cb_result = steal(
                         PyObject_CallOneArg(post_load_cb.get(), py_handle.get()));
@@ -2110,7 +2094,7 @@ Status launch(KernelDispatcher& dispatcher, Grid grid, Grid block, std::optional
         }
 
         if (!helper->cuda_context
-                && !maybe_switch_context(kernel_iter->second.cukernel.lib.context(), ctx_guard))
+                && !maybe_switch_context(kernel_iter->second.cukernel.ctx, ctx_guard))
             return ErrorRaised;
 
         helper->cuarg_pointers.clear();
@@ -2263,7 +2247,30 @@ Status launch(KernelDispatcher& dispatcher, Grid grid, Grid block, std::optional
     CUfunction cu_function = reinterpret_cast<CUfunction>(kernel_iter->second.cukernel.kernel);
     bool cooperative = kernel_iter->second.cooperative;
 
-    if (cluster.has_value() || cooperative) {
+    // When the dispatcher was given a cuda.core Kernel, the launch goes
+    // through cuda.core: it owns talking to the driver, and the parameter
+    // array this function already built is exactly what params= wants. The
+    // work after the launch -- the debug error readback and the record
+    // copy-back -- is the same either way, so this falls through to it.
+    if (kernel_iter->second.cukernel.obj) {
+        Result<PyObject*> py_stream = cuda_core_stream_for(
+                stream.has_value() ? std::optional<uintptr_t>(
+                                             reinterpret_cast<uintptr_t>(*stream))
+                                   : std::nullopt);
+        if (!py_stream.is_ok()) return ErrorRaised;
+
+        Result<PyObject*> py_config = config_cache.config_for(
+                grid, block, cluster, sharedmem, cooperative);
+        if (!py_config.is_ok()) return ErrorRaised;
+
+        // cuda.core raises on failure, so a return here already carries a
+        // Python exception and the driver status below has nothing to add.
+        if (!cuda_core_launch(*py_stream, *py_config,
+                              kernel_iter->second.cukernel.obj.get(),
+                              helper->cuarg_pointers.data()))
+            return ErrorRaised;
+        res = CUDA_SUCCESS;
+    } else if (cluster.has_value() || cooperative) {
         // Use cuLaunchKernelEx for cluster and/or cooperative launch
         CUlaunchAttribute launch_attrs[3];
         int num_attrs = 0;
@@ -2334,7 +2341,7 @@ Status launch(KernelDispatcher& dispatcher, Grid grid, Grid block, std::optional
     // synchronizes the context, so track whether that already happened.
     bool context_synchronized = false;
     if (dispatcher.debug) {
-        if (!check_kernel_error_code(kernel_iter->second.cukernel.lib))
+        if (!check_kernel_error_code(kernel_iter->second.cukernel))
             return ErrorRaised;
         context_synchronized = true;
     }
@@ -2457,6 +2464,7 @@ struct LaunchConfiguration {
     std::optional<Grid> cluster;
     std::optional<CUstream> stream;
     int sharedmem;
+    CoreConfigCache core_config;
 };
 
 PyObject* LaunchConfiguration_vectorcall(PyObject* self, PyObject *const *args,
@@ -2480,7 +2488,7 @@ PyObject* LaunchConfiguration_vectorcall(PyObject* self, PyObject *const *args,
 
     KernelDispatcher& dispatcher = py_unwrap<KernelDispatcher>(config.dispatcher.get());
     if (!launch(dispatcher, config.grid, config.block, config.cluster, config.stream,
-                config.sharedmem, dispatch_token, args, num_args))
+                config.sharedmem, dispatch_token, config.core_config, args, num_args))
         return nullptr;
 
     return Py_NewRef(Py_None);
@@ -2507,7 +2515,7 @@ PyObject* LaunchConfiguration_call(PyObject* self, PyObject* args, PyObject* kwa
     Py_ssize_t num_pyargs = PyTuple_GET_SIZE(args);
 
     if (!launch(dispatcher, config.grid, config.block, config.cluster, config.stream,
-                config.sharedmem, dispatch_token, pyargs, num_pyargs))
+                config.sharedmem, dispatch_token, config.core_config, pyargs, num_pyargs))
         return nullptr;
 
     return Py_NewRef(Py_None);

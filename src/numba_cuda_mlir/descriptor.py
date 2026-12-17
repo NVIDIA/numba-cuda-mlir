@@ -3722,7 +3722,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         kws = {}
         typer = inlinee_typer.get()
         try:
-            signature = None if typer is None else typer(self, tuple(args))
+            signature = None if typer is None else typer.signature(self, tuple(args))
         except errors.ForceLiteralArg as e:
 
             def folded(args, kws):

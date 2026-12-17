@@ -347,11 +347,9 @@ class InlineInlinables(FunctionPass):
             state.pipeline,
             state.flags,
             validator=inline_closurecall.callee_ir_validator,
-            targetoptions=state.metadata.get("targetoptions"),
-            inlinee_transform=state.metadata.get("inlinee_transform"),
+            targetoptions=state.metadata["targetoptions"],
+            inlinee_transform=state.metadata["inlinee_transform"],
         )
-        # We type the caller at most once in this run, in _call_argtypes.
-        state.typemap = None
 
         modified = False
         # use a work list, look for call sites via `ir.Expr.op == call` and
@@ -396,11 +394,7 @@ class InlineInlinables(FunctionPass):
         return True
 
     def _callee(self, func_ir, expr):
-        """Return the object that a call expression calls.
-
-        We return False when the call has no definition we can follow, or when
-        it calls a closure, which another pass inlines.
-        """
+        """Return a call expression's callee, or False if it has no definition or is a closure."""
         # try and get a definition for the call, this isn't always possible as
         # it might be a eval(str)/part generated awaiting update etc. (parfors)
         try:
@@ -428,10 +422,20 @@ class InlineInlinables(FunctionPass):
             raise GuardException
 
     def _do_work(self, state, work_list, block, i, expr, inline_worker):
+        val = self._inlinee(state.func_ir, expr)
+        if val is None:
+            return False
+        new_blocks = self._inline(state, block, i, expr, val, inline_worker)
+        for blk in new_blocks:
+            work_list.append(blk)
+        return True
+
+    def _inlinee(self, func_ir, expr):
+        """Return the dispatcher that this pass inlines at a call, or None."""
         from numba_cuda_mlir.numba_cuda.compiler import run_frontend
         from numba_cuda_mlir.numba_cuda.core.options import InlineOptions
 
-        val = self._callee(state.func_ir, expr)
+        val = self._callee(func_ir, expr)
 
         # if something was found...
         if val:
@@ -454,33 +458,22 @@ class InlineInlinables(FunctionPass):
                             # yes, it has a cost model, use it to determine
                             # whether to do the inline
                             py_func_ir = run_frontend(pyfunc)
-                            do_inline = inline_type(expr, state.func_ir, py_func_ir)
-                        # if do_inline is True then inline!
+                            do_inline = inline_type(expr, func_ir, py_func_ir)
                         if do_inline:
-                            new_blocks = self._inline(state, block, i, expr, val, inline_worker)
-                            if work_list is not None:
-                                for blk in new_blocks:
-                                    work_list.append(blk)
-                            return True
-        return False
+                            return val
+        return None
 
     def _inline(self, state, block, i, expr, dispatcher, inline_worker):
-        """Inline a call, transforming the callee for the call's argument types when it needs them.
-
-        We first inline the callee without argument types. The transform returns
-        None if a consteval in the callee names one of its parameters, and the
-        callee's untyped run raises InlineeNeedsArgTypes if a callee nested in it
-        does. Both happen before we change the caller's IR, so we can then type
-        the call and inline the callee for those types.
-        """
+        """Inline a call, and type the call first if the callee needs its argument types."""
         function = inline_worker.transform_inlinee(dispatcher.py_func)
+        # None, or InlineeNeedsArgTypes from a nested callee, means the callee needs argument types.
         if function is not None:
             try:
                 return inline_worker.inline_function(state.func_ir, block, i, function)[3]
             except inline_closurecall.InlineeNeedsArgTypes:
                 pass
         if any(isinstance(argtype, types.PyObject) for argtype in state.args):
-            # This is the untyped run of an enclosing inlinee, so its caller types the call.
+            # Pyobject arguments mark an enclosing inlinee's untyped run, so the caller types it.
             raise inline_closurecall.InlineeNeedsArgTypes(dispatcher.py_func.__name__)
         argtypes = self._call_argtypes(state, expr, dispatcher, inline_worker)
         function = inline_worker.transform_inlinee(dispatcher.py_func, argtypes)
@@ -490,16 +483,17 @@ class InlineInlinables(FunctionPass):
         return new_blocks
 
     def _call_argtypes(self, state, expr, dispatcher, inline_worker):
-        """Fold the call's argument types, as a call would, from a partial typing of the caller.
-
-        We type the caller once per run of this pass and reuse the types for
-        every later call. That is safe because inlining renames only the callee's
-        variables, and the call arguments are the caller's own variables.
-        """
+        """Return the callee's argument types at this call, from a partial typing of the caller."""
         from numba_cuda_mlir.numba_cuda.core.typed_passes import PartialTypeInference
 
+        # Type the caller once per run of this pass.
         if state.typemap is None:
-            token = inline_closurecall.inlinee_typer.set(self._inlinee_typer(state, inline_worker))
+            calls = (
+                call for block in state.func_ir.blocks.values() for call in block.find_exprs("call")
+            )
+            callees = {guard(self._inlinee, state.func_ir, call) for call in calls} - {None}
+            typer = _InlineeTyper(callees, inline_worker)
+            token = inline_closurecall.inlinee_typer.set(typer)
             try:
                 PartialTypeInference().run_pass(state)
             finally:
@@ -509,8 +503,8 @@ class InlineInlinables(FunctionPass):
         argtypes = [typemap.get(var.name, types.unknown) for var in expr.args]
         kwtypes = {name: typemap.get(var.name, types.unknown) for name, var in expr.kws}
         if types.unknown in argtypes or types.unknown in kwtypes.values():
-            for error in state.typing_errors or ():
-                raise error
+            if state.typing_errors:
+                raise state.typing_errors[0]
             raise errors.TypingError(
                 f"Cannot determine the argument types of the call to {dispatcher.py_func.__name__}",
                 loc=expr.loc,
@@ -518,45 +512,32 @@ class InlineInlinables(FunctionPass):
         try:
             _, folded = dispatcher._compiler.fold_argument_types(argtypes, kwtypes)
         except errors.ArgumentBindingError as e:
-            # The dispatcher cannot see the call, so raise the error again at its location.
+            # fold_argument_types has no location, so raise its error at the call.
             raise errors.ArgumentBindingError(e.msg, loc=expr.loc)
         return tuple(folded)
 
-    def _inlinee_typer(self, state, inline_worker):
-        """Return a function that types a call to one of the caller's callees from its transformed IR.
 
-        The function returns None for any other dispatcher, so that an overload
-        template still compiles its implementation. It also returns None for a
-        callee it is already typing, so that a recursive callee is compiled.
+class _InlineeTyper:
+    """Type calls to the callees that InlineInlinables inlines, from their transformed IR."""
+
+    def __init__(self, callees, inline_worker):
+        self.callees = callees
+        self.inline_worker = inline_worker
+        self.signatures = {}
+
+    def signature(self, dispatcher, argtypes):
+        """Return the call's signature typed from the callee's IR, or None for a callee this pass
+        doesn't inline.
         """
         from numba_cuda_mlir.numba_cuda.typing.templates import Signature
 
-        calls = (
-            call for block in state.func_ir.blocks.values() for call in block.find_exprs("call")
-        )
-        callees = {
-            callee
-            for callee in (guard(self._callee, state.func_ir, call) for call in calls)
-            if hasattr(callee, "py_func")
-        }
-        typing = set()
-        signatures = {}
-
-        def type_inlinee(dispatcher, argtypes):
-            if dispatcher not in callees or dispatcher in typing:
-                return None
-            if (dispatcher, argtypes) in signatures:
-                return signatures[dispatcher, argtypes]
-            typing.add(dispatcher)
-            try:
-                function = inline_worker.transform_inlinee(dispatcher.py_func, argtypes)
-                _, results = inline_worker.type_callee(function, argtypes)
-            finally:
-                typing.discard(dispatcher)
-            signatures[dispatcher, argtypes] = Signature(results.return_type, argtypes, None)
-            return signatures[dispatcher, argtypes]
-
-        return type_inlinee
+        if dispatcher not in self.callees:
+            return None
+        if (dispatcher, argtypes) not in self.signatures:
+            function = self.inline_worker.transform_inlinee(dispatcher.py_func, argtypes)
+            _, results = self.inline_worker.type_callee(function, argtypes)
+            self.signatures[dispatcher, argtypes] = Signature(results.return_type, argtypes, None)
+        return self.signatures[dispatcher, argtypes]
 
 
 @register_pass(mutates_CFG=False, analysis_only=False)

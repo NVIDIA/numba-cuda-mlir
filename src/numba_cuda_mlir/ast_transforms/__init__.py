@@ -141,8 +141,8 @@ def transform_inline_callee(
 ) -> Callable | None:
     """Apply AST transforms to an inlinee under the caller's options and its call's argument types.
 
-    Without ``argtypes`` we return None if a consteval in the inlinee names one
-    of its parameters, because the transform then needs the argument types.
+    Return None if a consteval in the inlinee reads one of its parameters and no ``argtypes`` are
+    given, because the transform then needs the argument types.
     """
     if not targetoptions.get("experimental_ast_transforms", False):
         return pyfunc

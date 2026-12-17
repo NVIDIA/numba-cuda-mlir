@@ -388,17 +388,23 @@ def compile_mlir(pyfunc, return_type, args, targetoptions: Dict[str, Any]):
 
     flags.lto = is_lto
 
-    with target_override("numba_cuda_mlir"), mlir_ctx.get_context(), mlir_ir.Location.unknown():
-        cres = compiler.compile_extra(
-            typingctx=typingctx,
-            targetctx=targetctx,
-            func=pyfunc,
-            args=args,
-            return_type=return_type,
-            flags=flags,
-            locals={},
-            pipeline_class=get_compiler_class(targetoptions, launch_config_tracker),
-        )
+    options_token = mlir_ctx.set_compilation_options(targetoptions)
+    inlined_token = mlir_ctx._inlined_overloads.set({})
+    try:
+        with target_override("numba_cuda_mlir"), mlir_ctx.get_context(), mlir_ir.Location.unknown():
+            cres = compiler.compile_extra(
+                typingctx=typingctx,
+                targetctx=targetctx,
+                func=pyfunc,
+                args=args,
+                return_type=return_type,
+                flags=flags,
+                locals={},
+                pipeline_class=get_compiler_class(targetoptions, launch_config_tracker),
+            )
+    finally:
+        mlir_ctx._inlined_overloads.reset(inlined_token)
+        mlir_ctx._compilation_options.reset(options_token)
 
     cres.metadata.pop(_LAUNCH_CONFIG_TRACKER_METADATA_KEY, None)
     cres.metadata["targetoptions"] = targetoptions

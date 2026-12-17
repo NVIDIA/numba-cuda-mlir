@@ -452,6 +452,16 @@ class NoPythonBackend(LoweringPass):
         return True
 
 
+def _inline_info_of(template, args):
+    """Return the typed IR of the overload at ``args`` that this compile built for inlining."""
+    from numba_cuda_mlir.lowering_utilities.context import _inlined_overloads
+
+    inlined = _inlined_overloads.get()
+    if inlined is None:
+        return template._inline_overloads[args]["iinfo"]
+    return inlined[template._overload_func, args]
+
+
 @register_pass(mutates_CFG=True, analysis_only=False)
 class InlineOverloads(FunctionPass):
     """
@@ -699,7 +709,7 @@ class InlineOverloads(FunctionPass):
             caller_inline_info = _inline_info(state.func_ir, state.typemap, state.calltypes, sig)
 
             # must be a cost-model function, run the function
-            iinfo = template._inline_overloads[arg_typs]["iinfo"]
+            iinfo = _inline_info_of(template, arg_typs)
             if inline_type.has_cost_model:
                 do_inline = inline_type.value(expr, caller_inline_info, iinfo)
             else:
@@ -710,7 +720,7 @@ class InlineOverloads(FunctionPass):
                 if not self._add_method_self_arg(state, expr):
                     return False
             arg_typs = template._inline_overloads[arg_typs]["folded_args"]
-            iinfo = template._inline_overloads[arg_typs]["iinfo"]
+            iinfo = _inline_info_of(template, arg_typs)
             freevars = iinfo.func_ir.func_id.func.__code__.co_freevars
             _, _, _, new_blocks = inline_worker.inline_ir(
                 state.func_ir,

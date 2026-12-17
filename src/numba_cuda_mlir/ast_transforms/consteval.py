@@ -514,11 +514,7 @@ class ConstevalTransformer(ast.NodeTransformer):
 
 
 def reads_parameters(func: Callable) -> bool:
-    """Return whether a consteval in ``func`` names one of its parameters.
-
-    We look inside ``consteval(...)`` arguments and ``with consteval():``
-    bodies, because the consteval pass reads parameter types nowhere else.
-    """
+    """Return whether a consteval in ``func`` reads one of its parameters."""
     tree = get_function_ast(func)
     if tree is None:
         return False

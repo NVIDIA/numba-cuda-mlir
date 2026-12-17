@@ -893,6 +893,277 @@ def test_nditer_mixed_storage_operands(byte_first):
     np.testing.assert_array_equal(device_typed.copy_to_host(), expected_typed)
 
 
+def test_np_transpose_returns_view_aliases_source():
+    @cuda.jit
+    def kernel(a, out):
+        t = np.transpose(a)
+        t[0, 1] = 99.0
+        out[0] = a[1, 0]
+        a[0, 2] = 77.0
+        out[1] = t[2, 0]
+
+    host = np.arange(6, dtype=np.float64).reshape(2, 3)
+    dev = cuda.to_device(host)
+    out = cuda.device_array(2, dtype=np.float64)
+    kernel[1, 1](dev, out)
+    expected = host.copy()
+    expected[1, 0] = 99.0
+    expected[0, 2] = 77.0
+    np.testing.assert_array_equal(out.copy_to_host(), np.array([99.0, 77.0]))
+    np.testing.assert_array_equal(dev.copy_to_host(), expected)
+
+
+@pytest.mark.parametrize(
+    "form",
+    ["np_default", "np_empty_axes", "attr_T", "method_default", "method_none", "method_empty_axes"],
+)
+def test_np_transpose_0d_view(form):
+    @cuda.jit
+    def kernel(a, out):
+        if form == "np_default":
+            t = np.transpose(a)
+        elif form == "np_empty_axes":
+            t = np.transpose(a, ())
+        elif form == "attr_T":
+            t = a.T
+        elif form == "method_default":
+            t = a.transpose()
+        elif form == "method_none":
+            t = a.transpose(None)
+        else:
+            t = a.transpose(())
+        out[0] = t[()]
+        t[()] = 99.0
+        out[1] = a[()]
+        a[()] = 42.0
+        out[2] = t[()]
+        out[3] = t.ndim
+
+    dev = cuda.to_device(np.array(3.5, dtype=np.float64))
+    out = cuda.device_array(4, dtype=np.float64)
+    kernel[1, 1](dev, out)
+    np.testing.assert_array_equal(out.copy_to_host(), np.array([3.5, 99.0, 42.0, 0.0]))
+    assert dev.copy_to_host().item() == 42.0
+
+
+@pytest.mark.parametrize("sliced", [False, True], ids=["contiguous", "sliced"])
+@pytest.mark.parametrize("axes", [None, (0,)], ids=["default", "axes_0"])
+def test_np_transpose_1d_view_and_strides(sliced, axes):
+    @cuda.jit
+    def kernel(a, out_vals, out_shape, out_strides):
+        src = a[::2] if sliced else a
+        t = np.transpose(src) if axes is None else np.transpose(src, axes)
+        out_shape[0] = t.shape[0]
+        out_strides[0] = t.strides[0]
+        t[1] = 99.0
+        out_vals[0] = src[1]
+        src[0] = 77.0
+        out_vals[1] = t[0]
+
+    host = np.arange(6, dtype=np.float64)
+    dev = cuda.to_device(host)
+    out_vals = cuda.device_array(2, dtype=np.float64)
+    out_shape = cuda.device_array(1, dtype=np.int64)
+    out_strides = cuda.device_array(1, dtype=np.int64)
+    kernel[1, 1](dev, out_vals, out_shape, out_strides)
+
+    expected = host.copy()
+    expected_src = expected[::2] if sliced else expected
+    expected_t = np.transpose(expected_src, axes)
+    expected_t[1] = 99.0
+    expected_src[0] = 77.0
+
+    assert tuple(out_shape.copy_to_host()) == expected_t.shape
+    assert tuple(out_strides.copy_to_host()) == expected_t.strides
+    np.testing.assert_array_equal(out_vals.copy_to_host(), np.array([99.0, 77.0]))
+    np.testing.assert_array_equal(dev.copy_to_host(), expected)
+
+
+@pytest.mark.parametrize("layout", ["C", "F", "sliced", "sliced_offset"])
+@pytest.mark.parametrize("axes", [None, (1, 0), (0, 1)], ids=["default", "swap", "identity"])
+def test_np_transpose_2d_view_and_strides(layout, axes):
+    is_identity = axes == (0, 1)
+
+    @cuda.jit
+    def kernel(src, out, out_shape, out_strides, probe):
+        t = np.transpose(src) if axes is None else np.transpose(src, axes)
+        out_shape[0] = t.shape[0]
+        out_shape[1] = t.shape[1]
+        out_strides[0] = t.strides[0]
+        out_strides[1] = t.strides[1]
+        for i in range(t.shape[0]):
+            for j in range(t.shape[1]):
+                out[i, j] = t[i, j]
+        t[0, 1] = 99.0
+        src[1, 1] = 77.0
+        probe[0] = src[0, 1] if is_identity else src[1, 0]
+        probe[1] = t[1, 1]
+
+    base = np.arange(12, dtype=np.float64).reshape(3, 4)
+    host = np.asfortranarray(base) if layout == "F" else base.copy()
+    expected_host = host.copy(order="K")
+    if layout == "sliced":
+        expected_src = expected_host[:, ::2]
+    elif layout == "sliced_offset":
+        expected_src = expected_host[1:, 1::2]
+    else:
+        expected_src = expected_host
+    expected_t = np.transpose(expected_src, axes)
+    expected_out = expected_t.copy()
+    expected_t[0, 1] = 99.0
+    expected_src[1, 1] = 77.0
+
+    dev = cuda.to_device(host)
+    if layout == "sliced":
+        dev_src = dev[:, ::2]
+    elif layout == "sliced_offset":
+        dev_src = dev[1:, 1::2]
+    else:
+        dev_src = dev
+    out = cuda.device_array(expected_t.shape, dtype=np.float64)
+    out_shape = cuda.device_array(2, dtype=np.int64)
+    out_strides = cuda.device_array(2, dtype=np.int64)
+    probe = cuda.device_array(2, dtype=np.float64)
+    kernel[1, 1](dev_src, out, out_shape, out_strides, probe)
+
+    assert tuple(out_shape.copy_to_host()) == expected_t.shape
+    assert tuple(out_strides.copy_to_host()) == expected_t.strides
+    np.testing.assert_array_equal(out.copy_to_host(), expected_out)
+    np.testing.assert_array_equal(probe.copy_to_host(), np.array([99.0, 77.0]))
+    np.testing.assert_array_equal(dev.copy_to_host(), expected_host)
+
+
+@pytest.mark.parametrize(
+    "axes",
+    [None, (2, 0, 1), (1, 2, 0), (-1, 0, -2)],
+    ids=["default", "2_0_1", "1_2_0", "neg_axes"],
+)
+def test_np_transpose_3d_view_and_strides(axes):
+    perm = (2, 1, 0) if axes is None else tuple(ax % 3 for ax in axes)
+    # Coordinates in `a` corresponding to `t[1, 0, 1]`
+    a_idx = [0, 0, 0]
+    for t_axis, a_axis in enumerate(perm):
+        a_idx[a_axis] = (1, 0, 1)[t_axis]
+    ai, aj, ak = a_idx
+    # Coordinates in `t` corresponding to `a[1, 2, 3]`
+    ti, tj, tk = ((1, 2, 3)[p] for p in perm)
+
+    @cuda.jit
+    def kernel(a, out, out_shape, out_strides, probe):
+        t = np.transpose(a) if axes is None else np.transpose(a, axes)
+        for d in range(3):
+            out_shape[d] = t.shape[d]
+            out_strides[d] = t.strides[d]
+        for i in range(t.shape[0]):
+            for j in range(t.shape[1]):
+                for k in range(t.shape[2]):
+                    out[i, j, k] = t[i, j, k]
+        t[1, 0, 1] = 99.0
+        a[1, 2, 3] = 77.0
+        probe[0] = a[ai, aj, ak]
+        probe[1] = t[ti, tj, tk]
+
+    host = np.arange(24, dtype=np.float64).reshape(2, 3, 4)
+    expected_host = host.copy()
+    expected_t = np.transpose(expected_host, axes)
+    expected_out = expected_t.copy()
+    expected_t[1, 0, 1] = 99.0
+    expected_host[1, 2, 3] = 77.0
+
+    dev = cuda.to_device(host)
+    out = cuda.device_array(expected_t.shape, dtype=np.float64)
+    out_shape = cuda.device_array(3, dtype=np.int64)
+    out_strides = cuda.device_array(3, dtype=np.int64)
+    probe = cuda.device_array(2, dtype=np.float64)
+    kernel[1, 1](dev, out, out_shape, out_strides, probe)
+
+    assert tuple(out_shape.copy_to_host()) == expected_t.shape
+    assert tuple(out_strides.copy_to_host()) == expected_t.strides
+    np.testing.assert_array_equal(out.copy_to_host(), expected_out)
+    np.testing.assert_array_equal(dev.copy_to_host(), expected_host)
+    np.testing.assert_array_equal(probe.copy_to_host(), np.array([99.0, 77.0]))
+
+
+def test_np_transpose_keyword_axes_and_invalid_runtime_axes():
+    @cuda.jit
+    def kernel(a, out):
+        t_swap = np.transpose(a, axes=(1, 0))
+        t_none = np.transpose(a, axes=None)
+        t_swap[0, 1] = 11.0
+        t_none[2, 0] = 22.0
+        out[0] = a[1, 0]
+        out[1] = a[0, 2]
+
+    host = np.arange(6, dtype=np.float64).reshape(2, 3)
+    dev = cuda.to_device(host)
+    out = cuda.device_array(2, dtype=np.float64)
+    kernel[1, 1](dev, out)
+    np.testing.assert_array_equal(out.copy_to_host(), np.array([11.0, 22.0]))
+
+    @cuda.jit(debug=True, opt=False)
+    def kernel_invalid_2d(source, axes):
+        view = np.transpose(source, axes)
+        for i in range(view.shape[0]):
+            for j in range(view.shape[1]):
+                view[i, j] = 99.0
+
+    for bad_axes in [(0, 0), (0, 2), (-3, 1)]:
+        src = cuda.to_device(host)
+        with pytest.raises(ValueError):
+            kernel_invalid_2d[1, 1](src, bad_axes)
+        np.testing.assert_array_equal(src.copy_to_host(), host)
+
+    @cuda.jit(debug=True, opt=False)
+    def kernel_invalid_1d(source, axis):
+        view = source.transpose(axis)
+        for i in range(view.shape[0]):
+            view[i] = 99.0
+
+    host_1d = np.arange(4, dtype=np.float64)
+    for bad_axis in [1, -2]:
+        src_1d = cuda.to_device(host_1d)
+        with pytest.raises(ValueError):
+            kernel_invalid_1d[1, 1](src_1d, bad_axis)
+        np.testing.assert_array_equal(src_1d.copy_to_host(), host_1d)
+
+
+@pytest.mark.parametrize("axes", [None, (1, 0)], ids=["default", "explicit_axes"])
+def test_np_transpose_unaligned_record_field_aliases(axes):
+    @cuda.jit
+    def kernel(records, out, out_strides, probe):
+        val = records.val
+        t = np.transpose(val) if axes is None else np.transpose(val, axes)
+        out_strides[0] = t.strides[0]
+        out_strides[1] = t.strides[1]
+        for i in range(t.shape[0]):
+            for j in range(t.shape[1]):
+                out[i, j] = t[i, j]
+        t[2, 1] = 59.5
+        val[0, 1] = 88.25
+        probe[0] = val[1, 2]
+        probe[1] = t[1, 0]
+
+    records = np.zeros((2, 3), dtype=[("tag", np.int8), ("val", np.float64)])
+    records["tag"] = np.arange(6, dtype=np.int8).reshape(2, 3) + 10
+    records["val"] = np.arange(6, dtype=np.float64).reshape(2, 3) + 0.5
+    expected = records.copy()
+    expected_t = np.transpose(expected["val"], axes)
+    expected_out = expected_t.copy()
+    expected_t[2, 1] = 59.5
+    expected["val"][0, 1] = 88.25
+
+    dev = cuda.to_device(records)
+    out = cuda.device_array(expected_t.shape, dtype=np.float64)
+    out_strides = cuda.device_array(2, dtype=np.int64)
+    probe = cuda.device_array(2, dtype=np.float64)
+    kernel[1, 1](dev, out, out_strides, probe)
+
+    assert tuple(out_strides.copy_to_host()) == expected_t.strides
+    np.testing.assert_array_equal(out.copy_to_host(), expected_out)
+    np.testing.assert_array_equal(probe.copy_to_host(), np.array([59.5, 88.25]))
+    np.testing.assert_array_equal(dev.copy_to_host(), expected)
+
+
 if __name__ == "__main__":
     test_np_ops()
     test_np_reduction_ops()

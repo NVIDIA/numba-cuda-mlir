@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+from itertools import product
 import sys
 
 if sys.version_info >= (3, 12):
@@ -1465,15 +1466,21 @@ def decnd(builder, target, args, kwargs):
 
 
 @lower(cuda.cbrt, types.Number)
+@lower(cuda.cbrt, types.Boolean)
 def cbrt(builder, target, args, kwargs):
     from numba_cuda_mlir._mlir.dialects import math
 
-    value = builder.load_var(args[0])
-    res = math.cbrt(value)
-    builder.store_var(target, res)
+    result_type = builder.get_numba_type(target.name)
+    mlir_result_type = builder.get_mlir_type(result_type)
+    arg_type = builder.get_numba_type(args[0].name)
+    value = convert(
+        builder.load_var(args[0]),
+        mlir_result_type,
+        signed=get_conversion_signedness(arg_type, result_type),
+    )
+    builder.store_var(target, math.cbrt(value))
 
 
-@lower(cuda.fma, types.Number, types.Number, types.Number)
 def fma(builder, target, args, kwargs):
     from numba_cuda_mlir._mlir.dialects import math
 
@@ -1488,6 +1495,10 @@ def fma(builder, target, args, kwargs):
         for arg in args
     ]
     builder.store_var(target, math.fma(*operands))
+
+
+for _fma_arg_types in product((types.Number, types.Boolean), repeat=3):
+    lower(cuda.fma, *_fma_arg_types)(fma)
 
 
 @lower(cuda.ffs, types.Number)

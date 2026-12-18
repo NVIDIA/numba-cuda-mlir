@@ -898,9 +898,9 @@ class _OverloadFunctionTemplate(AbstractTemplate):
         if not self._inline.is_never_inline:
             # need to run the compiler front end up to type inference to compute
             # a signature
-            from numba_cuda_mlir.numba_cuda.core import typed_passes
             from numba_cuda_mlir.numba_cuda.flags import Flags
             from numba_cuda_mlir.numba_cuda.core.inline_closurecall import InlineWorker
+            from numba_cuda_mlir.lowering_utilities import context as mlir_context
 
             fcomp = disp._compiler
             flags = Flags()
@@ -913,6 +913,7 @@ class _OverloadFunctionTemplate(AbstractTemplate):
             # spoof a compiler pipline like the one that will be in use
             tyctx = fcomp.targetdescr.typing_context
             tgctx = fcomp.targetdescr.target_context
+            targetoptions = mlir_context.get_compilation_options()
 
             compiler_inst = fcomp.pipeline_class(
                 tyctx,
@@ -923,6 +924,7 @@ class _OverloadFunctionTemplate(AbstractTemplate):
                 flags,
                 None,
             )
+            inlinee_transform = compiler_inst.state.metadata["inlinee_transform"]
             inline_worker = InlineWorker(
                 tyctx,
                 tgctx,
@@ -930,6 +932,8 @@ class _OverloadFunctionTemplate(AbstractTemplate):
                 compiler_inst,
                 flags,
                 None,
+                targetoptions=targetoptions,
+                inlinee_transform=inlinee_transform,
             )
 
             # If the inlinee contains something to trigger literal arg dispatch
@@ -942,10 +946,9 @@ class _OverloadFunctionTemplate(AbstractTemplate):
             # situations that will succeed. For context see #5887.
             resolve = disp_type.dispatcher.get_call_template
             template, pysig, folded_args, kws = resolve(new_args, kws)
-            ir = inline_worker.run_untyped_passes(disp_type.dispatcher.py_func, enable_ssa=True)
-
-            (typemap, return_type, calltypes, _) = typed_passes.type_inference_stage(
-                self.context, tgctx, ir, folded_args, None
+            function = inline_worker.transform_inlinee(disp_type.dispatcher.py_func, folded_args)
+            ir, (typemap, return_type, calltypes, _) = inline_worker.type_callee(
+                function, folded_args
             )
             ir = PreLowerStripPhis()._strip_phi_nodes(ir)
             ir._definitions = numba_cuda.core.ir_utils.build_definitions(ir.blocks)
@@ -976,6 +979,11 @@ class _OverloadFunctionTemplate(AbstractTemplate):
                 "folded_args": folded_args,
                 "iinfo": iinfo,
             }
+            # Store a copy of the kernel's info, as a device function compiled during
+            # typing can overwrite it.
+            inlined = mlir_context._inlined_overloads.get()
+            if inlined is not None:
+                inlined[self._overload_func, sig.args] = iinfo
         else:
             sig = disp_type.get_call_type(self.context, new_args, kws)
             if sig is None:  # can't resolve for this target

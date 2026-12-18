@@ -59,6 +59,9 @@ def consteval(value=None):
         with consteval():
             config = load_config()
             N = config["block_size"]
+
+    A parameter's name evaluates to the parameter's type, because its value
+    isn't known at compile time.
     """
     if value is None:
         return _ConstevalContextManager()

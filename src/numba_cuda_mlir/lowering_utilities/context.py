@@ -8,6 +8,9 @@ _context: ir.Context | None = None
 _compilation_options: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "compilation_options", default=None
 )
+_inlined_overloads: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "inlined_overloads", default=None
+)
 
 
 def get_context() -> ir.Context:

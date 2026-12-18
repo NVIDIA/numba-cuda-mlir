@@ -101,15 +101,12 @@ class NumbaCudaMlirInlineInlinables(InlineInlinables):
 
     _name = "numba_cuda_mlir_inline_inlinables"
 
-    def _do_work(self, state, work_list, block, i, expr, inline_worker):
-        try:
-            to_inline = state.func_ir.get_definition(expr.func)
-            val = getattr(to_inline, "value", None)
-            if val and hasattr(val, "py_func") and self._is_self_recursive(val.py_func):
-                return False
-        except Exception:
-            pass
-        return super()._do_work(state, work_list, block, i, expr, inline_worker)
+    def _inlinee(self, func_ir, expr):
+        """Return the inlinee, unless it's self-recursive."""
+        val = super()._inlinee(func_ir, expr)
+        if val is not None and self._is_self_recursive(val.py_func):
+            return None
+        return val
 
     @staticmethod
     def _is_self_recursive(pyfunc):

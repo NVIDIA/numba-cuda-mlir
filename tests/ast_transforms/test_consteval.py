@@ -4,6 +4,7 @@ import numba_cuda_mlir
 import platform
 from numba_cuda_mlir.cuda.experimental import consteval
 from numba_cuda_mlir.ast_transforms import ConstevalError
+from numba_cuda_mlir.errors import TypingError
 from numba_cuda_mlir import cuda
 import numpy as np
 import pytest
@@ -1190,3 +1191,15 @@ def test_consteval_block_unit_function_call():
 
     # 3*4+1 = 13
     assert "result = 13" in source
+
+
+def test_transformed_kernel_error_shows_its_source_line():
+    """Test that a typing error in a transformed kernel quotes the line that fails."""
+
+    @cuda.jit
+    def kernel(out):
+        out[0] = consteval(1)
+        out[1] = out.no_such_attribute
+
+    with pytest.raises(TypingError, match=r"out\[1\] = out\.no_such_attribute"):
+        kernel.compile("void(int64[:])")

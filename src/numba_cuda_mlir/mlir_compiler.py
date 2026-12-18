@@ -61,7 +61,7 @@ from numba_cuda_mlir._launch_config import (
     _LAUNCH_CONFIG_TRACKER_OPTION,
 )
 from numba_cuda_mlir.decorators import mlir_jit
-from numba_cuda_mlir.ast_transforms import apply_ast_transforms
+from numba_cuda_mlir.ast_transforms import apply_ast_transforms, transform_inline_callee
 from numba_cuda_mlir.errors import (
     InternalCompilerError,
     UserFacingInternalCompilerError,
@@ -314,6 +314,7 @@ def get_compiler_class(
             super().__init__(typingctx, targetctx, library, args, return_type, flags, locals)
             # Attach options early so all passes can see them via state.metadata
             self.state.metadata["targetoptions"] = targetoptions
+            self.state.metadata["inlinee_transform"] = transform_inline_callee
             if launch_config_tracker is not None:
                 self.state.metadata[_LAUNCH_CONFIG_TRACKER_METADATA_KEY] = launch_config_tracker
 
@@ -387,17 +388,23 @@ def compile_mlir(pyfunc, return_type, args, targetoptions: Dict[str, Any]):
 
     flags.lto = is_lto
 
-    with target_override("numba_cuda_mlir"), mlir_ctx.get_context(), mlir_ir.Location.unknown():
-        cres = compiler.compile_extra(
-            typingctx=typingctx,
-            targetctx=targetctx,
-            func=pyfunc,
-            args=args,
-            return_type=return_type,
-            flags=flags,
-            locals={},
-            pipeline_class=get_compiler_class(targetoptions, launch_config_tracker),
-        )
+    options_token = mlir_ctx.set_compilation_options(targetoptions)
+    inlined_token = mlir_ctx._inlined_overloads.set({})
+    try:
+        with target_override("numba_cuda_mlir"), mlir_ctx.get_context(), mlir_ir.Location.unknown():
+            cres = compiler.compile_extra(
+                typingctx=typingctx,
+                targetctx=targetctx,
+                func=pyfunc,
+                args=args,
+                return_type=return_type,
+                flags=flags,
+                locals={},
+                pipeline_class=get_compiler_class(targetoptions, launch_config_tracker),
+            )
+    finally:
+        mlir_ctx._inlined_overloads.reset(inlined_token)
+        mlir_ctx._compilation_options.reset(options_token)
 
     cres.metadata.pop(_LAUNCH_CONFIG_TRACKER_METADATA_KEY, None)
     cres.metadata["targetoptions"] = targetoptions

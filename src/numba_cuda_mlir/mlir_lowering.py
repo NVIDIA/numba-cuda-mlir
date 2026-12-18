@@ -350,29 +350,25 @@ class MLIRLower(object):
         return getattr(self.func_ir.loc, "line", 0) or 0
 
     def lower_to_mlir(self):
-        token = numba_cuda_mlir_context.set_compilation_options(self.targetoptions)
-        try:
-            with numba_cuda_mlir_context.get_context(), self.mlir_loc:
-                self._mlir_module = ir.Module.create()
-                self.setup_func_op()
-                self.lower_function_body()
-                self.lower_capi_thunks()
-                needs_nrt = self._function_needs_nrt()
-                if needs_nrt:
-                    self._emit_nrt_function_bodies()
-                self._materialize_deferred_dbg_declare_attrs()
-                assert self.metadata
-                self.metadata["mlir_module"] = self.mlir_module
-                self.metadata["_mlir_has_debug_info"] = self._di_subprogram is not None
-                if self._mlir_gpu_module is not None:
-                    self.metadata["linker"] = self._create_resolved_linker()
-                self.metadata["needs_nrt"] = needs_nrt
-                self.metadata["nrt_inline"] = needs_nrt
-                if self._setup_callbacks or self._teardown_callbacks:
-                    self.metadata["setup_callbacks"] = self._setup_callbacks
-                    self.metadata["teardown_callbacks"] = self._teardown_callbacks
-        finally:
-            numba_cuda_mlir_context._compilation_options.reset(token)
+        with numba_cuda_mlir_context.get_context(), self.mlir_loc:
+            self._mlir_module = ir.Module.create()
+            self.setup_func_op()
+            self.lower_function_body()
+            self.lower_capi_thunks()
+            needs_nrt = self._function_needs_nrt()
+            if needs_nrt:
+                self._emit_nrt_function_bodies()
+            self._materialize_deferred_dbg_declare_attrs()
+            assert self.metadata
+            self.metadata["mlir_module"] = self.mlir_module
+            self.metadata["_mlir_has_debug_info"] = self._di_subprogram is not None
+            if self._mlir_gpu_module is not None:
+                self.metadata["linker"] = self._create_resolved_linker()
+            self.metadata["needs_nrt"] = needs_nrt
+            self.metadata["nrt_inline"] = needs_nrt
+            if self._setup_callbacks or self._teardown_callbacks:
+                self.metadata["setup_callbacks"] = self._setup_callbacks
+                self.metadata["teardown_callbacks"] = self._teardown_callbacks
 
     @property
     def mlir_module(self) -> ir.Module:

@@ -8,6 +8,7 @@ from numba_cuda_mlir.lowering_utilities import (
     memref_to_tensor,
     tensor_to_memref,
     memref_to_value_tensor,
+    dynamic_tensor_copy,
     value_tensor_to_storage_memref,
     array_alloca,
     array_element_value_store,
@@ -246,8 +247,12 @@ def lower_np_binop(mlir_lower, target, target_type, args, linalg_op):
         rhs_dims, rhs_ndim = get_array_dims(mlir_lower, args[1], rhs_type)
         result_ndim = max(lhs_ndim, rhs_ndim)
 
-        lhs_tensor = memref_to_value_tensor(lhs_type, mlir_lower.load_var(args[0]))
-        rhs_tensor = memref_to_value_tensor(rhs_type, mlir_lower.load_var(args[1]))
+        lhs_tensor = dynamic_tensor_copy(
+            memref_to_value_tensor(lhs_type, mlir_lower.load_var(args[0]))
+        )
+        rhs_tensor = dynamic_tensor_copy(
+            memref_to_value_tensor(rhs_type, mlir_lower.load_var(args[1]))
+        )
 
         lhs_shape = shape.shape_of(lhs_tensor)
         rhs_shape = shape.shape_of(rhs_tensor)

@@ -11,6 +11,7 @@ from numba_cuda_mlir.lowering_utilities import (
     constant,
     numpy_implicit_type_promotion,
     memref_to_tensor,
+    dynamic_tensor_copy,
     memref_to_value_tensor,
     value_tensor_to_storage_memref,
     broadcast_shapes_for_binary_op,
@@ -319,9 +320,9 @@ def lower_broadcasted_binary(builder, target, args, kwargs):
     result_element_type = builder.get_value_type(target_type.dtype)
 
     if isinstance(lhs_type, types.Array):
-        lhs = memref_to_value_tensor(lhs_type, lhs)
+        lhs = dynamic_tensor_copy(memref_to_value_tensor(lhs_type, lhs))
     if isinstance(rhs_type, types.Array):
-        rhs = memref_to_value_tensor(rhs_type, rhs)
+        rhs = dynamic_tensor_copy(memref_to_value_tensor(rhs_type, rhs))
 
     lhs, rhs = broadcast_shapes_for_binary_op(lhs, rhs, builder)
     lhs = expensive_coerce_tensor_type(lhs, result_element_type)
@@ -406,9 +407,9 @@ def lower_broadcasted_floor_division(builder, target, args, kwargs):
     lhs = builder.load_var(lhs_arg)
     rhs = builder.load_var(rhs_arg)
     if isinstance(lhs_type, types.Array):
-        lhs = memref_to_value_tensor(lhs_type, lhs)
+        lhs = dynamic_tensor_copy(memref_to_value_tensor(lhs_type, lhs))
     if isinstance(rhs_type, types.Array):
-        rhs = memref_to_value_tensor(rhs_type, rhs)
+        rhs = dynamic_tensor_copy(memref_to_value_tensor(rhs_type, rhs))
 
     lhs, rhs = broadcast_shapes_for_binary_op(lhs, rhs, builder)
     lhs = expensive_coerce_tensor_type(lhs, compute_type)
@@ -455,9 +456,9 @@ def lower_broadcasted_div(builder, target, args, kwargs):
     lhs = builder.load_var(lhs_arg)
     rhs = builder.load_var(rhs_arg)
     if isinstance(lhs_type, types.Array):
-        lhs = memref_to_value_tensor(lhs_type, lhs)
+        lhs = dynamic_tensor_copy(memref_to_value_tensor(lhs_type, lhs))
     if isinstance(rhs_type, types.Array):
-        rhs = memref_to_value_tensor(rhs_type, rhs)
+        rhs = dynamic_tensor_copy(memref_to_value_tensor(rhs_type, rhs))
 
     lhs, rhs = broadcast_shapes_for_binary_op(lhs, rhs, builder)
     lhs = expensive_coerce_tensor_type(lhs, result_value_type)

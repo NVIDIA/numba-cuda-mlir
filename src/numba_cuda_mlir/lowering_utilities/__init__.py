@@ -790,7 +790,7 @@ def memref_to_value_tensor(array_type: types.Array, array: ir.Value) -> ir.Value
 
     result_type = T.tensor(*tensor_value.type.shape, value_element_type)
     init = tensor.empty(
-        sizes=dims_of_tensor_shape(tensor_value),
+        sizes=sizes_of_tensor_shape(tensor_value),
         element_type=value_element_type,
     )
     result = linalg.MapOp(
@@ -818,7 +818,7 @@ def value_tensor_to_storage_memref(array_type: types.Array, tensor_value: ir.Val
 
     result_type = T.tensor(*tensor_value.type.shape, storage_element_type)
     init = tensor.empty(
-        sizes=dims_of_tensor_shape(tensor_value),
+        sizes=sizes_of_tensor_shape(tensor_value),
         element_type=storage_element_type,
     )
     result = linalg.MapOp(
@@ -2184,6 +2184,30 @@ def dims_of_tensor_shape(tens: ir.Value) -> list[ir.Value]:
     return [shape.get_extent(sh, index_of(i)) for i in range(ty.rank)]
 
 
+def sizes_of_tensor_shape(tens: ir.Value) -> list[int | ir.Value]:
+    """Sizes for a tensor.empty of the same type: static dimensions as ints."""
+    ty = tens.type
+    if ty.has_static_shape:
+        return list(ty.shape)
+    dims = dims_of_tensor_shape(tens)
+    return [dims[i] if ty.is_dynamic_dim(i) else ty.get_dim_size(i) for i in range(ty.rank)]
+
+
+def dynamic_tensor_copy(tens: ir.Value) -> ir.Value:
+    """
+    Copy a tensor with static dimensions, from a local or shared array, into a new tensor
+    with dynamic dimensions, as array arguments have. Return other tensors unchanged.
+    """
+    from numba_cuda_mlir._mlir.dialects import linalg, tensor
+
+    ty = tens.type
+    if all(ty.is_dynamic_dim(i) for i in range(ty.rank)):
+        return tens
+    dynamic_type = T.tensor(*[ir.ShapedType.get_dynamic_size()] * ty.rank, ty.element_type)
+    init = tensor.empty(sizes=dims_of_tensor_shape(tens), element_type=ty.element_type)
+    return linalg.copy(tensor.cast(dynamic_type, tens), outs=[init])
+
+
 def broadcast_shapes_for_binary_op(
     a: ir.Value, b: ir.Value, builder=None
 ) -> tuple[ir.Value, ir.Value]:
@@ -2257,7 +2281,7 @@ def expensive_coerce_tensor_type(a: ir.Value, target_element_type: ir.Type) -> i
     output_type = T.tensor(*a.type.shape, target_element_type)
     src, dst = a.type.element_type, target_element_type
     op = simple_scalar_conversion_op(src, dst)
-    init = tensor.empty(sizes=dims_of_tensor_shape(a), element_type=target_element_type)
+    init = tensor.empty(sizes=sizes_of_tensor_shape(a), element_type=target_element_type)
     result = linalg.MapOp(
         result=[output_type],
         inputs=[a],

@@ -106,11 +106,12 @@ def test_floor_division_of_arrays(dtype):
     np.testing.assert_array_equal(out, expected)
 
 
-def test_floor_division_of_local_arrays():
+@pytest.mark.parametrize("dtype", [np.float64, np.int32])
+def test_floor_division_of_local_arrays(dtype):
     @cuda.jit
     def kernel(x, y, out):
-        a = cuda.local.array(8, np.float64)
-        b = cuda.local.array(8, np.float64)
+        a = cuda.local.array(8, dtype)
+        b = cuda.local.array(8, dtype)
         for i in range(8):
             a[i] = x[i]
             b[i] = y[i]
@@ -118,8 +119,8 @@ def test_floor_division_of_local_arrays():
         for i in range(8):
             out[i] = r[i]
 
-    a, b = _floor_division_operands(np.float64)
+    a, b = _floor_division_operands(dtype)
     out = np.zeros_like(a)
     kernel[1, 1](a, b, out)
-    with np.errstate(divide="ignore", invalid="ignore"):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         np.testing.assert_array_equal(out, a // b)

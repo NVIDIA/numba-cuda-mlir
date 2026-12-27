@@ -387,19 +387,34 @@ def lower_broadcasted_binary(builder, target, args, kwargs):
     builder.store_var(target, result)
 
 
+def _array_int_floordiv(signed: bool, x: ir.Value, y: ir.Value) -> ir.Value:
+    """NumPy's integer floor_divide: x // 0 is 0, and MIN // -1 wraps around to MIN."""
+    zero = constant(0, x.type)
+    one = constant(1, x.type)
+    y_zero = arith.cmpi(arith.CmpIPredicate.eq, y, zero)
+    divisor = arith.select(y_zero, one, y)
+    if signed:
+        int_min = constant(-(1 << (x.type.width - 1)), x.type)
+        overflow = arith.andi(
+            arith.cmpi(arith.CmpIPredicate.eq, x, int_min),
+            arith.cmpi(arith.CmpIPredicate.eq, y, constant(-1, x.type)),
+        )
+        quotient = arith.floordivsi(x, arith.select(overflow, one, divisor))
+    else:
+        quotient = arith.divui(x, divisor)
+    return arith.select(y_zero, zero, quotient)
+
+
 @ufunc_registry.register(operator.floordiv)
 @lower(operator.floordiv, types.Array, types.Array)
 def lower_broadcasted_floor_division(builder, target, args, kwargs):
     from numba_cuda_mlir._mlir.dialects import linalg, shape, tensor
+    from numba_cuda_mlir.lowering.math import _float_divmod
 
     trace()
 
     target_type = builder.get_numba_type(target.name)
     result_value_type = builder.get_value_type(target_type.dtype)
-    compute_type = result_value_type
-    if isinstance(result_value_type, ir.FloatType):
-        compute_type = type_conversions.integer_of_width(result_value_type.width)
-        compute_type = type_conversions.to_mlir_type(compute_type)
 
     lhs_arg, rhs_arg = args
     lhs_type = builder.get_numba_type(lhs_arg.name)
@@ -412,30 +427,24 @@ def lower_broadcasted_floor_division(builder, target, args, kwargs):
         rhs = dynamic_tensor_copy(memref_to_value_tensor(rhs_type, rhs))
 
     lhs, rhs = broadcast_shapes_for_binary_op(lhs, rhs, builder)
-    lhs = expensive_coerce_tensor_type(lhs, compute_type)
-    rhs = expensive_coerce_tensor_type(rhs, compute_type)
+    lhs = expensive_coerce_tensor_type(lhs, result_value_type)
+    rhs = expensive_coerce_tensor_type(rhs, result_value_type)
     sh = shape.shape_of(lhs)
     dims = [shape.get_extent(sh, index_of(i)) for i in range(lhs.type.rank)]
     result_type = T.tensor(*lhs.type.shape, result_value_type)
     empty = tensor.empty(sizes=dims, element_type=result_value_type)
-
-    lhs_conv, rhs_conv = (
-        simple_scalar_conversion_op(lhs.type.element_type, compute_type),
-        simple_scalar_conversion_op(rhs.type.element_type, compute_type),
-    )
-    lhs_etype, rhs_etype = lhs.type.element_type, rhs.type.element_type
 
     @linalg.map(
         result=[result_type],
         inputs=[lhs, rhs],
         init=empty,
     )
-    def casted_div(lhs: lhs_etype, rhs: rhs_etype, init: result_value_type):
-        lhs, rhs = lhs_conv(lhs), rhs_conv(rhs)
-        result = arith.divsi(lhs, rhs)
-        return convert(result, result_value_type)
+    def floor_div(lhs: result_value_type, rhs: result_value_type, init: result_value_type):
+        if isinstance(result_value_type, ir.FloatType):
+            return _float_divmod(builder, lhs, rhs)[0]
+        return _array_int_floordiv(target_type.dtype.signed, lhs, rhs)
 
-    result = value_tensor_to_storage_memref(target_type, casted_div)
+    result = value_tensor_to_storage_memref(target_type, floor_div)
     builder.store_var(target, result)
 
 

@@ -75,3 +75,51 @@ def test_operators_on_shared_and_argument_arrays(op):
     kernel[1, 1](b, out)
     a = np.arange(10, 22, 3, dtype=np.int32)
     np.testing.assert_allclose(out, np.stack([op(a, a), op(a, b)]))
+
+
+def _floor_division_operands(dtype):
+    if np.issubdtype(dtype, np.floating):
+        a = [5.5, -5.5, 5.5, -5.5, 1.0, 7.0, -0.0, 3.0]
+        b = [2.9, 2.9, -2.9, -2.9, 0.1, 0.0, 2.0, -0.0]
+    elif np.issubdtype(dtype, np.signedinteger):
+        a = [7, -7, 7, -7, 6, np.iinfo(dtype).min, 5, 0]
+        b = [2, 2, -2, -2, 3, -1, 0, 0]
+    else:
+        a = [7, 2**31 + 5, 6, 5]
+        b = [2, 3, 3, 0]
+    return np.array(a, dtype), np.array(b, dtype)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32, np.int32, np.int64, np.uint32])
+def test_floor_division_of_arrays(dtype):
+    @cuda.jit
+    def kernel(a, b, out):
+        r = a // b
+        for i in range(r.shape[0]):
+            out[i] = r[i]
+
+    a, b = _floor_division_operands(dtype)
+    out = np.zeros_like(a)
+    kernel[1, 1](a, b, out)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        expected = a // b
+    np.testing.assert_array_equal(out, expected)
+
+
+def test_floor_division_of_local_arrays():
+    @cuda.jit
+    def kernel(x, y, out):
+        a = cuda.local.array(8, np.float64)
+        b = cuda.local.array(8, np.float64)
+        for i in range(8):
+            a[i] = x[i]
+            b[i] = y[i]
+        r = a // b
+        for i in range(8):
+            out[i] = r[i]
+
+    a, b = _floor_division_operands(np.float64)
+    out = np.zeros_like(a)
+    kernel[1, 1](a, b, out)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        np.testing.assert_array_equal(out, a // b)

@@ -93,7 +93,15 @@ class TestPickle(NumbaCUDATestCase):
 
         values = np.array([2**31 - 1], dtype=np.int32)
         device_values = to_gpu(values)
-        rebuilt = pickle.loads(pickle.dumps(add))
+        payload = pickle.dumps(add)
+        del add
+        rebuilt = pickle.loads(payload)
+        resdtype, corefn = rebuilt.functions[(np.dtype(np.int32), np.dtype(np.int32))]
+        self.assertEqual(resdtype, np.dtype(np.int32))
+        self.assertTrue(corefn._requires_typed_return_boundary())
+        self.assertEqual(
+            corefn.overloads[(types.int32, types.int32)].signature.return_type, types.int32
+        )
         expected = np.array([-(2**31)], dtype=np.int32)
         np.testing.assert_equal(
             from_gpu(rebuilt(device_values, to_gpu(np.ones(1, dtype=np.int32)))), expected

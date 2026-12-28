@@ -1306,13 +1306,23 @@ def cuda_atomic_cg(oper, builder, target, mr, indices, value, signed):
     builder.store_var(target, result)
 
 
+def _atomic_indices(builder, index_arg, indices):
+    index_type = builder.get_numba_type(index_arg.name)
+    index_types = index_type.types if isinstance(index_type, types.BaseTuple) else (index_type,)
+    return [
+        index_of(idx, signed=get_conversion_signedness(ty, types.intp))
+        for idx, ty in zip(indices, index_types)
+    ]
+
+
 def _register_cuda_atomic_lowerings(intrin):
     @lower(intrin, types.Array, types.Number, types.Number)
     def _atomic_1d(builder, target, args, kwargs, intrin=intrin):
         _require_aligned_array(builder, args[0])
         signed = _array_dtype_signed(builder, args[0])
         mr, index, value = builder.load_vars(args)
-        cuda_atomic_cg(intrin, builder, target, mr, [index], value, signed)
+        indices = _atomic_indices(builder, args[1], [index])
+        cuda_atomic_cg(intrin, builder, target, mr, indices, value, signed)
 
     @lower(intrin, types.Array, types.UniTuple, types.Number)
     @lower(intrin, types.Array, types.Tuple, types.Number)
@@ -1320,7 +1330,8 @@ def _register_cuda_atomic_lowerings(intrin):
         _require_aligned_array(builder, args[0])
         signed = _array_dtype_signed(builder, args[0])
         mr, indices, value = builder.load_vars(args)
-        cuda_atomic_cg(intrin, builder, target, mr, tuple(indices), value, signed)
+        indices = _atomic_indices(builder, args[1], tuple(indices))
+        cuda_atomic_cg(intrin, builder, target, mr, indices, value, signed)
 
 
 for intrin in (
@@ -1354,7 +1365,8 @@ def cuda_atomic_exch_cg(builder, target, mr, indices, value_to_store):
 def exch1d(builder, target, args, kwargs):
     _require_aligned_array(builder, args[0])
     mr, index, value = builder.load_vars(args)
-    cuda_atomic_exch_cg(builder, target, mr, [index], value)
+    indices = _atomic_indices(builder, args[1], [index])
+    cuda_atomic_exch_cg(builder, target, mr, indices, value)
 
 
 @lower(cuda.atomic.exch, types.Array, types.UniTuple, types.Number)
@@ -1362,7 +1374,8 @@ def exch1d(builder, target, args, kwargs):
 def exchnd(builder, target, args, kwargs):
     _require_aligned_array(builder, args[0])
     mr, indices, value = builder.load_vars(args)
-    cuda_atomic_exch_cg(builder, target, mr, tuple(indices), value)
+    indices = _atomic_indices(builder, args[1], tuple(indices))
+    cuda_atomic_exch_cg(builder, target, mr, indices, value)
 
 
 def cuda_atomic_cas_cg(builder, target, mr, indices, old, value):
@@ -1399,7 +1412,8 @@ def cas1d(builder, target, args, kwargs):
     _require_aligned_array(builder, args[0])
     mr, index = builder.load_vars(args[:2])
     old, value = args[2:]
-    cuda_atomic_cas_cg(builder, target, mr, [index], old, value)
+    indices = _atomic_indices(builder, args[1], [index])
+    cuda_atomic_cas_cg(builder, target, mr, indices, old, value)
 
 
 @lower(cuda.atomic.cas, types.Array, types.UniTuple, types.Number, types.Number)
@@ -1408,7 +1422,8 @@ def casnd(builder, target, args, kwargs):
     _require_aligned_array(builder, args[0])
     mr, indices = builder.load_vars(args[:2])
     old, value = args[2:]
-    cuda_atomic_cas_cg(builder, target, mr, tuple(indices), old, value)
+    indices = _atomic_indices(builder, args[1], tuple(indices))
+    cuda_atomic_cas_cg(builder, target, mr, indices, old, value)
 
 
 @lower(cuda.atomic.compare_and_swap, types.Array, types.Number, types.Number)
@@ -1424,7 +1439,8 @@ def compare_and_swapnd(builder, target, args, kwargs):
 def inc1d(builder, target, args, kwargs):
     _require_aligned_array(builder, args[0])
     mr, index, value = builder.load_vars(args)
-    cuda_generic_atomic_cg(builder, target, mr, [index], value, cuda_atomic_inc_body_builder)
+    indices = _atomic_indices(builder, args[1], [index])
+    cuda_generic_atomic_cg(builder, target, mr, indices, value, cuda_atomic_inc_body_builder)
 
 
 @lower(cuda.atomic.inc, types.Array, types.UniTuple, types.Number)
@@ -1432,11 +1448,12 @@ def inc1d(builder, target, args, kwargs):
 def incnd(builder, target, args, kwargs):
     _require_aligned_array(builder, args[0])
     mr, indices, value = builder.load_vars(args)
+    indices = _atomic_indices(builder, args[1], tuple(indices))
     cuda_generic_atomic_cg(
         builder,
         target,
         mr,
-        tuple(indices),
+        indices,
         value,
         cuda_atomic_inc_body_builder,
     )
@@ -1446,7 +1463,8 @@ def incnd(builder, target, args, kwargs):
 def dec1d(builder, target, args, kwargs):
     _require_aligned_array(builder, args[0])
     mr, index, value = builder.load_vars(args)
-    cuda_generic_atomic_cg(builder, target, mr, [index], value, cuda_atomic_dec_body_builder)
+    indices = _atomic_indices(builder, args[1], [index])
+    cuda_generic_atomic_cg(builder, target, mr, indices, value, cuda_atomic_dec_body_builder)
 
 
 @lower(cuda.atomic.dec, types.Array, types.UniTuple, types.Number)
@@ -1454,11 +1472,12 @@ def dec1d(builder, target, args, kwargs):
 def decnd(builder, target, args, kwargs):
     _require_aligned_array(builder, args[0])
     mr, indices, value = builder.load_vars(args)
+    indices = _atomic_indices(builder, args[1], tuple(indices))
     cuda_generic_atomic_cg(
         builder,
         target,
         mr,
-        tuple(indices),
+        indices,
         value,
         cuda_atomic_dec_body_builder,
     )

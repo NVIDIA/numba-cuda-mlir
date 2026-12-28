@@ -50,23 +50,19 @@ class OpForType:
     cast_to_return_type: bool = False
 
 
-def _get_float_of_same_size_as(ty: ir.Type) -> ir.Type:
-    """
-    This could be more general. We will need more complicated casting
-    logic depending on the operation, and we should generalize this
-    and move into mlir utils.
+def _get_float_domain_of(ty: ir.Type) -> ir.Type:
+    """The floating-point type a math operand of this type computes in.
+
+    Integers go to f64 whatever their width: an integer carries no precision
+    of its own to preserve, and f64 is what CPython and NumPy compute these
+    in. Picking by width instead would compute math.sqrt(int32) in f32 and
+    return seven correct digits. Floats keep their own type.
     """
     match ty:
         case ir.IndexType():
             return T.f64()
         case ir.IntegerType():
-            match ty.width:
-                case 64:
-                    return T.f64()
-                case 1 | 8 | 16 | 32:
-                    return T.f32()
-                case _:
-                    raise ValueError(f"Unsupported integer type width: {ty.width}")
+            return T.f64()
         case ir.FloatType():
             return ty
         case _:
@@ -74,7 +70,7 @@ def _get_float_of_same_size_as(ty: ir.Type) -> ir.Type:
 
 
 def _cast_to_float_of_same_size(value: ir.Value, source_type: types.Type | None = None) -> ir.Value:
-    float_type = _get_float_of_same_size_as(value.type)
+    float_type = _get_float_domain_of(value.type)
     signed = None
     if source_type is not None:
         target_type = types.float32 if float_type == T.f32() else types.float64
@@ -489,48 +485,48 @@ def truediv_cg(builder, target, args, kwargs):
 
 @lower(operator.ne, types.Number, types.Number)
 @lower(operator.ne, types.Boolean, types.Boolean)
-@lower(operator.ne, types.Boolean, types.Integer)
-@lower(operator.ne, types.Integer, types.Boolean)
+@lower(operator.ne, types.Boolean, types.Number)
+@lower(operator.ne, types.Number, types.Boolean)
 def ne_cg(builder, target, args, kwargs):
     return _bin_op_cg(operator.ne, builder, target, args, kwargs)
 
 
 @lower(operator.eq, types.Number, types.Number)
 @lower(operator.eq, types.Boolean, types.Boolean)
-@lower(operator.eq, types.Boolean, types.Integer)
-@lower(operator.eq, types.Integer, types.Boolean)
+@lower(operator.eq, types.Boolean, types.Number)
+@lower(operator.eq, types.Number, types.Boolean)
 def eq_cg(builder, target, args, kwargs):
     return _bin_op_cg(operator.eq, builder, target, args, kwargs)
 
 
 @lower(operator.lt, types.Number, types.Number)
 @lower(operator.lt, types.Boolean, types.Boolean)
-@lower(operator.lt, types.Boolean, types.Integer)
-@lower(operator.lt, types.Integer, types.Boolean)
+@lower(operator.lt, types.Boolean, types.Number)
+@lower(operator.lt, types.Number, types.Boolean)
 def lt_cg(builder, target, args, kwargs):
     return _bin_op_cg(operator.lt, builder, target, args, kwargs)
 
 
 @lower(operator.le, types.Number, types.Number)
 @lower(operator.le, types.Boolean, types.Boolean)
-@lower(operator.le, types.Boolean, types.Integer)
-@lower(operator.le, types.Integer, types.Boolean)
+@lower(operator.le, types.Boolean, types.Number)
+@lower(operator.le, types.Number, types.Boolean)
 def le_cg(builder, target, args, kwargs):
     return _bin_op_cg(operator.le, builder, target, args, kwargs)
 
 
 @lower(operator.gt, types.Number, types.Number)
 @lower(operator.gt, types.Boolean, types.Boolean)
-@lower(operator.gt, types.Boolean, types.Integer)
-@lower(operator.gt, types.Integer, types.Boolean)
+@lower(operator.gt, types.Boolean, types.Number)
+@lower(operator.gt, types.Number, types.Boolean)
 def gt_cg(builder, target, args, kwargs):
     return _bin_op_cg(operator.gt, builder, target, args, kwargs)
 
 
 @lower(operator.ge, types.Number, types.Number)
 @lower(operator.ge, types.Boolean, types.Boolean)
-@lower(operator.ge, types.Boolean, types.Integer)
-@lower(operator.ge, types.Integer, types.Boolean)
+@lower(operator.ge, types.Boolean, types.Number)
+@lower(operator.ge, types.Number, types.Boolean)
 def ge_cg(builder, target, args, kwargs):
     return _bin_op_cg(operator.ge, builder, target, args, kwargs)
 
@@ -636,8 +632,10 @@ def math_ceil_cg(mlir_lower, target, args, kwargs):
     assert not kwargs, "math_ceil_intrinsic does not accept any keyword arguments"
     value = mlir_lower.load_var(args[0])
     if _is_integer_type(value.type):
-        # ceil of an integer is the integer itself, but convert to float for return type
-        result = _cast_to_float_of_same_size(value, mlir_lower.get_numba_type(args[0].name))
+        # ceil of an integer is that integer, and the declared return type
+        # is already the integer type. Going through a float loses values
+        # the float cannot represent exactly.
+        result = value
     else:
         result = math_dialect.ceil(value)
     mlir_lower.store_var(target, result)
@@ -648,8 +646,10 @@ def math_floor_cg(mlir_lower, target, args, kwargs):
     assert not kwargs, "math_floor does not accept any keyword arguments"
     value = mlir_lower.load_var(args[0])
     if _is_integer_type(value.type):
-        # floor of an integer is the integer itself, but convert to float for return type
-        result = _cast_to_float_of_same_size(value, mlir_lower.get_numba_type(args[0].name))
+        # floor of an integer is that integer, and the declared return type
+        # is already the integer type. Going through a float loses values
+        # the float cannot represent exactly.
+        result = value
     else:
         result = math_dialect.floor(value)
     mlir_lower.store_var(target, result)
@@ -660,8 +660,10 @@ def math_trunc_cg(mlir_lower, target, args, kwargs):
     assert not kwargs, "math_trunc does not accept any keyword arguments"
     value = mlir_lower.load_var(args[0])
     if _is_integer_type(value.type):
-        # trunc of an integer is the integer itself, but convert to float for return type
-        result = _cast_to_float_of_same_size(value, mlir_lower.get_numba_type(args[0].name))
+        # trunc of an integer is that integer, and the declared return type
+        # is already the integer type. Going through a float loses values
+        # the float cannot represent exactly.
+        result = value
     else:
         result = math_dialect.trunc(value)
     mlir_lower.store_var(target, result)

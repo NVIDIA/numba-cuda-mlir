@@ -8,6 +8,7 @@ import textwrap
 
 import pytest
 
+from gpu_utils import requires_nvvm_arch
 from numba_cuda_mlir import compiler, cuda, types
 
 
@@ -58,7 +59,13 @@ def test_compile_cubin_does_not_optimize_dispatcher_result(monkeypatch):
     assert dispatcher.compile_calls == [(sig, None, None)]
 
 
-@pytest.mark.parametrize("cc", [(8, 0), (12, 0)], ids=["sm_80", "sm_120"])
+@pytest.mark.parametrize(
+    "cc",
+    [
+        pytest.param((8, 0), id="sm_80"),
+        pytest.param((12, 0), id="sm_120", marks=requires_nvvm_arch("120")),
+    ],
+)
 def test_compile_ptx_is_not_nul_terminated(cc):
     """PTX comes back as text an assembler will accept.
 
@@ -91,7 +98,8 @@ def test_compile_ptx_target_without_cuda(driver_mode, default_cc):
         from cuda.bindings import nvrtc
         from numba_cuda_mlir import cuda, types
         from numba_cuda_mlir.extending import overload, typing_registry
-        from numba_cuda_mlir.numba_cuda.cudadrv.driver import driver
+        from numba_cuda_mlir.numba_cuda.cudadrv.driver import _have_nvjitlink, driver
+        from numba_cuda_mlir.numba_cuda.cudadrv.nvvm import NVVM
         from numba_cuda_mlir.numba_cuda.core import config
 
         driver_state = (driver.is_initialized, driver.initialization_error)
@@ -129,7 +137,14 @@ def test_compile_ptx_target_without_cuda(driver_mode, default_cc):
 
         # Reuse the same callees across LLVM 7 and modern LLVM targets,
         # then return to the first target to exercise cached specializations.
-        for cc in [(8, 6), (10, 0), (12, 0), (8, 6)]:
+        nvvm = NVVM()
+        candidate_ccs = [
+            cc for cc in ((8, 6), (10, 0), (12, 0))
+            if nvvm.check_options([f"-arch=compute_{cc[0]}{cc[1]}".encode()])
+        ]
+        if len(candidate_ccs) == 1:
+            candidate_ccs.append((9, 0))
+        for cc in [*candidate_ccs, candidate_ccs[0]]:
             chip = f"sm_{cc[0]}{cc[1]}"
             for func in (kernel, composed, overloaded):
                 ptx, resty = cuda.compile_ptx(func, (types.float32[::1],), cc=cc)
@@ -168,8 +183,9 @@ def test_compile_ptx_target_without_cuda(driver_mode, default_cc):
         assert (driver.is_initialized, driver.initialization_error) == driver_state
 
         # CUDA_VISIBLE_DEVICES does not hide devices on every Windows driver.
-        # Disabled driver access gives a deterministic no-host link check.
-        if config.DISABLE_CUDA:
+        # Disabled driver access gives a deterministic no-host link check when
+        # nvJitLink is available (driver-linker fallback requires a CUDA driver).
+        if config.DISABLE_CUDA and _have_nvjitlink():
             dispatcher = cuda.jit(chip="sm_86")(kernel)
             cres = dispatcher.compile((types.float32[::1],))
             assert ".target sm_86" in cres.metadata["ptx"]
@@ -209,3 +225,32 @@ def test_explicit_target_resolves_before_host_link_constraint(monkeypatch):
     target = tools.resolve_gpu_target({"chip": "sm_75"}, for_linking=True)
     assert target["chip"] == "sm_75"
     assert target["linker_arch"] == "sm_80"
+
+
+def test_compile_output_does_not_leak_or_block_subsequent_launch():
+    import numpy as np
+
+    @cuda.jit(shared_memory_carveout="maxshared")
+    def kernel(out):
+        out[0] = 42.0
+
+    sig = types.void(types.float32[::1])
+    ptx, _ = compiler.compile_ptx(kernel, sig)
+    assert ".entry" in ptx
+    assert "_compile_output" not in kernel.targetoptions
+    assert sig.args not in kernel.overloads
+
+    ltoir_res = kernel.compile(sig, output="ltoir")
+    assert ltoir_res.metadata["ltoir"][:4] == bytes.fromhex("ed434e7f")
+    assert "_compile_output" not in kernel.targetoptions
+
+    cubin = compiler.compile_cubin(kernel, sig)
+    assert cubin is not None and cubin[:4] == b"\x7fELF"
+
+    # A cached cubin/PTX overload must not be returned for output="ltoir".
+    ltoir_after_cubin = kernel.compile(sig, output="ltoir")
+    assert ltoir_after_cubin.metadata["ltoir"][:4] == bytes.fromhex("ed434e7f")
+
+    out = cuda.to_device(np.zeros(1, dtype=np.float32))
+    kernel[1, 1](out)
+    assert out.copy_to_host()[0] == 42.0

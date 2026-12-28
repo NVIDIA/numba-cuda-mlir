@@ -10,6 +10,7 @@ This module provides:
 """
 
 import cmath
+import math
 from numba_cuda_mlir.numba_cuda import types
 from numba_cuda_mlir._mlir.dialects import (
     complex as complex_dialect,
@@ -190,9 +191,9 @@ def cmath_polar_cg(mlir_lower, target, args, kwargs):
     x = mlir_lower.load_var(args[0])
     real = complex_dialect.re(x)
     imag = complex_dialect.im(x)
-    # r = hypot(real, imag)
-    r_sq = arith.addf(arith.mulf(real, real), arith.mulf(imag, imag))
-    r = math_dialect.sqrt(r_sq)
+    # complex.abs is scaled; sqrt(real*real + imag*imag) overflows above
+    # sqrt(DBL_MAX) and underflows to zero below sqrt(DBL_TRUE_MIN).
+    r = complex_dialect.abs(x)
     # phi = atan2(imag, real)
     phi = math_dialect.atan2(imag, real)
     mlir_lower.store_var(target, (r, phi))
@@ -336,6 +337,45 @@ def cmath_exp_cg(mlir_lower, target, args, kwargs):
     mlir_lower.store_var(target, result)
 
 
+def _log_modulus(x, y, target_mlir_type):
+    """Compute ``log(|x + iy|)`` without overflowing near max or losing subnormals.
+
+    ``complex.abs`` overflows when both components approach ``max_finite`` and
+    rounds subnormal moduli (for example ``sqrt(2) * u`` back to ``u``). Scale
+    both components by an exact power of two in those two regimes and adjust
+    the logarithm afterwards.
+    """
+    element_type = target_mlir_type.element_type
+    if element_type == T.f32():
+        max_finite = 3.4028234663852886e38
+        min_normal = 1.1754943508222875e-38
+        scale_up_exp = 24
+    else:
+        max_finite = DBL_MAX
+        min_normal = 2.2250738585072014e-308
+        scale_up_exp = 54
+
+    ln2 = math.log(2.0)
+    zero = arith.constant(result=element_type, value=0.0)
+    half = arith.constant(result=element_type, value=0.5)
+    one = arith.constant(result=element_type, value=1.0)
+    half_max = arith.constant(result=element_type, value=max_finite / 2.0)
+    min_normal_c = arith.constant(result=element_type, value=min_normal)
+    scale_up = arith.constant(result=element_type, value=float(2**scale_up_exp))
+    pos_ln2 = arith.constant(result=element_type, value=ln2)
+    neg_scale_ln2 = arith.constant(result=element_type, value=-scale_up_exp * ln2)
+
+    max_xy = arith.maximumf(math_dialect.absf(x), math_dialect.absf(y))
+    is_large = arith.cmpf(arith.CmpFPredicate.OGE, max_xy, half_max)
+    is_small = arith.cmpf(arith.CmpFPredicate.OLT, max_xy, min_normal_c)
+
+    scale = arith.select(is_large, half, arith.select(is_small, scale_up, one))
+    log_adj = arith.select(is_large, pos_ln2, arith.select(is_small, neg_scale_ln2, zero))
+
+    scaled_z = complex_dialect.create_(target_mlir_type, arith.mulf(x, scale), arith.mulf(y, scale))
+    return arith.addf(math_dialect.log(complex_dialect.abs(scaled_z)), log_adj)
+
+
 @lower(cmath.log, types.Complex)
 def cmath_log_cg(mlir_lower, target, args, kwargs):
     """Code generator for cmath.log using log(z) = log|z| + i*arg(z)."""
@@ -345,15 +385,12 @@ def cmath_log_cg(mlir_lower, target, args, kwargs):
 
         target_type = mlir_lower.get_numba_type(target.name)
         target_mlir_type = mlir_lower.get_mlir_type(target_type)
+        element_type = target_mlir_type.element_type
 
-        x = complex_dialect.re(z)
-        y = complex_dialect.im(z)
+        x = convert(complex_dialect.re(z), element_type)
+        y = convert(complex_dialect.im(z), element_type)
 
-        # log|z| = log(hypot(x, y))
-        x_sq = arith.mulf(x, x)
-        y_sq = arith.mulf(y, y)
-        hypot_xy = math_dialect.sqrt(arith.addf(x_sq, y_sq))
-        log_abs = math_dialect.log(hypot_xy)
+        log_abs = _log_modulus(x, y, target_mlir_type)
 
         # arg(z) = atan2(y, x)
         phase = math_dialect.atan2(y, x)
@@ -391,11 +428,7 @@ def cmath_log10_cg(mlir_lower, target, args, kwargs):
     x = convert(complex_dialect.re(z), element_type)
     y = convert(complex_dialect.im(z), element_type)
 
-    # log10(z) = log(z) / ln(10), where log(z) = log|z| + i*arg(z)
-    x_sq = arith.mulf(x, x)
-    y_sq = arith.mulf(y, y)
-    hypot_xy = math_dialect.sqrt(arith.addf(x_sq, y_sq))
-    log_abs = math_dialect.log(hypot_xy)
+    log_abs = _log_modulus(x, y, target_mlir_type)
     phase = math_dialect.atan2(y, x)
 
     ln10 = arith.constant(result=element_type, value=2.302585092994046)
@@ -607,91 +640,13 @@ def cmath_asinh_cg(mlir_lower, target, args, kwargs):
 
 @lower(cmath.atanh, types.Complex)
 def cmath_atanh_cg(mlir_lower, target, args, kwargs):
-    """Code generator for cmath.atanh using atanh(z) = 0.5 * log((1+z)/(1-z)).
-
-    Special cases:
-    - atanh(x ± inf*j) = copysign(0, x) ± pi/2*j for any x
-    - For real z with |z| > 1: atanh(z) = atanh(1/z) + copysign(pi/2, imag(z))*j
-    """
+    """Code generator for cmath.atanh."""
     assert not kwargs, "atanh does not accept any keyword arguments"
     assert len(args) == 1, "atanh expects exactly 1 argument"
     z = mlir_lower.load_var(args[0])
 
     target_type = mlir_lower.get_numba_type(target.name)
     target_mlir_type = mlir_lower.get_mlir_type(target_type)
-    element_type = target_mlir_type.element_type
 
-    one = arith.constant(result=element_type, value=1.0)
-    half = arith.constant(result=element_type, value=0.5)
-    zero = arith.constant(result=element_type, value=0.0)
-    pi_over_2 = arith.constant(result=element_type, value=1.5707963267948966)
-    one_complex = complex_dialect.create_(target_mlir_type, one, zero)
-    half_complex = complex_dialect.create_(target_mlir_type, half, zero)
-
-    x = complex_dialect.re(z)
-    y = complex_dialect.im(z)
-
-    # Special cases:
-    # - imag is infinite: atanh(x ± inf*j) = copysign(0, x) ± pi/2*j
-    # - real is infinite: atanh(±inf + y*j) = copysign(0, x) + copysign(pi/2, y)*j
-    # - y is nan with x infinite: result = copysign(0, x) + nan*j
-    y_is_inf = math_dialect.isinf(y)
-    x_is_inf = math_dialect.isinf(x)
-    y_is_nan = math_dialect.isnan(y)
-
-    # Check if z is effectively real (y == 0) and |x| > 1 (branch cut case)
-    y_is_zero = arith.cmpf(arith.CmpFPredicate.OEQ, y, zero)
-    abs_x = math_dialect.absf(x)
-    abs_x_gt_1 = arith.cmpf(arith.CmpFPredicate.OGT, abs_x, one)
-    is_branch_cut = arith.andi(y_is_zero, abs_x_gt_1)
-
-    # 1 + z
-    one_plus_z = complex_dialect.add(one_complex, z)
-
-    # 1 - z
-    one_minus_z = complex_dialect.sub(one_complex, z)
-
-    # (1+z)/(1-z)
-    ratio = complex_dialect.div(one_plus_z, one_minus_z)
-
-    # log((1+z)/(1-z))
-    log_term = complex_dialect.log(ratio)
-
-    # 0.5 * log(...)
-    formula_result = complex_dialect.mul(half_complex, log_term)
-
-    formula_real = complex_dialect.re(formula_result)
-    formula_imag = complex_dialect.im(formula_result)
-
-    # For branch cut case: correct the imaginary part sign based on sign of y (even if ±0)
-    # The imaginary part should be copysign(pi/2, y) when |x| > 1 and y == ±0
-    branch_cut_imag = math_dialect.copysign(pi_over_2, y)
-    corrected_formula_imag = arith.select(is_branch_cut, branch_cut_imag, formula_imag)
-
-    # Special case results
-    # For y_is_inf: atanh(x ± inf*j) = copysign(0, x) ± pi/2*j
-    # For x_is_inf: atanh(±inf + y*j) = copysign(0, x) + copysign(pi/2, y)*j
-    # For y_is_nan with x_is_inf: atanh(±inf + nan*j) = copysign(0, x) + nan*j
-    signed_zero = math_dialect.copysign(zero, x)
-    imag_sign = math_dialect.copysign(pi_over_2, y)
-    nan_val = arith.constant(result=element_type, value=float("nan"))
-
-    # When y is nan with infinite x, imag should be nan
-    y_nan_with_inf_x = arith.andi(y_is_nan, x_is_inf)
-
-    # Priority: y_is_inf > (y_nan_with_inf_x for imag) > x_is_inf > branch_cut > formula
-    final_real = arith.select(
-        y_is_inf, signed_zero, arith.select(x_is_inf, signed_zero, formula_real)
-    )
-    final_imag = arith.select(
-        y_is_inf,
-        imag_sign,
-        arith.select(
-            y_nan_with_inf_x,
-            nan_val,
-            arith.select(x_is_inf, imag_sign, corrected_formula_imag),
-        ),
-    )
-    result = complex_dialect.create_(target_mlir_type, final_real, final_imag)
-
+    result = _call_cmath_intrinsic(mlir_lower, "cmath_atanh", z, target_mlir_type)
     mlir_lower.store_var(target, result)

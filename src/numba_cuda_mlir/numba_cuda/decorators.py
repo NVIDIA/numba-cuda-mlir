@@ -82,16 +82,17 @@ def jit(
     :type lineinfo: bool
     :param cache: If True, enables the file-based cache for this function.
     :type cache: bool
-    :param launch_bounds: Kernel launch bounds, specified as a scalar or a tuple
-                          of between one and three items. Tuple items provide:
+    :param launch_bounds: Kernel launch bounds, specified as an integer or a
+                          tuple or list of one to three integers. The tuple or
+                          list items provide, in order:
 
                           - The maximum number of threads per block,
                           - The minimum number of blocks per SM,
                           - The maximum number of blocks per cluster.
 
-                          If a scalar is provided, it is used as the maximum
+                          If an integer is provided, it is used as the maximum
                           number of threads per block.
-    :type launch_bounds: int | tuple[int]
+    :type launch_bounds: int | tuple[int, ...] | list[int]
     :param lto: Whether to enable LTO. If unspecified, LTO is enabled by
                 default when nvjitlink is available, except for kernels where
                 ``debug=True``.

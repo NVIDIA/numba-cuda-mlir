@@ -49,15 +49,15 @@ for i, k in enumerate(RESULT_CODE_NAMES):
     setattr(sys.modules[__name__], k, i)
 
 
-def _get_datalayout():
-    """Return the one NVPTX data layout used across the package.
+def _get_datalayout(nvvm_ir_version=None):
+    """Return the NVPTX data layout compatible with the active libNVVM.
 
     Imported lazily because lowering_utilities imports back into this package,
     so a module-level import here is circular.
     """
-    from numba_cuda_mlir.lowering_utilities.llvm_utils import NVPTX64_DATALAYOUT
+    from numba_cuda_mlir.lowering_utilities.llvm_utils import get_nvptx64_datalayout
 
-    return NVPTX64_DATALAYOUT
+    return get_nvptx64_datalayout(nvvm_ir_version)
 
 
 def is_available():
@@ -178,7 +178,9 @@ class NVVM:
 
     @property
     def data_layout(self):
-        return _get_datalayout()
+        if self is None:
+            return _get_datalayout()
+        return _get_datalayout((self._majorIR, self._minorIR, self._majorDbg, self._minorDbg))
 
     def get_version(self):
         major = c_int()
@@ -233,7 +235,7 @@ class NVVM:
 
             # Add the test program to the compilation unit
             precheck_nvvm_ir = precheck_nvvm_ir.format(
-                datalayout=_get_datalayout(),
+                datalayout=self.data_layout,
                 major=self._majorIR,
                 minor=self._minorIR,
                 debug_major=self._majorDbg,

@@ -8,6 +8,7 @@ import numpy as np
 
 from numba_cuda_mlir import cuda
 from numba_cuda_mlir.numba_cuda.cudadrv.linkable_code import CUSource
+from numba_cuda_mlir.numba_cuda.testing import skip_if_nvjitlink_missing
 from numba_cuda_mlir.testing import NumbaCUDATestCase
 from cuda.core import ObjectCode
 from numba_cuda_mlir.descriptor import _LoadedModule
@@ -64,6 +65,7 @@ class TestModuleCallbacksBasic(NumbaCUDATestCase):
         del kernel
         self.assertEqual(counter, 0)
 
+    @skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
     def test_decldevice_callback_preserves_prior_link_item(self):
         counter = 0
 

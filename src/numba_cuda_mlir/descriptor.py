@@ -136,6 +136,25 @@ def _is_strided_memory_view(arg):
         return False
 
 
+class _StridedMemoryViewCAIAdapter:
+    """Expose a device-accessible StridedMemoryView via __cuda_array_interface__."""
+
+    __slots__ = ("_view", "dtype", "__cuda_array_interface__")
+
+    def __init__(self, smv):
+        if not smv.is_device_accessible:
+            raise ValueError("StridedMemoryView is not device-accessible")
+        self._view = smv
+        self.dtype = smv.dtype
+        self.__cuda_array_interface__ = {
+            "version": 3,
+            "shape": smv.shape,
+            "strides": smv._layout.strides_in_bytes,
+            "typestr": smv.dtype.str,
+            "data": (smv.ptr, smv.readonly),
+        }
+
+
 class _LoadedModule:
     """Wrapper around a CUlibrary handle passed to module callbacks."""
 
@@ -561,6 +580,8 @@ class _ArgMarshaller:
 
                 self._callbacks.append(copy_back)
                 return device_arg
+            case _ if _is_strided_memory_view(arg):
+                return _StridedMemoryViewCAIAdapter(arg)
             case _:
                 return arg
 

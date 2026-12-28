@@ -126,11 +126,6 @@ typedef struct {
  */
 
 CUresult cuInit(unsigned int Flags);
-CUresult cuLibraryLoadData(CUlibrary *library, const void *code,
-    void *jitOptions, void *jitOptionsValues, unsigned int numJitOptions,
-    void *libraryOptions, void *libraryOptionValues, unsigned int numLibraryOptions);
-CUresult cuLibraryUnload(CUlibrary library);
-CUresult cuLibraryGetKernel(CUkernel *pKernel, CUlibrary library, const char *name);
 CUresult cuLibraryGetModule(CUmodule *pMod, CUlibrary library);
 CUresult cuModuleGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUmodule hmod, const char *name);
 CUresult cuGetErrorString(CUresult error, const char **pStr);

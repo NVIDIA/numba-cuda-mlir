@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import functools
+import operator
+
 from numba_cuda_mlir._mlir import ir
 from numba_cuda_mlir._mlir.dialects import arith, memref, linalg, tensor, shape, gpu
 from numba_cuda_mlir.mlir.dialect_exts import scf
@@ -8,7 +11,6 @@ from numba_cuda_mlir.lowering_utilities import (
     memref_to_tensor,
     tensor_to_memref,
     memref_to_value_tensor,
-    dynamic_tensor_copy,
     value_tensor_to_storage_memref,
     array_alloca,
     array_element_value_store,
@@ -17,6 +19,14 @@ from numba_cuda_mlir.lowering_utilities import (
     mul,
     add,
     expensive_coerce_tensor_type,
+    constant,
+    dense_array_storage,
+    get_conversion_signedness,
+    get_storage_type,
+    index_of,
+    storage_to_value,
+    strided_view,
+    value_to_storage,
 )
 from numba_cuda_mlir.array_storage import ArrayStorageLayout
 from numba_cuda_mlir.numba_cuda import types
@@ -78,232 +88,197 @@ def lower_matmul(mlir_lower, target, target_type, args):
     mlir_lower.store_var(target, value_tensor_to_storage_memref(target_type, matmul_result))
 
 
-def get_array_dims(mlir_lower, arg, arg_type):
-    if isinstance(arg_type, types.Array):
-        dims = []
-        for i in range(arg_type.ndim):
-            index = arith.constant(result=ir.IndexType.get(), value=i)
-            dim = memref.dim(source=mlir_lower.load_var(arg), index=index)
-            dims.append(dim)
-        return dims, arg_type.ndim
-    else:
-        return [], 0
+def _array_shape(array):
+    """The extents of a memref: static ones as ints, dynamic ones as index values."""
+    return [
+        memref.dim(array, index_of(i)) if array.type.is_dynamic_dim(i) else size
+        for i, size in enumerate(array.type.shape)
+    ]
 
 
-def broadcast_tensor(mlir_lower, input_tensor, input_dims, target_ndim, target_shape, target_type):
-    """Tensor broadcasting using nested SCF loops"""
-    input_ndim = len(input_dims)
-
-    # Create empty output tensor
-    empty = tensor.empty(
-        sizes=target_shape, element_type=mlir_lower.get_value_type(target_type.dtype)
-    )
-
-    def build_nested_tensor_broadcast_loops(tensor_arg, indices_so_far, dim_idx):
-        if dim_idx == target_ndim:
-            # Base case - compute input indices and extract/insert value
-            input_indices = []
-
-            # Compute input indices based on broadcasting rules
-            for in_dim_idx in range(input_ndim):
-                # Map input dimension to output dimension (right-aligned)
-                out_dim_idx = target_ndim - input_ndim + in_dim_idx
-
-                # Check if input dimension is 1 (broadcasting dimension)
-                input_dim_size = input_dims[in_dim_idx]
-                one = arith.constant(result=ir.IndexType.get(), value=1)
-                zero = arith.constant(result=ir.IndexType.get(), value=0)
-
-                # If input dimension is 1, use index 0; otherwise use output index
-                is_broadcast_dim = arith.cmpi(
-                    predicate=arith.CmpIPredicate.eq, lhs=input_dim_size, rhs=one
-                )
-                input_index = arith.select(
-                    condition=is_broadcast_dim,
-                    true_value=zero,
-                    false_value=indices_so_far[out_dim_idx],
-                )
-                input_indices.append(input_index)
-
-            # Extract value from input tensor
-            extracted_value = tensor.extract(tensor=input_tensor, indices=input_indices)
-            converted_value = convert(extracted_value, mlir_lower.get_value_type(target_type.dtype))
-
-            # Insert into output tensor
-            return tensor.insert(scalar=converted_value, dest=tensor_arg, indices=indices_so_far)
-
-        # Create loop for current dimension
-        lb = arith.constant(result=ir.IndexType.get(), value=0)
-        ub = target_shape[dim_idx]
-        step = arith.constant(result=ir.IndexType.get(), value=1)
-
-        loop = scf.ForOp(lower_bound=lb, upper_bound=ub, step=step, iter_args=[tensor_arg])
-
-        with ir.InsertionPoint(loop.body):
-            iv = loop.induction_variable
-            current_tensor = loop.inner_iter_args[0]
-            new_indices = indices_so_far + [iv]
-
-            # Recurse to next dimension
-            updated_tensor = build_nested_tensor_broadcast_loops(
-                current_tensor, new_indices, dim_idx + 1
-            )
-            scf.yield_([updated_tensor])
-
-        return loop.results[0]
-
-    return build_nested_tensor_broadcast_loops(empty, [], 0)
-
-
-def broadcast_if_needed(
-    mlir_lower,
-    tensor_arg,
-    tensor_dims,
-    tensor_ndim,
-    tensor_shape,
-    result_ndim,
-    broadcast_shape,
-    broadcast_dims,
-    target_type,
-):
-    target_element_type = mlir_lower.get_value_type(target_type.dtype)
-    if tensor_ndim == result_ndim and tensor_arg.type.element_type == target_element_type:
-        broadcast_op = scf.IfOp(
-            shape.shape_eq([tensor_shape, broadcast_shape]),
-            results_=[tensor_arg.type],
-            has_else=True,
-        )
-        with ir.InsertionPoint(broadcast_op.then_block):
-            scf.yield_([tensor_arg])
-        with ir.InsertionPoint(broadcast_op.else_block):
-            scf.yield_(
-                [
-                    broadcast_tensor(
-                        mlir_lower,
-                        tensor_arg,
-                        tensor_dims,
-                        result_ndim,
-                        broadcast_dims,
-                        target_type,
-                    )
-                ]
-            )
-        return broadcast_op.results[0]
-    else:
-        return broadcast_tensor(
-            mlir_lower,
-            tensor_arg,
-            tensor_dims,
-            result_ndim,
-            broadcast_dims,
-            target_type,
-        )
-
-
-def lower_np_binop(mlir_lower, target, target_type, args, linalg_op):
+def _broadcast_shapes(mlir_lower, shapes, rank):
     """
-    Lower numpy binary operations (add, sub, mul, div) with broadcasting support.
+    Broadcast array shapes to `rank` dimensions as NumPy does, and set a ValueError if they
+    are incompatible. Static extents come out as ints, dynamic ones as index values.
+    """
+    one = index_of(1)
+    compatible = []
+    extents = []
+    for k in range(rank):
+        dims = [shape[k + len(shape) - rank] for shape in shapes if k + len(shape) >= rank]
+        static = {d for d in dims if isinstance(d, int) and d != 1}
+        dynamic = [d for d in dims if not isinstance(d, int)]
+        if len(static) > 1:
+            compatible.append(arith.constant(T.bool(), False))
+        if static:
+            # The smallest of incompatible extents keeps every read in bounds.
+            extent = min(static)
+        elif dynamic:
+            extent = dynamic[0]
+            for d in dynamic[1:]:
+                extent = arith.select(arith.cmpi(arith.CmpIPredicate.eq, d, one), extent, d)
+        else:
+            extent = 1
+        if len(dims) > 1:
+            for d in dynamic:
+                is_one = arith.cmpi(arith.CmpIPredicate.eq, d, one)
+                is_extent = arith.cmpi(arith.CmpIPredicate.eq, d, index_of(extent))
+                compatible.append(arith.ori(is_one, is_extent))
+        extents.append(extent)
+    if compatible:
+        incompatible = arith.xori(
+            functools.reduce(arith.andi, compatible), arith.constant(T.bool(), True)
+        )
+        with scf.if_ctx_manager(incompatible):
+            set_error_code_if_zero(
+                mlir_lower._get_or_create_error_global(), KERNEL_ERROR_CODES[ValueError]
+            )
+            scf.yield_([])
+    return extents
+
+
+def _broadcast_input(array, shape, extents):
+    """
+    The tensor that reads an array operand and its indexing map onto the result.
+
+    Missing and static size-1 dimensions broadcast through the map. A dynamic dimension that
+    another operand also has goes through a view, with stride 0 where its extent is 1, so
+    that the array is not copied.
+    """
+    rank = len(extents)
+    lead = rank - len(shape)
+    exprs, sizes, steps = [], [], []
+    needs_view = False
+    for i, size in enumerate(shape):
+        extent = extents[lead + i]
+        static = isinstance(size, int)
+        if static and size == 1:
+            exprs.append(ir.AffineConstantExpr.get(0))
+        else:
+            exprs.append(ir.AffineDimExpr.get(lead + i))
+        if size is extent or static and (size == 1 or size == extent):
+            sizes.append(size)
+            steps.append(1)
+            continue
+        needs_view = True
+        sizes.append(extent)
+        if static:
+            steps.append(1)
+        else:
+            is_one = arith.cmpi(arith.CmpIPredicate.eq, size, index_of(1))
+            steps.append(arith.select(is_one, index_of(0), index_of(1)))
+    if needs_view:
+        array = strided_view(array, [0] * len(shape), sizes, steps)
+    return memref_to_tensor(array), ir.AffineMap.get(rank, 0, exprs)
+
+
+def _floor_divide(mlir_lower, dtype, x, y):
+    """NumPy's floor_divide: for integers, x // 0 is 0 and MIN // -1 wraps around to MIN."""
+    if isinstance(x.type, ir.FloatType):
+        from numba_cuda_mlir.lowering.math import _float_divmod
+
+        return _float_divmod(mlir_lower, x, y)[0]
+    zero = constant(0, x.type)
+    one = constant(1, x.type)
+    y_zero = arith.cmpi(arith.CmpIPredicate.eq, y, zero)
+    divisor = arith.select(y_zero, one, y)
+    if dtype.signed:
+        int_min = constant(-(1 << (x.type.width - 1)), x.type)
+        overflow = arith.andi(
+            arith.cmpi(arith.CmpIPredicate.eq, x, int_min),
+            arith.cmpi(arith.CmpIPredicate.eq, y, constant(-1, x.type)),
+        )
+        quotient = arith.floordivsi(x, arith.select(overflow, one, divisor))
+    else:
+        quotient = arith.divui(x, divisor)
+    return arith.select(y_zero, zero, quotient)
+
+
+def _binop_element(mlir_lower, op, dtype, x, y):
+    """`op` on two elements of the result's value type, `dtype` being its Numba type."""
+    from numba_cuda_mlir._mlir.dialects import complex as complex_dialect
+
+    match op, x.type:
+        case operator.floordiv, _:
+            return _floor_divide(mlir_lower, dtype, x, y)
+        case operator.add, ir.ComplexType():
+            return complex_dialect.add(x, y)
+        case operator.sub, ir.ComplexType():
+            return complex_dialect.sub(x, y)
+        case operator.mul, ir.ComplexType():
+            return complex_dialect.mul(x, y)
+        case operator.truediv, ir.ComplexType():
+            return complex_dialect.div(x, y)
+        case operator.add, ir.FloatType():
+            return arith.addf(x, y)
+        case operator.sub, ir.FloatType():
+            return arith.subf(x, y)
+        case operator.mul, ir.FloatType():
+            return arith.mulf(x, y)
+        case operator.truediv, ir.FloatType():
+            return arith.divf(x, y)
+        case operator.add, ir.IntegerType(width=1):
+            return arith.ori(x, y)
+        case operator.mul, ir.IntegerType(width=1):
+            return arith.andi(x, y)
+        case operator.add, ir.IntegerType():
+            return arith.addi(x, y)
+        case operator.sub, ir.IntegerType():
+            return arith.subi(x, y)
+        case operator.mul, ir.IntegerType():
+            return arith.muli(x, y)
+    raise NotImplementedError(f"{op.__name__} on arrays of {dtype}")
+
+
+def lower_np_binop(mlir_lower, target, target_type, args, op):
+    """
+    Lower a NumPy binary operation (+, -, *, /, //) on arrays and scalars, with broadcasting.
+
+    A single linalg.generic reads the operands' storage directly and writes the result:
+    no operand is converted or broadcast into a temporary array first.
 
     Args:
         mlir_lower: The MLIR lowering instance
         target: Target variable for the result
         target_type: Numba type of the target
         args: List of argument variables
-        intrinsic_op: Intrinsic operation to be generated
+        op: operator.add, operator.sub, operator.mul, operator.truediv or operator.floordiv
     """
-    lhs_broadcast = None
-    rhs_broadcast = None
-    broadcast_dims = None
+    dtype = target_type.dtype
+    element_type = mlir_lower.get_value_type(dtype)
+    rank = target_type.ndim
 
-    lhs_type = mlir_lower.get_numba_type(args[0].name)
-    rhs_type = mlir_lower.get_numba_type(args[1].name)
-    element_type = mlir_lower.get_value_type(target_type.dtype)
+    def to_element_type(value, value_type):
+        signed = get_conversion_signedness(value_type, dtype)
+        return convert(value, element_type, signed=signed)
 
-    if isinstance(lhs_type, types.Number):
-        # Scalar + Array case
-        rhs_dims, rhs_ndim = get_array_dims(mlir_lower, args[1], rhs_type)
-        scalar_value = convert(mlir_lower.load_var(args[0]), element_type)
-        empty = tensor.empty(sizes=rhs_dims, element_type=element_type)
-        lhs_broadcast = linalg.fill(scalar_value, outs=[empty])
-        rhs_broadcast = expensive_coerce_tensor_type(
-            memref_to_value_tensor(rhs_type, mlir_lower.load_var(args[1])),
-            element_type,
-        )
-        broadcast_dims = rhs_dims
-    elif isinstance(rhs_type, types.Number):
-        # Array + Scalar case
-        lhs_dims, lhs_ndim = get_array_dims(mlir_lower, args[0], lhs_type)
-        scalar_value = convert(mlir_lower.load_var(args[1]), element_type)
-        empty = tensor.empty(sizes=lhs_dims, element_type=element_type)
-        rhs_broadcast = linalg.fill(scalar_value, outs=[empty])
-        lhs_broadcast = expensive_coerce_tensor_type(
-            memref_to_value_tensor(lhs_type, mlir_lower.load_var(args[0])),
-            element_type,
-        )
-        broadcast_dims = lhs_dims
-    else:
-        # Array + Array case with broadcasting
-        lhs_dims, lhs_ndim = get_array_dims(mlir_lower, args[0], lhs_type)
-        rhs_dims, rhs_ndim = get_array_dims(mlir_lower, args[1], rhs_type)
-        result_ndim = max(lhs_ndim, rhs_ndim)
+    arg_types = [mlir_lower.get_numba_type(arg.name) for arg in args]
+    arrays, operands = {}, {}
+    for i, (arg, arg_type) in enumerate(zip(args, arg_types)):
+        if isinstance(arg_type, types.Array):
+            arrays[i] = dense_array_storage(arg_type, mlir_lower.load_var(arg))
+        else:
+            operands[i] = to_element_type(mlir_lower.load_var(arg), arg_type)
+    shapes = {i: _array_shape(array) for i, array in arrays.items()}
+    extents = _broadcast_shapes(mlir_lower, list(shapes.values()), rank)
 
-        lhs_tensor = dynamic_tensor_copy(
-            memref_to_value_tensor(lhs_type, mlir_lower.load_var(args[0]))
-        )
-        rhs_tensor = dynamic_tensor_copy(
-            memref_to_value_tensor(rhs_type, mlir_lower.load_var(args[1]))
-        )
+    inputs, indexing_maps = [], []
+    for i, array in arrays.items():
+        tensor_value, indexing_map = _broadcast_input(array, shapes[i], extents)
+        inputs.append(tensor_value)
+        indexing_maps.append(indexing_map)
+    indexing_maps.append(ir.AffineMap.get_identity(rank))
+    init = tensor.empty(sizes=extents, element_type=get_storage_type(dtype))
 
-        lhs_shape = shape.shape_of(lhs_tensor)
-        rhs_shape = shape.shape_of(rhs_tensor)
+    @linalg.generic(inputs, [init], indexing_maps, [linalg.IteratorType.parallel] * rank)
+    def result(*elements):
+        for i, element in zip(arrays, elements):
+            arg_dtype = arg_types[i].dtype
+            operands[i] = to_element_type(storage_to_value(arg_dtype, element), arg_dtype)
+        value = _binop_element(mlir_lower, op, dtype, operands[0], operands[1])
+        return value_to_storage(dtype, value)
 
-        is_broadcastable = shape.is_broadcastable([lhs_shape, rhs_shape])
-
-        error_memref = mlir_lower._get_or_create_error_global()
-        not_broadcastable = arith.xori(is_broadcastable, arith.constant(result=T.i(1), value=1))
-        with scf.if_ctx_manager(not_broadcastable):
-            set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
-            scf.yield_([])
-
-        broadcast_shape = shape.broadcast(shapes=[rhs_shape, lhs_shape], result=lhs_shape.type)
-
-        broadcast_dims = []
-        for i in range(result_ndim):
-            dim = shape.get_extent(
-                broadcast_shape, arith.constant(result=ir.IndexType.get(), value=i)
-            )
-            broadcast_dims.append(dim)
-
-        lhs_broadcast = broadcast_if_needed(
-            mlir_lower,
-            lhs_tensor,
-            lhs_dims,
-            lhs_ndim,
-            lhs_shape,
-            result_ndim,
-            broadcast_shape,
-            broadcast_dims,
-            target_type,
-        )
-        rhs_broadcast = broadcast_if_needed(
-            mlir_lower,
-            rhs_tensor,
-            rhs_dims,
-            rhs_ndim,
-            rhs_shape,
-            result_ndim,
-            broadcast_shape,
-            broadcast_dims,
-            target_type,
-        )
-
-    lhs_broadcast = expensive_coerce_tensor_type(lhs_broadcast, element_type)
-    rhs_broadcast = expensive_coerce_tensor_type(rhs_broadcast, element_type)
-    empty = tensor.empty(sizes=broadcast_dims, element_type=element_type)
-
-    result_tensor = linalg_op(lhs_broadcast, rhs_broadcast, outs=[empty])
-
-    mlir_lower.store_var(target, value_tensor_to_storage_memref(target_type, result_tensor))
+    mlir_lower.store_var(target, value_tensor_to_storage_memref(target_type, result))
 
 
 def lower_transpose(mlir_lower, target, array):
@@ -352,7 +327,7 @@ def lower_linalg_dot(mlir_lower, target, target_type, args):
     elif (lhs_type.ndim == 0 and rhs_type.ndim == 1) or (lhs_type.ndim == 1 and rhs_type.ndim == 0):
         lower_linalg_scalar_array_dot(mlir_lower, target, target_type, args)
     elif (lhs_type.ndim == 0 and rhs_type.ndim > 1) or (lhs_type.ndim > 1 and rhs_type.ndim == 0):
-        lower_np_binop(mlir_lower, target, target_type, args, linalg.mul)
+        lower_np_binop(mlir_lower, target, target_type, args, operator.mul)
     elif lhs_type.ndim >= 2 and rhs_type.ndim == 1:
         lower_linalg_nd_1d_dot(mlir_lower, target, target_type, args)
     elif lhs_type.ndim >= 1 and rhs_type.ndim >= 2:

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-from dataclasses import dataclass
 import functools
 import operator
 from numba_cuda_mlir import lowering_utilities
@@ -1040,9 +1039,9 @@ def numpy_take(a, indices, axis=None):
 class Slice:
     def __init__(
         self,
-        start: ir.Value,
-        stop: ir.Value | None = None,
-        step: ir.Value | None = None,
+        start: ir.Value | int | None = None,
+        stop: ir.Value | int | None = None,
+        step: ir.Value | int | None = None,
     ):
         # Keep omitted bounds until the step and dimension extent are known.
         if isinstance(start, ir.NoneType):
@@ -1053,13 +1052,15 @@ class Slice:
         # Handle None for stop (e.g., x[2:] has stop=None meaning end of array)
         if isinstance(stop, ir.NoneType):
             stop = None
-        self.stop: ir.Value | None = lowering_utilities.convert(stop, T.index()) if stop else None
+        self.stop: ir.Value | None = (
+            lowering_utilities.convert(stop, T.index()) if stop is not None else None
+        )
         # Handle None for step (default to 1)
         if isinstance(step, ir.NoneType):
             step = None
         self.step: ir.Value = (
             lowering_utilities.convert(step, T.index())
-            if step
+            if step is not None
             else arith.constant(result=T.index(), value=1)
         )
 
@@ -1077,8 +1078,11 @@ class Slice:
 
 @lower(slice, types.VarArg(types.Any))
 def lower_array_slice(builder, target, args, kwargs):
-    args = map(builder.load_var, args)
-    builder.store_var(target, Slice(*args))
+    loaded = [builder.load_var(arg) for arg in args]
+    if len(loaded) == 1:
+        builder.store_var(target, Slice(None, loaded[0], None))
+    else:
+        builder.store_var(target, Slice(*loaded))
 
 
 from numba_cuda_mlir.types import Record
@@ -1189,109 +1193,15 @@ def lower_array_getitem(builder, target, args, kwargs):
     builder.store_var(target, value)
 
 
-@dataclass
-class MemRefSlice:
-    offset: ir.Value
-    size: ir.Value
-    stride: ir.Value
-    static_offset: int
-    static_size: int
-    static_stride: int
-
-    @staticmethod
-    def get(array: ir.Value, slice: Slice):
-        from numba_cuda_mlir.lowering_utilities import try_extract_constant as extract
-
-        # first, last, step, static first, static last, static step
-        f, l, s, sf, sl, ss = [None for _ in range(6)]
-
-        # size, static size
-        sz, ssz = None, None
-
-        if v := extract(slice.start):
-            sf = v
-        else:
-            f = slice.start
-        if v := extract(slice.stop):
-            sl = v
-        elif slice.stop is None:
-            l = memref.dim(array, index_of(0))
-        else:
-            l = slice.stop
-        if v := extract(slice.step):
-            ss = v
-        else:
-            s = slice.step
-
-        if sf and sl:
-            ssz = sl - sf
-        else:
-            sz = l - f
-
-        return MemRefSlice(
-            offset=f,
-            size=sz,
-            stride=s,
-            static_offset=sf,
-            static_size=ssz,
-            static_stride=ss,
-        )
-
-
-class MemRefSlices:
-    def __init__(self, *slices: list[MemRefSlice]):
-        self.slices = slices
-
-    def __add__(self, other: "MemRefSlices") -> "MemRefSlices":
-        return MemRefSlices(*self.slices, *other.slices)
-
-    def __len__(self):
-        return len(self.slices)
-
-    def subview(self, mr: ir.Value) -> dict[str, list[ir.Value | int]]:
-        # TODO(ajm): replace with tensor.generate
-        kws = {
-            "offsets": [
-                (slice.static_offset if slice.static_offset is not None else slice.offset)
-                for slice in self.slices
-            ],
-            "sizes": [
-                (slice.static_size if slice.static_size is not None else slice.size)
-                for slice in self.slices
-            ],
-            "strides": [
-                (slice.static_stride if slice.static_stride is not None else slice.stride)
-                for slice in self.slices
-            ],
-        }
-        dyn = ir.ShapedType.get_dynamic_stride_or_offset()
-        source_strides, _ = mr.type.get_strides_and_offset()
-        result_strides = []
-        for src_stride, s in zip(source_strides, self.slices):
-            if s.static_stride is not None and src_stride != dyn:
-                result_strides.append(src_stride * s.static_stride)
-            else:
-                result_strides.append(dyn)
-        layout = ir.StridedLayoutAttr.get(offset=dyn, strides=result_strides)
-        mrt = ir.MemRefType.get(
-            element_type=mr.type.element_type,
-            shape=[
-                (slice.static_size if slice.static_size is not None else dyn)
-                for slice in self.slices
-            ],
-            layout=layout,
-            memory_space=mr.type.memory_space,
-        )
-        return memref.subview(mr, **kws, result_type=mrt)
-
-
-def slice_memref(mr: ir.Value, mrs: MemRefSlices) -> ir.Value:
-    value = mrs.subview(mr)
-    return value
-
-
 def _slice_bounds(builder, array, slice_value, dim=0):
+    """Normalize a `Slice` or Python `slice` along `dim` into `(start, stop, step, size)`."""
     start, stop, step = slice_value.start, slice_value.stop, slice_value.step
+    if isinstance(start, ir.NoneType):
+        start = None
+    if isinstance(stop, ir.NoneType):
+        stop = None
+    if isinstance(step, ir.NoneType):
+        step = None
     step = index_of(1) if step is None else index_of(step)
     zero, one = index_of(0), index_of(1)
     zero_step = arith.cmpi(arith.CmpIPredicate.eq, step, zero)
@@ -1344,8 +1254,8 @@ def lower_array_slice_getitem(builder, target, args, kwargs):
     trace()
     mr = builder.load_var(args[0])
     rank = mr.type.rank
-    slice = builder.load_var(args[1])
-    start, _, step, first_size = _slice_bounds(builder, mr, slice)
+    slice_val = args[1] if isinstance(args[1], slice) else builder.load_var(args[1])
+    start, _, step, first_size = _slice_bounds(builder, mr, slice_val)
     offsets = [start] + [index_of(0)] * (rank - 1)
     sizes = [first_size] + [memref.dim(mr, index_of(i)) for i in range(1, rank)]
     strides = [step] + [index_of(1)] * (rank - 1)
@@ -1788,6 +1698,48 @@ def _setitem_indices_to_memref_indices(
     )
 
 
+def _resolve_tuple_indices(
+    builder: MLIRLower,
+    array: ir.Value,
+    tuple_indices: tuple,
+    tuple_numba_type: types.BaseTuple,
+    *,
+    allow_slices: bool = True,
+) -> tuple[list[ir.Value], list[ir.Value | int], list[ir.Value | int], list[bool]]:
+    """Resolve tuple indices into per-dimension `(offsets, sizes, strides, is_scalar)`."""
+    source_rank = array.type.rank
+    n_indexed = len(tuple_indices)
+    n_trailing = source_rank - n_indexed
+
+    offsets, sizes, strides, is_scalar = [], [], [], []
+    for dim, index in enumerate(tuple_indices):
+        match index:
+            case Slice() | slice():
+                if not allow_slices:
+                    raise TypeError("Slice index is not valid for scalar element indexing")
+                start, _, step, size = _slice_bounds(builder, array, index, dim=dim)
+                offsets.append(start)
+                sizes.append(size)
+                strides.append(step)
+                is_scalar.append(False)
+            case int() | ir.Value() as value:
+                index_type = tuple_numba_type.types[dim]
+                offsets.append(_normalize_negative_index(array, value, dim, index_type))
+                sizes.append(1)
+                strides.append(1)
+                is_scalar.append(True)
+            case _:
+                raise InternalCompilerError(
+                    f"Tuple indices must be a slice or int, got {type(index)}"
+                )
+
+    full_offsets = offsets + [index_of(0)] * n_trailing
+    full_sizes = sizes + [memref.dim(array, index_of(n_indexed + i)) for i in range(n_trailing)]
+    full_strides = strides + [index_of(1)] * n_trailing
+    full_is_scalar = is_scalar + [False] * n_trailing
+    return full_offsets, full_sizes, full_strides, full_is_scalar
+
+
 @lower(operator.setitem, types.Array, types.Tuple, types.Any)
 @lower(operator.setitem, types.Array, types.UniTuple, types.Any)
 def lower_array_setitem_tuple(builder, target, args, kwargs):
@@ -1803,8 +1755,38 @@ def lower_array_setitem_tuple(builder, target, args, kwargs):
     array = builder.load_var(args[0])
     tup = args[1]
     tup = builder.load_var(tup) if isinstance(tup, numba_ir.Var) else tup
-    indices = _setitem_indices_to_memref_indices(array, tup, builder.get_numba_type(args[1].name))
+    tuple_numba_type = builder.get_numba_type(args[1].name)
     value = builder.load_var(args[2])
+
+    if isinstance(tup, tuple) and (
+        any(isinstance(idx, (Slice, slice)) for idx in tup) or len(tup) < array.type.rank
+    ):
+        value_numba_type = builder.get_numba_type(args[2].name)
+        if isinstance(value_numba_type, types.Array):
+            raise NotImplementedError("Array-valued tuple slice setitem is not implemented")
+        full_offsets, full_sizes, full_strides, full_is_scalar = _resolve_tuple_indices(
+            builder, array, tup, tuple_numba_type
+        )
+        view = lowering_utilities.strided_view(
+            array, full_offsets, full_sizes, full_strides, full_is_scalar
+        )
+        signed = get_conversion_signedness(value_numba_type, array_numba_type.dtype)
+        is_dyn_shared = builder._is_dynamic_shared_memory(array)
+
+        def fill(indices):
+            lowering_utilities.array_element_value_store(
+                array_numba_type,
+                view,
+                indices,
+                value,
+                dynamic_shared_memory=is_dyn_shared,
+                signed=signed,
+            )
+
+        lowering_utilities.for_each_array_index(view, fill)
+        return
+
+    indices = _setitem_indices_to_memref_indices(array, tup, tuple_numba_type)
     lowering_utilities.array_element_value_store(
         array_numba_type,
         array,
@@ -1873,55 +1855,14 @@ def lower_array_tuple_getitem(builder: MLIRLower, target, args, kwargs):
         raise InternalCompilerError(f"Tuple indices must be a tuple, got {type(tuple_indices)}")
 
     target_type = builder.get_numba_type(target.name)
-    source_rank = array_type.rank
-    n_indexed = len(tuple_indices)
-    n_trailing = source_rank - n_indexed
-
-    error_memref = builder._get_or_create_error_global()
-    zero = arith.constant(result=T.index(), value=0)
-    dims = [memref.dim(array, index_of(i)) for i in range(source_rank)]
-
     tuple_numba_type = builder.get_numba_type(args[1].name)
-    offsets, sizes, strides, is_scalar = [], [], [], []
-    for dim, index in enumerate(tuple_indices):
-        if isinstance(index, slice) and index == slice(None, None, -1):
-            offsets.append(arith.subi(dims[dim], index_of(1)))
-            sizes.append(dims[dim])
-            strides.append(index_of(-1))
-            is_scalar.append(False)
-            continue
-        match index:
-            case Slice(start=start, stop=stop, step=step):
-                if not isinstance(target_type, types.Array):
-                    raise TypeError(
-                        f"Target type {target_type} is not an array, but a slice was used to index it"
-                    )
-                start = index_of(0) if start is None else start
-                offsets.append(start)
-                end = stop or dims[dim]
-                sizes.append(end - start)
-                strides.append(step or 1)
-                is_scalar.append(False)
-                is_not_positive = arith.cmpi(arith.CmpIPredicate.sle, strides[-1], zero)
-                with scf.if_ctx_manager(is_not_positive):
-                    set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
-                    scf.yield_([])
-            case int() | ir.Value() as value:
-                index_type = tuple_numba_type.types[dim]
-                offsets.append(_normalize_negative_index(array, value, dim, index_type))
-                sizes.append(1)
-                strides.append(1)
-                is_scalar.append(True)
-            case _:
-                raise InternalCompilerError(
-                    f"Tuple indices must be a slice or int, got {type(index)}"
-                )
-
-    # Extend with full-extent entries for unindexed trailing dimensions
-    full_offsets = list(offsets) + [index_of(0)] * n_trailing
-    full_sizes = list(sizes) + [dims[n_indexed + i] for i in range(n_trailing)]
-    full_strides = list(strides) + [index_of(1)] * n_trailing
-    full_is_scalar = list(is_scalar) + [False] * n_trailing
+    full_offsets, full_sizes, full_strides, full_is_scalar = _resolve_tuple_indices(
+        builder,
+        array,
+        tuple_indices,
+        tuple_numba_type,
+        allow_slices=isinstance(target_type, types.Array),
+    )
 
     match target_type:
         case types.Array():

@@ -424,6 +424,10 @@ class TestAcceleratedArchitecture(NumbaCUDATestCase):
         not cc_X_or_above(9, 0) or cc_X_or_above(10, 0),
         reason="tensormap.replace requires sm_9x",
     )
+    @pytest.mark.skipif(
+        nvrtc._get_nvrtc_version() < (12, 3),
+        reason="tensormap.replace requires PTX ISA 8.3 / CUDA >= 12.3",
+    )
     def test_device_arch_specific(self):
         set_desc = cuda.CUSource(
             """

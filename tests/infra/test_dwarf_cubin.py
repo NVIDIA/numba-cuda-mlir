@@ -9,6 +9,7 @@ End-to-end DWARF tests via cuobjdump on compiled cubins.
 """
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -16,8 +17,10 @@ from functools import lru_cache
 
 import numpy as np
 from cuda.pathfinder import find_nvidia_binary_utility
+from gpu_utils import requires_nvvm_arch
 from numba_cuda_mlir import cuda
 from numba_cuda_mlir import types, compiler, testing
+from numba_cuda_mlir.numba_cuda.cudadrv.driver import _have_nvjitlink, driver
 import pytest
 
 
@@ -45,23 +48,48 @@ def _cuobjdump_path() -> str:
     return path
 
 
+@lru_cache(maxsize=1)
+def _cuobjdump_predates_cubin_producer(cuobjdump: str) -> bool:
+    cp = subprocess.run([cuobjdump, "--version"], capture_output=True, text=True, timeout=30)
+    match = re.search(r"release (\d+)\.(\d+)", cp.stdout + cp.stderr)
+    if not match:
+        return False
+    tool_version = (int(match.group(1)), int(match.group(2)))
+    if _have_nvjitlink():
+        from cuda.bindings import nvjitlink
+
+        producer_version = tuple(nvjitlink.version()[:2])
+    else:
+        producer_version = driver.get_version()[:2]
+    return tool_version < producer_version
+
+
 def _dwarf_dump(cubin: bytes) -> str:
     """Run `cuobjdump -elf` on cubin bytes; return combined stdout+stderr."""
     cuobjdump = _cuobjdump_path()
+    cmd = [cuobjdump, "-elf"]
+    if _cuobjdump_predates_cubin_producer(cuobjdump):
+        dwarfdump = shutil.which("llvm-dwarfdump")
+        if dwarfdump is None:
+            pytest.skip(
+                "cuobjdump is older than the cubin producer and llvm-dwarfdump was not found."
+            )
+        cmd = [dwarfdump, "--show-section-sizes"]
     with tempfile.NamedTemporaryFile(suffix=".cubin", delete=False) as f:
         f.write(cubin)
         f.flush()
         path = f.name
     try:
         cp = subprocess.run(
-            [cuobjdump, "-elf", path],
+            [*cmd, path],
             capture_output=True,
             text=True,
             timeout=30,
         )
         if cp.returncode != 0:
             pytest.fail(
-                f"cuobjdump exited with {cp.returncode}\nstdout: {cp.stdout}\nstderr: {cp.stderr}"
+                f"{os.path.basename(cmd[0])} exited with {cp.returncode}\n"
+                f"stdout: {cp.stdout}\nstderr: {cp.stderr}"
             )
         return cp.stdout + cp.stderr
     finally:
@@ -165,7 +193,13 @@ def _dwarf_dies(kernel, sig, cc) -> str:
 
 
 # sm_80 exercises the LLVM70 translator, sm_120 the upstream MLIR one.
-@pytest.mark.parametrize("cc", [(8, 0), (12, 0)], ids=["sm_80", "sm_120"])
+@pytest.mark.parametrize(
+    "cc",
+    [
+        pytest.param((8, 0), id="sm_80"),
+        pytest.param((12, 0), id="sm_120", marks=requires_nvvm_arch("120")),
+    ],
+)
 def test_cubin_dwarf_polymorphic_variant_part(cc):
     """A polymorphic local is a full DWARF variant part in the cubin.
 

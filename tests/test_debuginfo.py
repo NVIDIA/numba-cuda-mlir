@@ -8,6 +8,7 @@ from enum import IntEnum
 from types import SimpleNamespace
 
 import pytest
+from gpu_utils import requires_nvvm_arch
 from numba_cuda_mlir import cuda
 from numba_cuda_mlir import types, compiler, mlir_optimization, testing
 from numba_cuda_mlir.numba_cuda.types.ext_types import bfloat16
@@ -1077,7 +1078,7 @@ def test_llvm_ir_array_arg_is_parameter_of_descriptor_type():
                 "so variant parts degrade to the fallback there",
             ),
         ),
-        "sm_120",
+        pytest.param("sm_120", marks=requires_nvvm_arch("120")),
     ],
 )
 def test_llvm_ir_poly_scalar_var_variant_part(chip):

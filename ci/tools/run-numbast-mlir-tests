@@ -38,10 +38,10 @@ fi
 python -m pip install --upgrade pip
 if [[ "${LOCAL_CTK}" == 1 ]]; then
   python -m pip install "${wheel}" --group "test-cu${TEST_CUDA_MAJOR}" \
-    "${CUDA_BINDINGS_SPEC}" "cuda-core[cu${TEST_CUDA_MAJOR}]"
+    "${CUDA_BINDINGS_SPEC}" "cuda-core[minimal-sysctk${TEST_CUDA_MAJOR}]"
 else
   python -m pip install "${wheel}[cu${TEST_CUDA_MAJOR}]" --group "test-cu${TEST_CUDA_MAJOR}" \
-    "${CUDA_BINDINGS_SPEC}" "cuda-core[cu${TEST_CUDA_MAJOR}]" \
+    "${CUDA_BINDINGS_SPEC}" "cuda-core[minimal-sysctk${TEST_CUDA_MAJOR}]" \
     "cuda-toolkit[cccl,cudart]==${TEST_CUDA_MAJOR}.${TEST_CUDA_MINOR}.*"
 fi
 

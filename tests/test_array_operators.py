@@ -106,6 +106,46 @@ def test_operators_on_shared_and_argument_arrays(op, shared_size):
     np.testing.assert_allclose(out, np.stack([op(a, a), op(a, b)]))
 
 
+@pytest.mark.parametrize(
+    "func", [np.add, np.subtract, np.multiply, np.divide], ids=lambda func: func.__name__
+)
+def test_numpy_functions_on_local_arrays(func):
+    @cuda.jit
+    def kernel(out):
+        a = cuda.local.array((2, 3), np.float64)
+        b = cuda.local.array((2, 3), np.float64)
+        for i in range(2):
+            for j in range(3):
+                a[i, j] = i * 3 + j + 7
+                b[i, j] = j + 2
+        r = func(a, b)
+        for i in range(2):
+            for j in range(3):
+                out[i, j] = r[i, j]
+
+    out = np.zeros((2, 3))
+    kernel[1, 1](out)
+    a = np.arange(7.0, 13.0).reshape(2, 3)
+    b = np.tile(np.arange(2.0, 5.0), (2, 1))
+    np.testing.assert_allclose(out, func(a, b))
+
+
+def test_dot_of_scalar_and_array():
+    @cuda.jit
+    def kernel(a, out):
+        r = np.dot(2.5, a)
+        s = np.dot(a, -2.0)
+        for i in range(2):
+            for j in range(3):
+                out[0, i, j] = r[i, j]
+                out[1, i, j] = s[i, j]
+
+    a = np.arange(6.0).reshape(2, 3)
+    out = np.zeros((2, 2, 3))
+    kernel[1, 1](a, out)
+    np.testing.assert_allclose(out, np.stack([np.dot(2.5, a), np.dot(a, -2.0)]))
+
+
 _OTHER_DTYPE_OPERANDS = {
     "bool": (np.array([True, False, True, False]), np.array([True, True, False, False])),
     "uint32-int32": (

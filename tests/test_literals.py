@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+from gpu_utils import requires_nvvm_arch
 from numba_cuda_mlir import cuda, types
 from numba_cuda_mlir.numba_cuda.types import literal
 import numpy as np
@@ -21,6 +22,7 @@ def test_literal_unroll():
     assert np.all(x == np.arange(10))
 
 
+@requires_nvvm_arch("100")
 @pytest.mark.parametrize(
     "value,constant",
     [(8, "i64 8"), (-3, "i64 -3"), (2**64 - 1, "i64 -1"), (True, "i8 1"), (False, "i8 0")],
@@ -34,6 +36,7 @@ def test_scalar_literal_argument_is_constant(value, constant):
     assert f"ret {constant}" in llvm_ir
 
 
+@requires_nvvm_arch("100")
 def test_literal_loop_bound_promotes_local_array():
     @cuda.jit(chip="sm_100")
     def kernel(inp, out, count):

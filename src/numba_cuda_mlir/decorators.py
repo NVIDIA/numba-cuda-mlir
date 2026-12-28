@@ -145,16 +145,16 @@ def _verify_launch_bounds(value: Any, targetoptions: dict[str, Any]) -> str | No
         if value <= 0:
             return f"launch_bounds must be positive, got {value}"
         return None
-    if isinstance(value, tuple):
+    if isinstance(value, (tuple, list)):
         if len(value) > 3:
             return f"Got {len(value)} launch bounds: expected at most 3 (max_threads_per_block, min_blocks_per_sm, max_cluster_rank)"
         if len(value) == 0:
-            return "launch_bounds tuple cannot be empty"
+            return "launch_bounds cannot be empty"
         for i, v in enumerate(value):
             if not isinstance(v, int) or v <= 0:
                 return f"launch_bounds[{i}] must be a positive integer, got {v}"
         return None
-    return f"launch_bounds must be int, tuple, or None, got {type(value).__name__}"
+    return f"launch_bounds must be int, tuple, list, or None, got {type(value).__name__}"
 
 
 def _get_schema() -> tuple[MLIRJITOption, ...]:
@@ -356,9 +356,12 @@ def _get_schema() -> tuple[MLIRJITOption, ...]:
         ),
         MLIRJITOption(
             name="launch_bounds",
-            types=(tuple, int, type(None)),
+            types=(tuple, list, int, type(None)),
             default_value=None,
-            help="Launch bounds (max_threads_per_block, min_blocks_per_sm) or just max_threads_per_block as int",
+            help=(
+                "Launch bounds as a tuple or list of (max_threads_per_block, min_blocks_per_sm, max_cluster_rank), "
+                "or just max_threads_per_block as int"
+            ),
             extra_verification=_verify_launch_bounds,
         ),
         MLIRJITOption(
@@ -568,6 +571,10 @@ def verify_target_options(kws: dict[str, Any]) -> dict[str, Any]:
                 error = option.extra_verification(targetoptions[option.name], targetoptions)
                 if error:
                     raise ValueError(_target_options_help(f"{option.name}: {error}"))
+
+    # A list is accepted as in numba-cuda, but the cache key needs a hashable tuple.
+    if isinstance(targetoptions.get("launch_bounds"), list):
+        targetoptions["launch_bounds"] = tuple(targetoptions["launch_bounds"])
 
     # Normalize inline booleans to strings (numba's InlineOptions only accepts
     # "always", "never", or callables -- not True/False).

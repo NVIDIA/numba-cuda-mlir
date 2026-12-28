@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from numba_cuda_mlir import cuda
+from numba_cuda_mlir.numba_cuda.testing import skip_if_nvjitlink_missing
 
 
 def test_materialize_string_constant_mlir():
@@ -40,6 +41,7 @@ def test_new_string_nrt():
     assert out[0]
 
 
+@skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
 def test_new_string_nrt_lto():
     @cuda.jit(lto=True)
     def getstr(s):

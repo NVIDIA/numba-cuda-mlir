@@ -1829,6 +1829,22 @@ def test_atomic_inc_dec_sign_boundary(operation, dtype):
     np.testing.assert_equal(ary, gold)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_atomic_sub_float_signed_zeros(dtype):
+    # atomic.sub adds the negated operand. Negating 0.0 as 0.0 - 0.0 gives +0.0,
+    # so -0.0 - 0.0 would become -0.0 + 0.0, which is +0.0 instead of -0.0.
+    @cuda.jit
+    def kernel(ary, values):
+        i = cuda.threadIdx.x
+        cuda.atomic.sub(ary, i, values[i])
+
+    stored = np.array([0.0, 0.0, -0.0, -0.0], dtype=dtype)
+    values = np.array([0.0, -0.0, 0.0, -0.0], dtype=dtype)
+    ary = stored.copy()
+    kernel[1, ary.size](ary, values)
+    np.testing.assert_array_equal(np.signbit(ary), np.signbit(stored - values))
+
+
 if __name__ == "__main__":
     # unittest.main()
     TestCudaAtomics().test_atomic_nanmax_double()

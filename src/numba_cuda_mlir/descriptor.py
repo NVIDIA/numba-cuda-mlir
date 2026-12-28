@@ -915,7 +915,15 @@ class _ArgMarshaller:
         flat_args = []
         for arg in coerced_args:
             _flatten_arg(arg, flat_args)
-        result = self._launch(coerced_types, flat_args, coerced_args)
+        try:
+            result = self._launch(coerced_types, flat_args, coerced_args)
+        except BaseException:
+            # A launch that raised produced no results worth copying, and the
+            # staged closures hold this call's host arrays. Leaving them queued
+            # would copy this call's device buffers into them on whichever
+            # launch happens to succeed next.
+            callbacks.clear()
+            raise
 
         for callback in callbacks:
             callback()
@@ -2360,7 +2368,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
 
     def _apply_shared_memory_carveout(self, wrapped):
         carveout = self.targetoptions.get("shared_memory_carveout")
-        if carveout is None:
+        if carveout is None or wrapped._codelibrary is None:
             return
         if isinstance(carveout, str):
             carveout_map = {"default": -1, "maxl1": 0, "maxshared": 100}
@@ -3170,7 +3178,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                     return _result(reusable)
         elif self.overloads:
             reusable = self._compile_result_for(argtypes, None)
-            if reusable is not None:
+            if reusable is not None and reusable.metadata.get("cubin") is not None:
                 return _result(reusable)
 
         if not self._can_compile:
@@ -3256,7 +3264,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 if not _planner_registry._planners:
                     cres = self._cache.load_overload(sig, mlir_target.target_context)
                     if not _planner_registry._planners:
-                        if cres is not None:
+                        if cres is not None and cres.metadata.get("cubin") is not None:
                             self._cache_hits[argtypes] += 1
                             wrapped = CompileResult(cres)
                             self.overloads[argtypes] = wrapped
@@ -3385,39 +3393,58 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         from numba_cuda_mlir.mlir_optimization import optimize
         from numba_cuda_mlir import mlir_compiler
         from numba_cuda_mlir.compiler import CompileResult
+        from numba_cuda_mlir.tools import resolve_target_options
 
         argtypes, return_type = sigutils.normalize_signature(sig)
 
-        if output is not None:
-            self.targetoptions["_compile_output"] = output
-            self.targetoptions["lto"] = output == "ltoir"
-
         # Check in-memory overloads first
         if argtypes in self.overloads:
-            return self.overloads[argtypes]
+            cached = self.overloads[argtypes]
+            if output is None:
+                if (
+                    self.targetoptions.get("device", False)
+                    or cached.metadata.get("cubin") is not None
+                ):
+                    return cached
+            elif output == "ltoir" and cached.metadata.get("ltoir"):
+                return cached
+            elif output == "ptx" and cached.metadata.get("ptx"):
+                return cached
 
-        self._resolve_target_options()
+        if output is not None:
+            targetoptions = self.targetoptions.copy()
+            targetoptions["_compile_output"] = output
+            targetoptions["lto"] = output == "ltoir"
+            resolve_target_options(targetoptions)
+        else:
+            self._resolve_target_options()
+            targetoptions = self.targetoptions
+
         disk_cache_miss = False
 
         # Publish cache hits atomically with respect to planner registration.
         mlir_target.ensure_initialized()
-        with _planner_registry._lock:
-            if not _planner_registry._planners:
-                cres = self._cache.load_overload(sig, mlir_target.target_context)
+        if output is None:
+            with _planner_registry._lock:
                 if not _planner_registry._planners:
-                    if cres is not None:
-                        self._cache_hits[argtypes] += 1
-                        wrapped = CompileResult(cres)
-                        self.overloads[argtypes] = wrapped
-                        return wrapped
-                    disk_cache_miss = True
+                    cres = self._cache.load_overload(sig, mlir_target.target_context)
+                    if not _planner_registry._planners:
+                        if cres is not None and (
+                            self.targetoptions.get("device", False)
+                            or cres.metadata.get("cubin") is not None
+                        ):
+                            self._cache_hits[argtypes] += 1
+                            wrapped = CompileResult(cres)
+                            self.overloads[argtypes] = wrapped
+                            return wrapped
+                        disk_cache_miss = True
 
         # Cache miss - need to compile
         if disk_cache_miss:
             self._cache_misses[argtypes] += 1
 
         if abi_info is not None:
-            self.targetoptions["abi_info"] = abi_info
+            targetoptions["abi_info"] = abi_info
 
         self._is_compiling = True
         try:
@@ -3426,7 +3453,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                     self.py_func,
                     return_type,
                     argtypes,
-                    targetoptions=self.targetoptions,
+                    targetoptions=targetoptions,
                 )
                 optimize(cres)
 
@@ -3443,17 +3470,21 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         self._propagate_compile_callbacks(cres.metadata)
 
         # Save to cache
-        with _planner_registry._lock:
-            if not _planner_registry._planners:
-                self._cache.save_overload(sig, cres)
+        if output is None and (
+            self.targetoptions.get("device", False) or cres.metadata.get("cubin") is not None
+        ):
+            with _planner_registry._lock:
+                if not _planner_registry._planners:
+                    self._cache.save_overload(sig, cres)
 
         # Wrap in CompileResult for compatibility attributes
         wrapped = CompileResult(cres)
 
-        self._apply_shared_memory_carveout(wrapped)
+        if cres.metadata.get("cubin") is not None:
+            self._apply_shared_memory_carveout(wrapped)
 
-        # Store in overloads
-        self.overloads[argtypes] = wrapped
+        if output is None:
+            self.overloads[argtypes] = wrapped
 
         return wrapped
 

@@ -121,6 +121,15 @@ class TestSSA(SSABaseTest):
         self.check_func(foo, np.array([0.0]), 0)
         self.check_func(foo, np.array([495.0]), 10)
 
+    def test_slice_reassigned_in_loop(self):
+        @cuda.jit
+        def foo(result, x):
+            for i in range(3):
+                x = x[1:]
+            result[0] = x[0]
+
+        self.check_func(foo, np.array([0.0]), np.arange(5.0))
+
     def check_undefined_var(self, should_warn):
         @cuda.jit
         def foo(result, n):
@@ -451,7 +460,8 @@ class TestSSAViolators(NumbaCUDATestCase):
     def _violators(self, pyfunc):
         func_ir = run_frontend(pyfunc)
         cfg = compute_cfg_from_blocks(func_ir.blocks)
-        return set(_find_defs_violators(func_ir.blocks, cfg))
+        violators, _defs, _uses = _find_defs_violators(func_ir.blocks, cfg)
+        return set(violators)
 
     def test_single_def_dominating_uses(self):
         def foo(c):

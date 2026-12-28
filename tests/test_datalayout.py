@@ -40,5 +40,11 @@ def test_datalayout_declares_no_stack_alignment():
 
 def test_nvvm_reports_the_same_datalayout():
     # Read the getter off the class so this does not require libNVVM to be
-    # installed; it ignores self.
+    # installed; passing None returns the default layout.
     assert NVVM.data_layout.fget(None) == llvm_utils.NVPTX64_DATALAYOUT
+
+
+def test_datalayout_selects_legacy_layout_for_older_nvvm_ir():
+    assert llvm_utils.get_nvptx64_datalayout((2, 0, 3, 1)) == llvm_utils.NVPTX64_LEGACY_DATALAYOUT
+    assert llvm_utils.get_nvptx64_datalayout((2, 0, 3, 2)) == llvm_utils.NVPTX64_DATALAYOUT
+    assert re.search(r"-S\d", llvm_utils.NVPTX64_LEGACY_DATALAYOUT) is None

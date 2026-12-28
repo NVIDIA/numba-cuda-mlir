@@ -102,23 +102,6 @@ _FIXED_SCALAR_CLASSES = frozenset(
         np.uint64,
     )
 )
-_DISPATCHER_STATE_ATTRS = (
-    "_launch_config_lock",
-    "_launch_lock",
-    "_launch_config_overloads",
-    "_launch_config_dispatchers",
-    "_dispatch_tokens",
-    "_next_dispatch_token",
-    "_launch_config_generation",
-    "_requires_launch_config",
-    "_literal_arg_positions",
-    "_launch_config_cache_misses",
-    "_launch_config_cache_hits",
-    "_launch_config_cache_notice_emitted",
-    "_old_dispatchers",
-    "_configure_cache",
-    "_configure_cache_inflight",
-)
 
 
 def _new_dispatcher_rlock():
@@ -227,20 +210,18 @@ def _sync_cuda_array_interface_stream(arg):
     devices.get_context().create_external_stream(stream_ptr).synchronize()
 
 
-def _array_shape(arg):
+def _array_shape(arg, cai):
     shape = getattr(arg, "shape", None)
     if shape is not None:
         return tuple(shape)
 
-    cai = _cuda_array_interface(arg)
     if cai is not None:
         return tuple(cai["shape"])
 
     return None
 
 
-def _array_dtype(arg, ty=None):
-    cai = _cuda_array_interface(arg)
+def _array_dtype(arg, cai, ty=None):
     dtype = getattr(arg, "dtype", None)
     if cai is not None:
         return resolve_cuda_array_interface_dtype(cai["typestr"], dtype)
@@ -257,12 +238,11 @@ def _array_dtype(arg, ty=None):
     raise AttributeError(f"{type(arg).__name__!r} object has no dtype metadata")
 
 
-def _array_strides(arg):
+def _array_strides(arg, cai):
     strides = getattr(arg, "strides", None)
     if strides is not None:
         return tuple(strides)
 
-    cai = _cuda_array_interface(arg)
     if cai is not None:
         strides = cai.get("strides")
         if strides is not None:
@@ -271,11 +251,11 @@ def _array_strides(arg):
     return None
 
 
-def _array_layout(arg, ty=None):
+def _array_layout(arg, cai, ty=None):
     """Return the Numba array layout key for array-like runtime arguments."""
     ndim = getattr(arg, "ndim", None)
     if ndim is None:
-        shape = _array_shape(arg)
+        shape = _array_shape(arg, cai)
         if shape is None:
             if isinstance(ty, types.Array):
                 return ty.layout
@@ -284,12 +264,12 @@ def _array_layout(arg, ty=None):
     if ndim == 0:
         return "C"
 
-    strides = _array_strides(arg)
+    strides = _array_strides(arg, cai)
     if strides is None:
         return "C"
 
-    shape = _array_shape(arg)
-    itemsize = _array_dtype(arg, ty).itemsize
+    shape = _array_shape(arg, cai)
+    itemsize = _array_dtype(arg, cai, ty).itemsize
 
     c_stride = itemsize
     c_strides = []
@@ -311,8 +291,7 @@ def _array_layout(arg, ty=None):
     return "A"
 
 
-def _array_readonly(arg, ty=None):
-    cai = _cuda_array_interface(arg)
+def _array_readonly(arg, cai, ty=None):
     if cai is not None:
         _, readonly = cai["data"]
         return bool(readonly)
@@ -332,7 +311,11 @@ def _array_readonly(arg, ty=None):
 
 def _array_cache_key(arg, ty, *, runtime_type=None):
     """Return metadata that determines whether a cached array type is reusable."""
-    if _cuda_array_interface(arg) is None and hasattr(arg, "__dlpack__"):
+    # Fetched once and passed down. __cuda_array_interface__ is a property that
+    # rebuilds a dict on every read, and this runs per array argument per
+    # launch, so the helpers below take the interface rather than re-reading it.
+    cai = _cuda_array_interface(arg)
+    if cai is None and hasattr(arg, "__dlpack__"):
         # DLPack strides are element counts on the owner (e.g. torch), not
         # necessarily bytes. Re-read the capsule's effective pointer too.
         if runtime_type is None:
@@ -344,22 +327,21 @@ def _array_cache_key(arg, ty, *, runtime_type=None):
             not runtime_type.mutable,
             runtime_type.aligned,
         )
-    dtype = _array_dtype(arg, ty)
+    dtype = _array_dtype(arg, cai, ty)
     ndim = getattr(arg, "ndim", None)
     if ndim is None:
-        shape = _array_shape(arg)
+        shape = _array_shape(arg, cai)
         if shape is None:
             ndim = ty.ndim
         else:
             ndim = len(shape)
-    layout = _array_layout(arg, ty)
-    readonly = _array_readonly(arg, ty)
+    layout = _array_layout(arg, cai, ty)
+    readonly = _array_readonly(arg, cai, ty)
     from numba_cuda_mlir.array_storage import array_is_aligned
 
-    cai = _cuda_array_interface(arg)
     interface = cai if cai is not None else getattr(arg, "__array_interface__", None)
     aligned = (
-        array_is_aligned(dtype, interface["data"][0], _array_strides(arg))
+        array_is_aligned(dtype, interface["data"][0], _array_strides(arg, cai))
         if interface is not None
         else ty.aligned
     )
@@ -2005,9 +1987,13 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
     def _ensure_dispatcher_state(self):
         # ReduceMixin restore paths may bypass __init__, so recreate the new
         # mutable caches lazily before paths that append or clear them.
-        if all(hasattr(self, name) for name in _DISPATCHER_STATE_ATTRS) and (
-            "configure" in self.__dict__
-        ):
+        #
+        # Gated on one flag rather than probing every attribute: this runs on
+        # each launch, and the full probe is sixteen hasattr calls through a
+        # generator to answer a question that only changes once. A restore path
+        # that bypasses __init__ does not set the flag either, so it still
+        # takes the slow path. Nothing ever deletes these attributes.
+        if self.__dict__.get("_dispatcher_state_ready"):
             return
 
         with _DISPATCHER_STATE_BOOTSTRAP_LOCK:
@@ -2042,6 +2028,9 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 self._configure_cache_inflight = {}
             if "configure" not in self.__dict__:
                 self.configure = _ConfigureProxy(self)
+            # Set last: everything above is in place, so later launches can
+            # skip the whole block on one dict lookup.
+            self._dispatcher_state_ready = True
 
     def _clear_configure_cache(self):
         self._ensure_dispatcher_state()

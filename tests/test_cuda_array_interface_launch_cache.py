@@ -302,3 +302,36 @@ def test_cuda_array_interface_launch_tracks_string_record_dtype():
         output = cuda.device_array(3, dtype=np.float32)
         configured(records, output)
         np.testing.assert_allclose(output.copy_to_host(), host["f0"] + host["f1"])
+
+
+def test_array_cache_key_reads_cuda_array_interface_once():
+    from numba_cuda_mlir.descriptor import _array_cache_key
+    from numba_cuda_mlir.numba_cuda import types
+
+    base = cuda.device_array((4, 3), dtype=np.float32)
+    reads = [0]
+
+    class CountingCaiArray:
+        @property
+        def __cuda_array_interface__(self):
+            reads[0] += 1
+            return base.__cuda_array_interface__
+
+    arr = CountingCaiArray()
+    expected_ty = types.Array(types.float32, 2, "C")
+    key = _array_cache_key(arr, expected_ty)
+    assert key == (np.dtype(np.float32), 2, "C", False, True)
+    assert reads[0] == 1
+
+
+def test_ensure_dispatcher_state_restores_without_init():
+    from numba_cuda_mlir.descriptor import MLIRDispatcher
+
+    # Simulate a ReduceMixin restore path that bypasses __init__.
+    restored = object.__new__(MLIRDispatcher)
+    assert not restored.__dict__.get("_dispatcher_state_ready")
+    restored._ensure_dispatcher_state()
+    assert restored.__dict__.get("_dispatcher_state_ready") is True
+    assert "configure" in restored.__dict__
+    assert isinstance(restored._configure_cache, dict)
+    assert isinstance(restored._launch_config_overloads, dict)

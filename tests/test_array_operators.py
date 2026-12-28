@@ -233,11 +233,12 @@ def test_local_arrays_of_incompatible_shapes():
         kernel[1, 1](np.zeros(1))
 
 
-def test_argument_arrays_of_incompatible_shapes():
+@pytest.mark.parametrize("size_a, size_b", [(4, 3), (3, 4)])
+def test_argument_arrays_of_incompatible_shapes(size_a, size_b):
     @cuda.jit(debug=True, opt=False)
     def kernel(a, b, out):
         r = a + b
         out[0] = r[0]
 
     with pytest.raises(ValueError):
-        kernel[1, 1](np.ones(4), np.ones(3), np.zeros(1))
+        kernel[1, 1](np.ones(size_a), np.ones(size_b), np.zeros(1))

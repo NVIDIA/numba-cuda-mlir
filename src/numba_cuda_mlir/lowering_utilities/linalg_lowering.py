@@ -106,24 +106,26 @@ def _broadcast_shapes(mlir_lower, shapes, rank):
     extents = []
     for k in range(rank):
         dims = [shape[k + len(shape) - rank] for shape in shapes if k + len(shape) >= rank]
-        static = {d for d in dims if isinstance(d, int) and d != 1}
-        dynamic = [d for d in dims if not isinstance(d, int)]
-        if len(static) > 1:
-            compatible.append(arith.constant(T.bool(), False))
-        if static:
-            # The smallest of incompatible extents keeps every read in bounds.
-            extent = min(static)
-        elif dynamic:
-            extent = dynamic[0]
-            for d in dynamic[1:]:
-                extent = arith.select(arith.cmpi(arith.CmpIPredicate.eq, d, one), extent, d)
+        if len(dims) == 1:
+            extents.append(dims[0])
+            continue
+        a, b = dims
+        # Incompatible extents take the smaller one, so that every read stays in bounds.
+        if isinstance(a, int) and a == 1:
+            extent = b
+        elif isinstance(b, int) and b == 1:
+            extent = a
+        elif isinstance(a, int) and isinstance(b, int):
+            extent = min(a, b)
+            if a != b:
+                compatible.append(arith.constant(T.bool(), False))
         else:
-            extent = 1
-        if len(dims) > 1:
-            for d in dynamic:
-                is_one = arith.cmpi(arith.CmpIPredicate.eq, d, one)
-                is_extent = arith.cmpi(arith.CmpIPredicate.eq, d, index_of(extent))
-                compatible.append(arith.ori(is_one, is_extent))
+            a, b = index_of(a), index_of(b)
+            a_is_one = arith.cmpi(arith.CmpIPredicate.eq, a, one)
+            b_is_one = arith.cmpi(arith.CmpIPredicate.eq, b, one)
+            same = arith.cmpi(arith.CmpIPredicate.eq, a, b)
+            compatible.append(arith.ori(arith.ori(a_is_one, b_is_one), same))
+            extent = arith.select(a_is_one, b, arith.select(b_is_one, a, arith.minui(a, b)))
         extents.append(extent)
     if compatible:
         incompatible = arith.xori(
@@ -141,9 +143,9 @@ def _broadcast_input(array, shape, extents):
     """
     The tensor that reads an array operand and its indexing map onto the result.
 
-    Missing and static size-1 dimensions broadcast through the map. A dynamic dimension that
-    another operand also has goes through a view, with stride 0 where its extent is 1, so
-    that the array is not copied.
+    Missing and static size-1 dimensions broadcast through the map. A dimension that may
+    differ from its extent goes through a view of the extent's size, with stride 0 where a
+    dynamic dimension is 1, so that the array is not copied.
     """
     rank = len(extents)
     lead = rank - len(shape)
@@ -156,7 +158,7 @@ def _broadcast_input(array, shape, extents):
             exprs.append(ir.AffineConstantExpr.get(0))
         else:
             exprs.append(ir.AffineDimExpr.get(lead + i))
-        if size is extent or static and (size == 1 or size == extent):
+        if size is extent or static and (size == 1 or isinstance(extent, int) and size == extent):
             sizes.append(size)
             steps.append(1)
             continue

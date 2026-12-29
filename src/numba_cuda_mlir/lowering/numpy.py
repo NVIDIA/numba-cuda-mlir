@@ -2715,18 +2715,18 @@ def np_rad2deg_array_to_array_cg(builder, target, args, kwargs):
 @lower(operator.truediv, types.Array, types.Number)
 @lower(operator.truediv, types.Number, types.Array)
 def operator_truediv_array_lower(builder, target, args, kwargs):
-    """Lower operator.truediv for arrays by using linalg.div"""
+    """Lower operator.truediv for arrays"""
     target_type = builder.get_numba_type(target.name)
-    lower_np_binop(builder, target, target_type, args, linalg.div)
+    lower_np_binop(builder, target, target_type, args, operator.truediv)
 
 
 @lower(operator.itruediv, types.Array, types.Array)
 @lower(operator.itruediv, types.Array, types.Number)
 @lower(operator.itruediv, types.Number, types.Array)
 def operator_itruediv_array_lower(builder, target, args, kwargs):
-    """Lower operator.itruediv for arrays by using linalg.div"""
+    """Lower operator.itruediv for arrays"""
     target_type = builder.get_numba_type(target.name)
-    lower_np_binop(builder, target, target_type, args, linalg.div)
+    lower_np_binop(builder, target, target_type, args, operator.truediv)
 
 
 def _negate(value):
@@ -2942,7 +2942,7 @@ def np_add_scalar_lower(builder, target, args, kwargs):
 def np_add_array_lower(builder, target, args, kwargs):
     """Lower np.add for arrays"""
     target_type = builder.get_numba_type(target.name)
-    lower_np_binop(builder, target, target_type, args, linalg.add)
+    lower_np_binop(builder, target, target_type, args, operator.add)
 
 
 @lower(np.subtract, types.Number, types.Number)
@@ -2965,7 +2965,7 @@ def np_subtract_scalar_lower(builder, target, args, kwargs):
 def np_subtract_array_lower(builder, target, args, kwargs):
     """Lower np.subtract for arrays"""
     target_type = builder.get_numba_type(target.name)
-    lower_np_binop(builder, target, target_type, args, linalg.sub)
+    lower_np_binop(builder, target, target_type, args, operator.sub)
 
 
 @lower(np.multiply, types.Number, types.Number)
@@ -2988,7 +2988,7 @@ def np_multiply_scalar_lower(builder, target, args, kwargs):
 def np_multiply_array_lower(builder, target, args, kwargs):
     """Lower np.multiply for arrays"""
     target_type = builder.get_numba_type(target.name)
-    lower_np_binop(builder, target, target_type, args, linalg.mul)
+    lower_np_binop(builder, target, target_type, args, operator.mul)
 
 
 @lower(np.divide, types.Number, types.Number)
@@ -3028,7 +3028,7 @@ def np_divide_scalar_lower(builder, target, args, kwargs):
 def np_divide_array_lower(builder, target, args, kwargs):
     """Lower np.divide for arrays"""
     target_type = builder.get_numba_type(target.name)
-    lower_np_binop(builder, target, target_type, args, linalg.div)
+    lower_np_binop(builder, target, target_type, args, operator.truediv)
 
 
 @lower(np.negative, types.Array)
@@ -3195,7 +3195,7 @@ def np_dot_scalar_lower(builder, target, args, kwargs):
 def np_dot_scalar_array_lower(builder, target, args, kwargs):
     """Lower np.dot for scalar * array"""
     target_type = builder.get_numba_type(target.name)
-    lower_np_binop(builder, target, target_type, args, linalg.mul)
+    lower_np_binop(builder, target, target_type, args, operator.mul)
 
 
 @lower(np.dot, types.Array, types.Array)

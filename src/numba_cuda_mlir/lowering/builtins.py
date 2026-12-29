@@ -6,7 +6,6 @@ import math as builtin_math
 import operator
 from numba_cuda_mlir.lowering_utilities import (
     DeferredMethodCall,
-    type_conversions,
     convert,
     constant,
     numpy_implicit_type_promotion,
@@ -14,7 +13,6 @@ from numba_cuda_mlir.lowering_utilities import (
     memref_to_value_tensor,
     value_tensor_to_storage_memref,
     broadcast_shapes_for_binary_op,
-    index_of,
     tensor_to_memref,
     simple_scalar_conversion_op,
     expensive_coerce_tensor_type,
@@ -388,102 +386,24 @@ def lower_broadcasted_binary(builder, target, args, kwargs):
 
 @ufunc_registry.register(operator.floordiv)
 @lower(operator.floordiv, types.Array, types.Array)
+@lower(operator.floordiv, types.Array, types.Number)
+@lower(operator.floordiv, types.Number, types.Array)
 def lower_broadcasted_floor_division(builder, target, args, kwargs):
-    from numba_cuda_mlir._mlir.dialects import linalg, shape, tensor
+    from numba_cuda_mlir.lowering_utilities.linalg_lowering import lower_np_binop
 
     trace()
-
     target_type = builder.get_numba_type(target.name)
-    result_value_type = builder.get_value_type(target_type.dtype)
-    compute_type = result_value_type
-    if isinstance(result_value_type, ir.FloatType):
-        compute_type = type_conversions.integer_of_width(result_value_type.width)
-        compute_type = type_conversions.to_mlir_type(compute_type)
-
-    lhs_arg, rhs_arg = args
-    lhs_type = builder.get_numba_type(lhs_arg.name)
-    rhs_type = builder.get_numba_type(rhs_arg.name)
-    lhs = builder.load_var(lhs_arg)
-    rhs = builder.load_var(rhs_arg)
-    if isinstance(lhs_type, types.Array):
-        lhs = memref_to_value_tensor(lhs_type, lhs)
-    if isinstance(rhs_type, types.Array):
-        rhs = memref_to_value_tensor(rhs_type, rhs)
-
-    lhs, rhs = broadcast_shapes_for_binary_op(lhs, rhs, builder)
-    lhs = expensive_coerce_tensor_type(lhs, compute_type)
-    rhs = expensive_coerce_tensor_type(rhs, compute_type)
-    sh = shape.shape_of(lhs)
-    dims = [shape.get_extent(sh, index_of(i)) for i in range(lhs.type.rank)]
-    result_type = T.tensor(*lhs.type.shape, result_value_type)
-    empty = tensor.empty(sizes=dims, element_type=result_value_type)
-
-    lhs_conv, rhs_conv = (
-        simple_scalar_conversion_op(lhs.type.element_type, compute_type),
-        simple_scalar_conversion_op(rhs.type.element_type, compute_type),
-    )
-    lhs_etype, rhs_etype = lhs.type.element_type, rhs.type.element_type
-
-    @linalg.map(
-        result=[result_type],
-        inputs=[lhs, rhs],
-        init=empty,
-    )
-    def casted_div(lhs: lhs_etype, rhs: rhs_etype, init: result_value_type):
-        lhs, rhs = lhs_conv(lhs), rhs_conv(rhs)
-        result = arith.divsi(lhs, rhs)
-        return convert(result, result_value_type)
-
-    result = value_tensor_to_storage_memref(target_type, casted_div)
-    builder.store_var(target, result)
+    lower_np_binop(builder, target, target_type, args, operator.floordiv)
 
 
 @ufunc_registry.register(operator.truediv)
 @lower(operator.truediv, types.Array, types.Array)
 def lower_broadcasted_div(builder, target, args, kwargs):
-    from numba_cuda_mlir._mlir.dialects import linalg, shape, tensor
+    from numba_cuda_mlir.lowering_utilities.linalg_lowering import lower_np_binop
 
     trace()
-
     target_type = builder.get_numba_type(target.name)
-    result_value_type = builder.get_value_type(target_type.dtype)
-    assert isinstance(result_value_type, ir.FloatType)
-
-    lhs_arg, rhs_arg = args
-    lhs_type = builder.get_numba_type(lhs_arg.name)
-    rhs_type = builder.get_numba_type(rhs_arg.name)
-    lhs = builder.load_var(lhs_arg)
-    rhs = builder.load_var(rhs_arg)
-    if isinstance(lhs_type, types.Array):
-        lhs = memref_to_value_tensor(lhs_type, lhs)
-    if isinstance(rhs_type, types.Array):
-        rhs = memref_to_value_tensor(rhs_type, rhs)
-
-    lhs, rhs = broadcast_shapes_for_binary_op(lhs, rhs, builder)
-    lhs = expensive_coerce_tensor_type(lhs, result_value_type)
-    rhs = expensive_coerce_tensor_type(rhs, result_value_type)
-    sh = shape.shape_of(lhs)
-    dims = [shape.get_extent(sh, index_of(i)) for i in range(lhs.type.rank)]
-    result_type = T.tensor(*lhs.type.shape, result_value_type)
-    empty = tensor.empty(sizes=dims, element_type=result_value_type)
-
-    lhs_conv, rhs_conv = (
-        simple_scalar_conversion_op(lhs.type.element_type, result_value_type),
-        simple_scalar_conversion_op(rhs.type.element_type, result_value_type),
-    )
-    lhs_etype, rhs_etype = lhs.type.element_type, rhs.type.element_type
-
-    @linalg.map(
-        result=[result_type],
-        inputs=[lhs, rhs],
-        init=empty,
-    )
-    def casted_div(lhs: lhs_etype, rhs: rhs_etype, init: result_value_type):
-        lhs, rhs = lhs_conv(lhs), rhs_conv(rhs)
-        return arith.divf(lhs, rhs)
-
-    result = value_tensor_to_storage_memref(target_type, casted_div)
-    builder.store_var(target, result)
+    lower_np_binop(builder, target, target_type, args, operator.truediv)
 
 
 @lower(int, types.Number)
@@ -718,72 +638,66 @@ def lower_number_bit_count(_, builder, target, num):
 @lower(operator.add, types.Array, types.Number)
 @lower(operator.add, types.Number, types.Array)
 def operator_add_array_lower(builder, target, args, kwargs):
-    """Lower operator.add for arrays by using linalg.add"""
-    from numba_cuda_mlir._mlir.dialects import linalg
+    """Lower operator.add for arrays"""
     from numba_cuda_mlir.lowering_utilities.linalg_lowering import lower_np_binop
 
     target_type = builder.get_numba_type(target.name)
-    lower_np_binop(builder, target, target_type, args, linalg.add)
+    lower_np_binop(builder, target, target_type, args, operator.add)
 
 
 @lower(operator.iadd, types.Array, types.Array)
 @lower(operator.iadd, types.Array, types.Number)
 @lower(operator.iadd, types.Number, types.Array)
 def operator_iadd_array_lower(builder, target, args, kwargs):
-    """Lower operator.iadd for arrays by using linalg.add"""
-    from numba_cuda_mlir._mlir.dialects import linalg
+    """Lower operator.iadd for arrays"""
     from numba_cuda_mlir.lowering_utilities.linalg_lowering import lower_np_binop
 
     target_type = builder.get_numba_type(target.name)
-    lower_np_binop(builder, target, target_type, args, linalg.add)
+    lower_np_binop(builder, target, target_type, args, operator.add)
 
 
 @lower(operator.sub, types.Array, types.Array)
 @lower(operator.sub, types.Array, types.Number)
 @lower(operator.sub, types.Number, types.Array)
 def operator_sub_array_lower(builder, target, args, kwargs):
-    """Lower operator.sub for arrays by using linalg.sub"""
-    from numba_cuda_mlir._mlir.dialects import linalg
+    """Lower operator.sub for arrays"""
     from numba_cuda_mlir.lowering_utilities.linalg_lowering import lower_np_binop
 
     target_type = builder.get_numba_type(target.name)
-    lower_np_binop(builder, target, target_type, args, linalg.sub)
+    lower_np_binop(builder, target, target_type, args, operator.sub)
 
 
 @lower(operator.isub, types.Array, types.Array)
 @lower(operator.isub, types.Array, types.Number)
 @lower(operator.isub, types.Number, types.Array)
 def operator_isub_array_lower(builder, target, args, kwargs):
-    """Lower operator.isub for arrays by using linalg.sub"""
-    from numba_cuda_mlir._mlir.dialects import linalg
+    """Lower operator.isub for arrays"""
     from numba_cuda_mlir.lowering_utilities.linalg_lowering import lower_np_binop
 
     target_type = builder.get_numba_type(target.name)
-    lower_np_binop(builder, target, target_type, args, linalg.sub)
+    lower_np_binop(builder, target, target_type, args, operator.sub)
 
 
 @lower(operator.mul, types.Array, types.Array)
 @lower(operator.mul, types.Array, types.Number)
 @lower(operator.mul, types.Number, types.Array)
 def operator_mul_array_lower(builder, target, args, kwargs):
-    """Lower operator.mul for arrays by using linalg.mul"""
-    from numba_cuda_mlir._mlir.dialects import linalg
+    """Lower operator.mul for arrays"""
     from numba_cuda_mlir.lowering_utilities.linalg_lowering import lower_np_binop
 
     target_type = builder.get_numba_type(target.name)
-    lower_np_binop(builder, target, target_type, args, linalg.mul)
+    lower_np_binop(builder, target, target_type, args, operator.mul)
 
 
 @lower(operator.imul, types.Array, types.Array)
 @lower(operator.imul, types.Array, types.Number)
 @lower(operator.imul, types.Number, types.Array)
 def operator_imul_array_lower(builder, target, args, kwargs):
-    """Lower operator.imul for arrays by using linalg.mul"""
-    from numba_cuda_mlir._mlir.dialects import linalg
+    """Lower operator.imul for arrays"""
     from numba_cuda_mlir.lowering_utilities.linalg_lowering import lower_np_binop
 
     target_type = builder.get_numba_type(target.name)
-    lower_np_binop(builder, target, target_type, args, linalg.mul)
+    lower_np_binop(builder, target, target_type, args, operator.mul)
 
 
 @lower(operator.neg, types.Number)

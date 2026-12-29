@@ -4,9 +4,10 @@
 version: 2
 updates:
   - package-ecosystem: github-actions
+    # "/" only covers .github/workflows; the glob adds the composite actions.
     directories:
       - /
-      - /.github/actions/setup-hardened-python
+      - /.github/actions/*
     schedule:
       interval: "monthly"
       time: "09:00"

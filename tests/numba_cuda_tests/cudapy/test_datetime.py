@@ -20,7 +20,7 @@ class TestCudaDateTime(NumbaCUDATestCase):
                 delta[i] = end[i] - start[i]
 
         arr1 = np.arange("2005-02", "2006-02", dtype="datetime64[D]")
-        arr2 = arr1 + np.random.randint(0, 10000, arr1.size)
+        arr2 = arr1 + np.random.randint(0, 10000, arr1.size).astype("timedelta64[D]")
         delta = np.zeros_like(arr1, dtype="timedelta64[D]")
 
         foo[1, 32](arr1, arr2, delta)
@@ -55,7 +55,7 @@ class TestCudaDateTime(NumbaCUDATestCase):
             return end - start
 
         arr1 = np.arange("2005-02", "2006-02", dtype="datetime64[D]")
-        arr2 = arr1 + np.random.randint(0, 10000, arr1.size)
+        arr2 = arr1 + np.random.randint(0, 10000, arr1.size).astype("timedelta64[D]")
 
         delta = timediff(arr1, arr2)
 
@@ -98,7 +98,7 @@ class TestCudaDateTime(NumbaCUDATestCase):
             out[0] = end - start
 
         arr1 = np.arange("2005-02", "2006-02", dtype="datetime64[D]")
-        arr2 = arr1 + np.random.randint(0, 10000, arr1.size)
+        arr2 = arr1 + np.random.randint(0, 10000, arr1.size).astype("timedelta64[D]")
 
         delta = timediff(arr1, arr2)
 

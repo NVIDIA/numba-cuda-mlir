@@ -320,6 +320,8 @@ class BaseFunction(Callable):
                     if sig is not None:
                         self._impl_keys[sig.args] = temp.get_impl_key(sig)
                         self._depth -= 1
+                        # Delete the failures so that Python can free this frame at once.
+                        del failures
                         return sig
                     else:
                         registered_sigs = getattr(temp, "cases", None)

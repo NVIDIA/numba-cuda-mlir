@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from numba_cuda_mlir import cuda
+from numba_cuda_mlir.numba_cuda.types import float32
 import numpy as np
 import logging
 import pytest
@@ -114,6 +115,26 @@ def test_range_reuse():
     out = cuda.to_device(np.zeros(1, dtype=np.int64))
     compute[1, 1](out, 4)
     assert out.copy_to_host()[0] == 48
+
+
+def test_range_holding_loop_keeps_local_array_out_of_local_memory():
+    def k(x, res):
+        buf = cuda.local.array(105, np.float32)
+        for i in range(105):
+            buf[i] = x[i]
+        acc = np.float32(0.0)
+        for i in range(105):
+            for j in range(1):
+                acc += buf[i + j]
+        res[0] = acc
+
+    ptx, _ = cuda.compile_ptx(k, (float32[::1], float32[::1]), cc=(8, 9))
+    assert "__local_depot" not in ptx
+
+    x = np.arange(105, dtype=np.float32)
+    res = cuda.to_device(np.zeros(1, dtype=np.float32))
+    cuda.jit(k)[1, 1](cuda.to_device(x), res)
+    assert res.copy_to_host()[0] == x.sum()
 
 
 if __name__ == "__main__":

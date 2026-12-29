@@ -553,27 +553,6 @@ class NumpyDotTemplate(AbstractTemplate):
         return None
 
 
-@registry.register_global(np.transpose)
-class NumpyTransposeTemplate(AbstractTemplate):
-    """Typing template for np.transpose"""
-
-    def generic(self, args, kws):
-        if len(args) != 1:
-            return None
-
-        x = args[0]
-
-        if isinstance(x, types.Array):
-            if ArrayStorageLayout(x).byte_addressed:
-                layout = {"C": "F", "F": "C"}.get(x.layout, "A") if x.ndim > 1 else x.layout
-                restype = x.copy(layout=layout)
-            else:
-                restype = types.Array(dtype=x.dtype, ndim=x.ndim, layout=x.layout)
-            return signature(restype, x)
-
-        return None
-
-
 # ============================================================================
 # NumPy Reduction and Statistical Functions
 # ============================================================================

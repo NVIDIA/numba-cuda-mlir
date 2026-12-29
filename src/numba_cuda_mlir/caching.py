@@ -110,6 +110,8 @@ class MLIRCacheImpl(CacheImpl):
         link = targetoptions.get("link", [])
         if link:
             raise RuntimeError("Cannot pickle CUDACodeLibrary with linking files")
+        if cres.metadata.get("setup_callbacks") or cres.metadata.get("teardown_callbacks"):
+            return False
         return True
 
 

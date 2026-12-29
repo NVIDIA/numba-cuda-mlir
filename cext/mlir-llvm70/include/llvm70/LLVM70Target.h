@@ -121,6 +121,7 @@ private:
   LLVMMetadataRef diSubroutineType = nullptr;
   llvm::StringMap<LLVMMetadataRef> diFileCache;
   LLVMMetadataRef currentSubprogram = nullptr;
+  llvm::StringRef currentSubprogramFile;
   // Translated DI types.
   llvm::DenseMap<mlir::Attribute, LLVMMetadataRef> diTypeCache;
   // Composites whose members are still being translated, keyed by their

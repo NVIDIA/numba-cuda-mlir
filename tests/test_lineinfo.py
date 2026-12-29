@@ -11,8 +11,12 @@ With lineinfo=True: PTX must contain .file referencing source file and
 import inspect
 import os
 
+import pytest
+
 from numba_cuda_mlir import cuda
 from numba_cuda_mlir import types, compiler, testing
+
+from lineinfo_usecases import helper_scale_offset
 
 
 def k(x: cuda.DeviceNDArray):
@@ -75,6 +79,35 @@ def test_ptx_lineinfo_device_function():
         f"""
         CHECK-DAG: .file\t[[file_id:[0-9]+]] "{{{{.*}}}}{src_name}"
         CHECK-DAG: .loc\t[[file_id]] {stmt_line}
+        """,
+        ptx,
+    )
+
+
+def kernel_calling_helper(x):
+    x[0] = helper_scale_offset(x[0])
+
+
+@pytest.mark.parametrize("cc", [(8, 0), (10, 0)], ids=["sm_80", "sm_100"])
+def test_ptx_lineinfo_multiple_source_files(cc):
+    """Check that compile_ptx attributes lines inlined from another file to that file."""
+    ptx, _ = compiler.compile_ptx(
+        kernel_calling_helper,
+        types.void(types.float32[:]),
+        lineinfo=True,
+        cc=cc,
+    )
+    kernel_name = os.path.basename(inspect.getsourcefile(kernel_calling_helper))
+    helper_name = os.path.basename(inspect.getsourcefile(helper_scale_offset.py_func))
+
+    # Match any helper line, because the optimizer may drop some of them.
+    testing.filecheck(
+        f"""
+        CHECK-LABEL: .entry {{{{.*}}}}kernel_calling_helper
+        CHECK-DAG: .file\t[[kernel_id:[0-9]+]] "{{{{.*}}}}{kernel_name}"
+        CHECK-DAG: .file\t[[helper_id:[0-9]+]] "{{{{.*}}}}{helper_name}"
+        CHECK-DAG: .loc\t[[helper_id]] {{{{[0-9]+}}}}
+        CHECK-DAG: .loc\t[[kernel_id]] {{{{[0-9]+}}}}
         """,
         ptx,
     )

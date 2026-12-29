@@ -372,6 +372,10 @@ void MLIRToLLVM70::setDebugLocFromOp(Operation *op) {
   }
 
   LLVMMetadataRef scope = currentSubprogram ? currentSubprogram : diCompileUnit;
+  // Give lines inlined from another file a scope that names that file.
+  if (currentSubprogram && filename != currentSubprogramFile)
+    scope = b.createDILexicalBlockFile(currentSubprogram,
+                                       getOrCreateDIFile(filename));
   b.setDebugLocation(line, col, scope);
 }
 
@@ -581,9 +585,9 @@ llvm::Error MLIRToLLVM70::translateFuncOp(Operation *op) {
   // Attach debug info subprogram to this function.
   if (diCompileUnit) {
     auto [filename, line, col] = extractFileLineCol(funcOp.getLoc());
-    LLVMMetadataRef diFile =
-        filename.empty() ? getOrCreateDIFile("llvm70_module")
-                         : getOrCreateDIFile(filename);
+    llvm::StringRef subprogramFile =
+        filename.empty() ? "llvm70_module" : filename;
+    LLVMMetadataRef diFile = getOrCreateDIFile(subprogramFile);
     // Retrieve source name from subprogram, if any.
     std::string linkageName = funcOp.getName().str();
     llvm::StringRef name = linkageName;
@@ -594,6 +598,7 @@ llvm::Error MLIRToLLVM70::translateFuncOp(Operation *op) {
         diFile, name.data(), name.size(), linkageName.c_str(),
         linkageName.size(), diFile, line ? line : 1, diSubroutineType);
     b.setSubprogram(fn, currentSubprogram);
+    currentSubprogramFile = subprogramFile;
   }
 
   // Create basic blocks (forward pass for branch targets)

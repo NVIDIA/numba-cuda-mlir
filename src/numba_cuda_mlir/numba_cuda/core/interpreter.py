@@ -1389,6 +1389,9 @@ class Interpreter:
             peepholes.append(peep_hole_fuse_dict_add_updates)
 
         post_processed_ir = self.post_process(peepholes, func_ir)
+        from numba_cuda_mlir.device_closures import annotate_closure_captures
+
+        annotate_closure_captures(post_processed_ir)
 
         return post_processed_ir
 

@@ -133,3 +133,40 @@ class PostInlineWholeFunctionPlanners(FunctionPass):
 
     def run_pass(self, state):
         return _planner_registry.apply(state)
+
+
+def define_mlir_untyped_pipeline(state, name="untyped", *, run_planners=True):
+    from numba_cuda_mlir.device_closures import ConvertDeviceClosures
+    from numba_cuda_mlir.numba_cuda.compiler import DefaultPassBuilder
+    from numba_cuda_mlir.numba_cuda.core.compiler_machinery import PassManager
+    from numba_cuda_mlir.numba_cuda.core.untyped_passes import (
+        LiteralUnroll,
+        MakeFunctionToJitFunction,
+        RewriteSemanticConstants,
+    )
+
+    pm = PassManager(name)
+    for implementation, description in DefaultPassBuilder.define_untyped_pipeline(state).passes:
+        if implementation is MakeFunctionToJitFunction:
+            pm.add_pass(ConvertDeviceClosures, "lift escaping device closures")
+
+        if implementation is LiteralUnroll:
+            implementation = NumbaCudaMlirLiteralUnroll
+        elif implementation is InlineInlinables:
+            implementation = NumbaCudaMlirInlineInlinables
+        pm.add_pass(implementation, description)
+
+        if implementation is NumbaCudaMlirInlineInlinables:
+            if run_planners:
+                pm.add_pass(
+                    PostInlineWholeFunctionPlanners,
+                    "post-inline whole-function extension planners",
+                )
+            # An inlined device function's parameters are now locals of the caller, which
+            # the rewrite before inlining never saw. Fold their len()/ndim again so the
+            # dead branch pruning that follows inlining can drop a branch that does not
+            # type-check for the actual arguments (#109).
+            if not state.flags.no_rewrites:
+                pm.add_pass(RewriteSemanticConstants, "rewrite semantic constants after inlining")
+    pm.finalize()
+    return pm

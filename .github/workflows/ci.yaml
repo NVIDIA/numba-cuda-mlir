@@ -374,6 +374,7 @@ jobs:
       - test-expensive-linux-64
       - test-expensive-linux-aarch64
       - test-cuda-gdb-linux-64
+      - test-cuda-gdb-linux-64-blackwell
       - test-cuda-gdb-linux-aarch64
       - build-docs
       # - coverage-report
@@ -419,6 +420,7 @@ jobs:
           check_result "test-expensive-linux-64"         "$expected" "${{ needs.test-expensive-linux-64.result }}"
           check_result "test-expensive-linux-aarch64"    "$expected" "${{ needs.test-expensive-linux-aarch64.result }}"
           check_result "test-cuda-gdb-linux-64"          "$expected" "${{ needs.test-cuda-gdb-linux-64.result }}"
+          check_result "test-cuda-gdb-linux-64-blackwell" "$expected" "${{ needs.test-cuda-gdb-linux-64-blackwell.result }}"
           check_result "test-cuda-gdb-linux-aarch64"     "$expected" "${{ needs.test-cuda-gdb-linux-aarch64.result }}"
 
           [[ "$status" == "success" ]]

@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+from itertools import product
 import sys
 
 if sys.version_info >= (3, 12):
@@ -43,7 +44,7 @@ from numba_cuda_mlir.lowering_utilities.type_conversions import (
 )
 from numba_cuda_mlir.descriptor import MLIRTargetContext
 from numba_cuda_mlir.mlir_lowering import MLIRLower
-from numba_cuda_mlir._mlir.dialects import arith, builtin, func, memref, gpu, nvvm, llvm
+from numba_cuda_mlir._mlir.dialects import arith, builtin, func, math, memref, gpu, nvvm, llvm
 from numba_cuda_mlir._mlir.extras import types as T
 import numba_cuda_mlir._mlir.ir as ir
 from numba_cuda_mlir.lowering_registry import LoweringRegistry
@@ -953,26 +954,76 @@ def register_syncthreads_variants():
 register_syncthreads_variants()
 
 
-def register_vote_sync_lowerings():
-    from numba_cuda_mlir import cuda
-    from numba_cuda_mlir._mlir.dialects import nvvm, arith
-    from numba_cuda_mlir._mlir.ir import IntegerType
+def _prepare_warp_mask(builder: MLIRLower, mask_var):
+    """Normalize a warp-collective lane mask to the 32-bit integer NVVM expects.
 
+    Warp-sync instructions (``vote_sync``, ``match_sync``) take a 32-bit
+    bitmask identifying which lanes in the 32-thread warp participate. Narrow
+    integer masks are widened (preserving signedness) and 64-bit masks are
+    truncated to ``i32``.
+    """
+    mask = builder.load_var(mask_var)
+    mask_type = builder.get_numba_type(mask_var)
+    return convert(
+        mask,
+        T.i32(),
+        signed=get_conversion_signedness(mask_type, types.int32),
+    )
+
+
+def _prepare_match_sync_value(builder: MLIRLower, value_var):
+    """Pack a ``match_sync`` operand into the untyped 32- or 64-bit register NVVM expects.
+
+    PTX ``match.{any,all}.sync`` compares raw 32- or 64-bit bit patterns across
+    participating lanes without interpreting them numerically:
+
+    - Floats (f16/f32/f64) are bitcast to integer bits of the same width so raw
+      IEEE-754 equality is preserved (``+0.0 != -0.0`` and identical NaN bit
+      patterns match); 16-bit float bits are zero-extended to ``i32``.
+    - Narrow integers and booleans (width < 32) are widened to ``i32``
+      respecting Numba signedness.
+    - 32- and 64-bit integers are passed through directly.
+    """
+    value = builder.load_var(value_var)
+    val_type = value.type
+    if isinstance(val_type, ir.FloatType):
+        bits_type = ir.IntegerType.get_signless(val_type.width)
+        bits = arith.bitcast(out=bits_type, in_=value)
+        if val_type.width < 32:
+            bits = arith.extui(out=T.i32(), in_=bits)
+        return bits
+    if isinstance(val_type, ir.IntegerType):
+        if val_type.width in (32, 64):
+            return value
+        if val_type.width < 32:
+            val_numba_type = builder.get_numba_type(value_var)
+            return convert(
+                value,
+                T.i32(),
+                signed=get_conversion_signedness(val_numba_type, types.int32),
+            )
+    raise InternalCompilerError(
+        f"match_sync value must lower to an integer or float MLIR type of width <= 64, got {val_type}"
+    )
+
+
+def register_vote_sync_lowerings():
     def _prepare_vote_sync_args(builder: MLIRLower, args):
-        """Prepare mask and predicate for vote_sync operations."""
-        mask = builder.load_var(args[0])
+        """Normalize ``(mask, predicate)`` for ``nvvm.vote_sync``.
+
+        Converts the lane mask to ``i32`` and converts any integer predicate to
+        a 1-bit truth value (``pred != 0``) so each participating lane casts a
+        boolean vote.
+        """
+        mask = _prepare_warp_mask(builder, args[0])
         pred = builder.load_var(args[1])
 
-        i32_type = IntegerType.get_signless(32)
-
-        # Convert mask to i32 if needed
-        if mask.type != i32_type:
-            mask = arith.trunci(i32_type, mask)
-
-        # Convert predicate to i1 if needed
-        pred_type = builder.get_numba_type(args[1])
-        if not isinstance(pred_type, types.Boolean):
-            zero = arith.constant(result=pred.type, value=0)
+        if not isinstance(pred.type, ir.IntegerType):
+            raise InternalCompilerError(
+                f"vote_sync predicate must lower to an integer MLIR type, got {pred.type}"
+            )
+        if pred.type != T.bool():
+            zero = constant(0, pred.type)
             pred = arith.cmpi(arith.CmpIPredicate.ne, pred, zero)
 
         return mask, pred
@@ -999,55 +1050,41 @@ def register_vote_sync_lowerings():
         (cuda.any_sync, nvvm.VoteSyncKind.any),
         (cuda.eq_sync, nvvm.VoteSyncKind.uni),
     ]:
-        lower(intrin, types.Integer, types.Any)(make_vote_sync_predicate_lowering(kind))
+        lowering = make_vote_sync_predicate_lowering(kind)
+        for pred_type in (types.Integer, types.Boolean):
+            lower(intrin, types.Integer, pred_type)(lowering)
 
-    lower(cuda.ballot_sync, types.Integer, types.Any)(ballot_sync_lowering)
+    for pred_type in (types.Integer, types.Boolean):
+        lower(cuda.ballot_sync, types.Integer, pred_type)(ballot_sync_lowering)
 
 
 register_vote_sync_lowerings()
 
 
 def register_match_sync_lowerings():
-    from numba_cuda_mlir import cuda
-    from numba_cuda_mlir._mlir.dialects import nvvm, arith
-    from numba_cuda_mlir._mlir.ir import IntegerType
-
     def match_any_sync_lowering(builder: MLIRLower, target, args, kwargs):
-        mask = builder.load_var(args[0])
-        value = builder.load_var(args[1])
-
-        i32_type = IntegerType.get_signless(32)
-
-        # Convert mask to i32 if needed
-        if mask.type != i32_type:
-            mask = arith.trunci(i32_type, mask)
+        mask = _prepare_warp_mask(builder, args[0])
+        value = _prepare_match_sync_value(builder, args[1])
 
         # match_any_sync returns i32 directly (the matching mask)
         result = nvvm.match_sync(mask, value, nvvm.MatchSyncKind.any)
         builder.store_var(target, result)
 
     def match_all_sync_lowering(builder: MLIRLower, target, args, kwargs):
-        mask = builder.load_var(args[0])
-        value = builder.load_var(args[1])
-
-        i32_type = IntegerType.get_signless(32)
-        i1_type = IntegerType.get_signless(1)
-
-        # Convert mask to i32 if needed
-        if mask.type != i32_type:
-            mask = arith.trunci(i32_type, mask)
+        mask = _prepare_warp_mask(builder, args[0])
+        value = _prepare_match_sync_value(builder, args[1])
 
         # match_all_sync returns {i32, i1} - matching mask and predicate
         result = nvvm.match_sync(mask, value, nvvm.MatchSyncKind.all)
 
         # Extract the mask and predicate
-        match_mask = llvm.extractvalue(i32_type, result, [0])
-        pred = llvm.extractvalue(i1_type, result, [1])
+        match_mask = llvm.extractvalue(T.i32(), result, [0])
+        pred = llvm.extractvalue(T.bool(), result, [1])
 
         # Return as Python tuple of MLIR values (numba_cuda_mlir stores tuples this way)
         builder.store_var(target, (match_mask, pred))
 
-    for val_type in [types.Integer, types.Float]:
+    for val_type in (types.Integer, types.Float, types.Boolean):
         lower(cuda.match_any_sync, types.Integer, val_type)(match_any_sync_lowering)
         lower(cuda.match_all_sync, types.Integer, val_type)(match_all_sync_lowering)
 
@@ -1306,13 +1343,23 @@ def cuda_atomic_cg(oper, builder, target, mr, indices, value, signed):
     builder.store_var(target, result)
 
 
+def _atomic_indices(builder, index_arg, indices):
+    index_type = builder.get_numba_type(index_arg.name)
+    index_types = index_type.types if isinstance(index_type, types.BaseTuple) else (index_type,)
+    return [
+        index_of(idx, signed=get_conversion_signedness(ty, types.intp))
+        for idx, ty in zip(indices, index_types)
+    ]
+
+
 def _register_cuda_atomic_lowerings(intrin):
     @lower(intrin, types.Array, types.Number, types.Number)
     def _atomic_1d(builder, target, args, kwargs, intrin=intrin):
         _require_aligned_array(builder, args[0])
         signed = _array_dtype_signed(builder, args[0])
         mr, index, value = builder.load_vars(args)
-        cuda_atomic_cg(intrin, builder, target, mr, [index], value, signed)
+        indices = _atomic_indices(builder, args[1], [index])
+        cuda_atomic_cg(intrin, builder, target, mr, indices, value, signed)
 
     @lower(intrin, types.Array, types.UniTuple, types.Number)
     @lower(intrin, types.Array, types.Tuple, types.Number)
@@ -1320,7 +1367,8 @@ def _register_cuda_atomic_lowerings(intrin):
         _require_aligned_array(builder, args[0])
         signed = _array_dtype_signed(builder, args[0])
         mr, indices, value = builder.load_vars(args)
-        cuda_atomic_cg(intrin, builder, target, mr, tuple(indices), value, signed)
+        indices = _atomic_indices(builder, args[1], tuple(indices))
+        cuda_atomic_cg(intrin, builder, target, mr, indices, value, signed)
 
 
 for intrin in (
@@ -1354,7 +1402,8 @@ def cuda_atomic_exch_cg(builder, target, mr, indices, value_to_store):
 def exch1d(builder, target, args, kwargs):
     _require_aligned_array(builder, args[0])
     mr, index, value = builder.load_vars(args)
-    cuda_atomic_exch_cg(builder, target, mr, [index], value)
+    indices = _atomic_indices(builder, args[1], [index])
+    cuda_atomic_exch_cg(builder, target, mr, indices, value)
 
 
 @lower(cuda.atomic.exch, types.Array, types.UniTuple, types.Number)
@@ -1362,7 +1411,8 @@ def exch1d(builder, target, args, kwargs):
 def exchnd(builder, target, args, kwargs):
     _require_aligned_array(builder, args[0])
     mr, indices, value = builder.load_vars(args)
-    cuda_atomic_exch_cg(builder, target, mr, tuple(indices), value)
+    indices = _atomic_indices(builder, args[1], tuple(indices))
+    cuda_atomic_exch_cg(builder, target, mr, indices, value)
 
 
 def cuda_atomic_cas_cg(builder, target, mr, indices, old, value):
@@ -1399,7 +1449,8 @@ def cas1d(builder, target, args, kwargs):
     _require_aligned_array(builder, args[0])
     mr, index = builder.load_vars(args[:2])
     old, value = args[2:]
-    cuda_atomic_cas_cg(builder, target, mr, [index], old, value)
+    indices = _atomic_indices(builder, args[1], [index])
+    cuda_atomic_cas_cg(builder, target, mr, indices, old, value)
 
 
 @lower(cuda.atomic.cas, types.Array, types.UniTuple, types.Number, types.Number)
@@ -1408,7 +1459,8 @@ def casnd(builder, target, args, kwargs):
     _require_aligned_array(builder, args[0])
     mr, indices = builder.load_vars(args[:2])
     old, value = args[2:]
-    cuda_atomic_cas_cg(builder, target, mr, tuple(indices), old, value)
+    indices = _atomic_indices(builder, args[1], tuple(indices))
+    cuda_atomic_cas_cg(builder, target, mr, indices, old, value)
 
 
 @lower(cuda.atomic.compare_and_swap, types.Array, types.Number, types.Number)
@@ -1424,7 +1476,8 @@ def compare_and_swapnd(builder, target, args, kwargs):
 def inc1d(builder, target, args, kwargs):
     _require_aligned_array(builder, args[0])
     mr, index, value = builder.load_vars(args)
-    cuda_generic_atomic_cg(builder, target, mr, [index], value, cuda_atomic_inc_body_builder)
+    indices = _atomic_indices(builder, args[1], [index])
+    cuda_generic_atomic_cg(builder, target, mr, indices, value, cuda_atomic_inc_body_builder)
 
 
 @lower(cuda.atomic.inc, types.Array, types.UniTuple, types.Number)
@@ -1432,11 +1485,12 @@ def inc1d(builder, target, args, kwargs):
 def incnd(builder, target, args, kwargs):
     _require_aligned_array(builder, args[0])
     mr, indices, value = builder.load_vars(args)
+    indices = _atomic_indices(builder, args[1], tuple(indices))
     cuda_generic_atomic_cg(
         builder,
         target,
         mr,
-        tuple(indices),
+        indices,
         value,
         cuda_atomic_inc_body_builder,
     )
@@ -1446,7 +1500,8 @@ def incnd(builder, target, args, kwargs):
 def dec1d(builder, target, args, kwargs):
     _require_aligned_array(builder, args[0])
     mr, index, value = builder.load_vars(args)
-    cuda_generic_atomic_cg(builder, target, mr, [index], value, cuda_atomic_dec_body_builder)
+    indices = _atomic_indices(builder, args[1], [index])
+    cuda_generic_atomic_cg(builder, target, mr, indices, value, cuda_atomic_dec_body_builder)
 
 
 @lower(cuda.atomic.dec, types.Array, types.UniTuple, types.Number)
@@ -1454,29 +1509,40 @@ def dec1d(builder, target, args, kwargs):
 def decnd(builder, target, args, kwargs):
     _require_aligned_array(builder, args[0])
     mr, indices, value = builder.load_vars(args)
+    indices = _atomic_indices(builder, args[1], tuple(indices))
     cuda_generic_atomic_cg(
         builder,
         target,
         mr,
-        tuple(indices),
+        indices,
         value,
         cuda_atomic_dec_body_builder,
     )
 
 
 @lower(cuda.cbrt, types.Number)
+@lower(cuda.cbrt, types.Boolean)
 def cbrt(builder, target, args, kwargs):
-    from numba_cuda_mlir._mlir.dialects import math
+    """Lower ``cuda.cbrt(x)`` by coercing ``x`` to the resolved float type before ``math.cbrt``.
 
-    value = builder.load_var(args[0])
-    res = math.cbrt(value)
-    builder.store_var(target, res)
+    Typing resolves ``cuda.cbrt`` against ``float32``/``float64`` signatures via
+    implicit casting; lowering performs the corresponding signedness-aware
+    integer/boolean conversion or half-float widening before emitting the
+    floating-point MLIR op.
+    """
+    result_type = builder.get_numba_type(target.name)
+    mlir_result_type = builder.get_mlir_type(result_type)
+    arg_type = builder.get_numba_type(args[0].name)
+    value = convert(
+        builder.load_var(args[0]),
+        mlir_result_type,
+        signed=get_conversion_signedness(arg_type, result_type),
+    )
+    builder.store_var(target, math.cbrt(value))
 
 
-@lower(cuda.fma, types.Number, types.Number, types.Number)
 def fma(builder, target, args, kwargs):
-    from numba_cuda_mlir._mlir.dialects import math
-
+    """Lower ``cuda.fma(a, b, c)`` by coercing all three operands to the resolved float type."""
     result_type = builder.get_numba_type(target.name)
     mlir_result_type = builder.get_mlir_type(result_type)
     operands = [
@@ -1488,6 +1554,10 @@ def fma(builder, target, args, kwargs):
         for arg in args
     ]
     builder.store_var(target, math.fma(*operands))
+
+
+for _fma_arg_types in product((types.Number, types.Boolean), repeat=3):
+    lower(cuda.fma, *_fma_arg_types)(fma)
 
 
 @lower(cuda.ffs, types.Number)

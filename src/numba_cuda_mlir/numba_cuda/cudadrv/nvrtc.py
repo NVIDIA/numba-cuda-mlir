@@ -173,8 +173,8 @@ def compile(src, name, cc, ltoir=False, lineinfo=False, debug=False):
     if isinstance(src, bytes):
         src = src.decode("utf8")
 
-    prog = Program(src, "c++", options=options)
-    result = prog.compile("ltoir" if ltoir else "ptx", logs=logger)
+    # Workaround for https://github.com/NVIDIA/cuda-python/issues/2876
+    result = Program(src, "c++", options=options).compile("ltoir" if ltoir else "ptx", logs=logger)
     log = ""
     if logger.log:
         log = logger.log

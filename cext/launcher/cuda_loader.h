@@ -14,7 +14,6 @@ bool cuda_is_available();
 Status ensure_cuda_available();
 
 #define FOREACH_CUDA_FUNCTION_TO_LOAD(X) \
-    X(cuInit, 2000) \
     X(cuLibraryLoadData, 12000) \
     X(cuLibraryUnload, 12000) \
     X(cuLibraryGetKernel, 12000) \
@@ -32,13 +31,9 @@ Status ensure_cuda_available();
     X(cuCtxPushCurrent, 4000) \
     X(cuCtxPopCurrent, 4000) \
     X(cuCtxGetCurrent, 4000) \
-    X(cuCtxSetCurrent, 4000) \
     X(cuCtxSynchronize, 2000) \
     X(cuCtxGetDevice, 2000) \
-    X(cuDeviceGet, 2000) \
     X(cuDeviceGetAttribute, 2000) \
-    X(cuDevicePrimaryCtxRetain, 7000) \
-    X(cuDevicePrimaryCtxRelease, 7000) \
     X(cuKernelGetFunction, 12000) \
     X(cuFuncSetAttribute, 2000) \
     X(cuFuncGetAttribute, 2000)

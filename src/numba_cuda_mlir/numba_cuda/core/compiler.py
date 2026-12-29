@@ -120,6 +120,8 @@ class CompilerBase:
         self.state.reload_init = []
         # hold this for e.g. with_lifting, null out on exit
         self.state.pipeline = self
+        # InlineWorker.inline_function keeps each callee's untyped IR here for this compilation
+        self.inline_callee_irs = {}
 
         if call_conv is None:
             call_conv = CUDACallConv(self.state.targetctx)

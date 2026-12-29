@@ -267,7 +267,6 @@ class TestCudaWarpOperations(NumbaCUDATestCase):
         for func, sig in subtest:
             compile_ptx(func, sig, cc=(10, 0))
 
-    @pytest.mark.xfail(True, reason="Assertion error")
     def test_vote_sync_type_validation(self):
         nelem = 32
 

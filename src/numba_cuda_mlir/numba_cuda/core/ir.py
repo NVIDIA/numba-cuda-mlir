@@ -65,6 +65,9 @@ class Loc:
     def __ne__(self, other):
         return not self.__eq__(other)
 
+    def __deepcopy__(self, memo):
+        return self
+
     @classmethod
     def from_function_id(cls, func_id):
         return cls(func_id.filename, func_id.firstlineno, maybe_decorator=True)
@@ -322,6 +325,12 @@ class Inst(EqualityCheckMixin, AbstractRHS):
     """
     Base class for all IR instructions.
     """
+
+    def __deepcopy__(self, memo):
+        new = object.__new__(type(self))
+        memo[id(self)] = new
+        new.__dict__.update(copy.deepcopy(self.__dict__, memo))
+        return new
 
     def list_vars(self):
         """

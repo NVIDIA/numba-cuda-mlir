@@ -171,6 +171,49 @@ class TestCudaDriver(NumbaCUDATestCase):
         for i, v in enumerate(array):
             self.assertEqual(i, v)
 
+    def test_to_core_stream_retains_numba_stream_owner(self):
+        import gc
+        import threading
+        import weakref
+
+        from numba_cuda_mlir.numba_cuda.cudadrv.driver import _to_core_stream
+
+        stream = self.context.create_stream()
+        ref = weakref.ref(stream)
+
+        # Conversion on a fresh worker thread without an initialized Device still succeeds.
+        worker_handles = []
+        worker_errors = []
+
+        def convert_on_worker():
+            try:
+                worker_handles.append(int(_to_core_stream(stream).handle))
+            except Exception as exc:
+                worker_errors.append(exc)
+
+        thread = threading.Thread(target=convert_on_worker)
+        thread.start()
+        thread.join()
+        self.assertFalse(worker_errors)
+        self.assertEqual(worker_handles, [int(stream.handle)])
+
+        dev = Device()
+        core_stream = _to_core_stream(stream)
+        buf = dev.memory_resource.allocate(64, stream=core_stream)
+
+        del stream
+        gc.collect()
+        self.assertIsNotNone(ref())
+
+        del core_stream
+        gc.collect()
+        if dev.properties.memory_pools_supported:
+            self.assertIsNotNone(ref())
+
+        del buf
+        gc.collect()
+        self.assertIsNone(ref())
+
     def test_cuda_core_stream_operations(self):
         module = self.context.create_module_ptx(self.ptx)
         function = module.get_function("_Z10helloworldPi")

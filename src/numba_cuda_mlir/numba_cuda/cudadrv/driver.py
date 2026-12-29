@@ -64,6 +64,7 @@ from cuda.core import (
     Stream as ExperimentalStream,
     Device as ExperimentalDevice,
 )
+from cuda.core._utils.cuda_utils import CUDAError
 from numba_cuda_mlir.numba_cuda._compat import CUDA_CORE_GT_0_6, CUDA_CORE_GE_1_0
 from cuda.bindings.utils import get_cuda_native_handle
 
@@ -1970,7 +1971,12 @@ def _to_core_stream(stream):
     if not stream:
         return ExperimentalStream.from_handle(0)
     elif isinstance(stream, Stream):
-        return ExperimentalStream.from_handle(stream.handle or 0)
+        if not stream.handle:
+            return ExperimentalStream.from_handle(0)
+        try:
+            return ExperimentalDevice().create_stream(stream)
+        except CUDAError:
+            return ExperimentalStream.from_handle(stream.handle)
     elif isinstance(stream, ExperimentalStream):
         return stream
     else:

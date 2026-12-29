@@ -6,10 +6,9 @@ import numba_cuda_mlir
 from numba_cuda_mlir.numba_cuda.types import float32
 import numpy as np
 from numba_cuda_mlir.testing import NumbaCUDATestCase
-import pytest
+from ufunc_gpu_utils import to_gpu, from_gpu
 
 
-@pytest.mark.xfail(True, reason="Vectorize not supported")
 class TestCudaVectorizeDeviceCall(NumbaCUDATestCase):
     def test_cuda_vectorize_device_call(self):
         @numba_cuda_mlir.cuda.jit(float32(float32, float32, float32), device=True)
@@ -27,7 +26,7 @@ class TestCudaVectorizeDeviceCall(NumbaCUDATestCase):
         Y = np.array(np.random.sample(N), dtype=np.float32)
         Z = np.array(np.random.sample(N), dtype=np.float32) + 0.1
 
-        out = ufunc(X, Y, Z)
+        out = from_gpu(ufunc(to_gpu(X), to_gpu(Y), to_gpu(Z)))
 
         gold = (X**Y) / Z
 

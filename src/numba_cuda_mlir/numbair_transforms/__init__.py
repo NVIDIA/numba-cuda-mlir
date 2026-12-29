@@ -97,7 +97,7 @@ class NumbaCudaMlirIterLoopCanonicalization(IterLoopCanonicalization):
 
 @register_pass(mutates_CFG=True, analysis_only=False)
 class NumbaCudaMlirInlineInlinables(InlineInlinables):
-    """InlineInlinables that skips self-recursive functions to avoid infinite inlining."""
+    """InlineInlinables that preserves typed returns and avoids recursive inlining."""
 
     _name = "numba_cuda_mlir_inline_inlinables"
 
@@ -105,6 +105,11 @@ class NumbaCudaMlirInlineInlinables(InlineInlinables):
         try:
             to_inline = state.func_ir.get_definition(expr.func)
             val = getattr(to_inline, "value", None)
+            if (
+                getattr(val, "targetoptions", {}).get("device", False)
+                and getattr(val, "_requires_typed_return_boundary", lambda: False)()
+            ):
+                return False
             if val and hasattr(val, "py_func") and self._is_self_recursive(val.py_func):
                 return False
         except Exception:

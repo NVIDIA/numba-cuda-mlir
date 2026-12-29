@@ -27,7 +27,9 @@ def jit(
     extensions: (
         list | None
     ) = None,  # List of argument handler extensions with prepare_args method
-    fastmath: bool = False,  # Use faster approximations for floating-point arithmetic
+    fastmath: (
+        bool | set[str] | dict[str, bool]
+    ) = False,  # Fast-math flags: a bool, or a set or dict of names from fast, nnan, ninf, nsz, arcp, contract, afn, reassoc and ftz. True enables all except nnan and ninf.
     features: str = None,  # Additional PTX features to enable (for example, '+ptx80')
     inline: str | bool | Callable = "always",  # Inline strategy
     launch_bounds: (

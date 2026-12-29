@@ -47,7 +47,7 @@ def _launch(body, dtype, lhs, rhs, *, debug, fastmath=False, out_dtype=None):
     """Compile *body* and run it on one element; return the device result."""
     kwargs = {"debug": True, "opt": False} if debug else {}
     if fastmath:
-        kwargs["fastmath"] = True
+        kwargs["fastmath"] = fastmath
     kernel = cuda.jit(**kwargs)(body)
 
     out = cuda.device_array(1, dtype=out_dtype or dtype)
@@ -246,18 +246,20 @@ def test_lineinfo_alone_does_not_raise():
 
 
 # --------------------------------------------------------------------------
-# fastmath relaxes the floating-point contract, so the float guard is dropped.
+# With nnan or ninf the user promises finite floats, so we drop the float guard.
 # --------------------------------------------------------------------------
 
 
-def test_fastmath_suppresses_float_zero_division():
-    got = _launch(_truediv, np.float32, 10.0, 0.0, debug=True, fastmath=True)
-    assert np.isinf(got)
+def test_float_zero_division_suppressed_only_by_nnan_or_ninf():
+    for fastmath in (True, {"contract"}):
+        with pytest.raises(ZeroDivisionError):
+            _launch(_truediv, np.float32, 10.0, 0.0, debug=True, fastmath=fastmath)
+    _launch(_truediv, np.float32, 10.0, 0.0, debug=True, fastmath={"nnan"})
 
 
 def test_fastmath_suppresses_complex_zero_division():
-    # fastmath promises finite operands for complex as it does for float.
-    got = _launch(_truediv, np.complex128, 10 + 0j, 0 + 0j, debug=True, fastmath=True)
+    # With nnan the user promises finite operands for complex as for float.
+    got = _launch(_truediv, np.complex128, 10 + 0j, 0 + 0j, debug=True, fastmath={"nnan"})
     assert np.isinf(got.real) or np.isnan(got.real)
 
 
@@ -334,6 +336,6 @@ def test_guard_is_absent_from_fastmath_float_ptx():
 
     sig = types.void(types.float32[:], types.float32[:], types.float32[:])
     checked, _ = compile_ptx(body, sig, debug=True, opt=False, cc=(8, 0))
-    relaxed, _ = compile_ptx(body, sig, debug=True, opt=False, fastmath=True, cc=(8, 0))
+    relaxed, _ = compile_ptx(body, sig, debug=True, opt=False, fastmath={"nnan"}, cc=(8, 0))
     assert "atom.cas" in checked
     assert "atom.cas" not in relaxed

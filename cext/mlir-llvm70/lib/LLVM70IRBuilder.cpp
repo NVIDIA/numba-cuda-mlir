@@ -362,6 +362,11 @@ unsigned LLVM70IRBuilder::countParams(LLVMValueRef fn) {
 void LLVM70IRBuilder::setValueName(LLVMValueRef v, const char *name) {
   fnSetValueName2(v, name, strlen(name));
 }
+void LLVM70IRBuilder::setFastmathMarkerName(LLVMValueRef inst,
+                                            const char *name) {
+  usedFastmathMarker = true;
+  setValueName(inst, name);
+}
 
 // Basic blocks
 LLVMBasicBlockRef LLVM70IRBuilder::appendBB(LLVMValueRef fn, const char *name) {

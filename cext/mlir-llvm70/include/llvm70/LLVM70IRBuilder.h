@@ -70,6 +70,8 @@ public:
   LLVMValueRef getParam(LLVMValueRef fn, unsigned idx);
   unsigned countParams(LLVMValueRef fn);
   void setValueName(LLVMValueRef val, const char *name);
+  /// Name an instruction whose fast-math flags injectFastmathFlags adds.
+  void setFastmathMarkerName(LLVMValueRef inst, const char *name);
 
   // --- Basic blocks ---
   LLVMBasicBlockRef appendBB(LLVMValueRef fn, const char *name);
@@ -280,8 +282,10 @@ public:
   }
   /// Whether anything built so far cannot survive a trip through LLVM 7
   /// bitcode, so the module has to reach its consumer as text instead. See
-  /// createDIVariantPart.
-  bool requiresTextualSerialization() const { return usedDIVariantPart; }
+  /// createDIVariantPart and setFastmathMarkerName.
+  bool requiresTextualSerialization() const {
+    return usedDIVariantPart || usedFastmathMarker;
+  }
   /// DW_TAG_variant_part: a composite whose elements are the alternatives, and
   /// whose discriminator names the member that says which one is live.
   ///
@@ -350,6 +354,7 @@ private:
   LLVMModuleRef module = nullptr;
   LLVMBuilderRef builder = nullptr;
   bool usedDIVariantPart = false;
+  bool usedFastmathMarker = false;
 
   // Function pointers — resolved from old libLLVM at load time.
   // Grouped by category; all set in resolveSymbols().

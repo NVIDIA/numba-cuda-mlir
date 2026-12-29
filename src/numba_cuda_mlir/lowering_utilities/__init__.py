@@ -11,6 +11,7 @@ from collections.abc import Sequence
 import functools
 import numpy as np
 from numba_cuda_mlir.numba_cuda import types, typing
+from numba_cuda_mlir.numba_cuda.core.options import FastMathOptions
 from numba_cuda_mlir.annotations import AnyCallable, PS
 from numba_cuda_mlir.lowering_utilities import type_conversions
 from numba_cuda_mlir.lowering_utilities.type_conversions import (
@@ -1113,9 +1114,9 @@ def guard_zero_division(builder, divisor: ir.Value):
     the NumPy model keeps the unchecked divide. Gating on it here means the
     comparison and branch are only emitted for ``debug=True`` kernels.
 
-    ``fastmath`` promises finite floating-point operands, so a zero divisor is
-    a broken promise rather than an error to report. Integer division carries
-    no such promise and stays checked.
+    With ``nnan`` or ``ninf`` in ``fastmath``, the user promises finite
+    floating-point operands, so a zero divisor is a broken promise rather than
+    an error to report. Integer division has no such promise and stays checked.
 
     The error code travels to the host in a global owned by the GPU module, so
     a host compilation has nowhere to record one and is left alone.
@@ -1127,17 +1128,20 @@ def guard_zero_division(builder, divisor: ir.Value):
     if error_model is None or not error_model.raise_on_fp_zero_division:
         return
 
+    fastmath = FastMathOptions(builder.targetoptions.get("fastmath", False))
+    promises_finite = fastmath.flags & {"nnan", "ninf"}
+
     match divisor.type:
         case ir.IntegerType() | ir.IndexType():
             is_zero = arith.cmpi(arith.CmpIPredicate.eq, divisor, constant(0, divisor.type))
         case ir.FloatType():
-            if builder.targetoptions.get("fastmath", False):
+            if promises_finite:
                 return
             # OEQ also matches -0.0, and is false for a NaN divisor, which
             # propagates rather than raising.
             is_zero = arith.cmpf(arith.CmpFPredicate.OEQ, divisor, constant(0.0, divisor.type))
         case ir.ComplexType():
-            if builder.targetoptions.get("fastmath", False):
+            if promises_finite:
                 return
             # Only 0+0j divides by zero: CPython leaves (1+2j)/1j alone, so
             # both components must be zero before this counts.

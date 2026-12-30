@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import functools
 import platform
 import sys
 
@@ -12,6 +13,26 @@ requires_llvm70 = pytest.mark.skipif(
     platform.system() == "Windows" and platform.machine() == "ARM64",
     reason="NYI: LLVM70 Bridge on Windows ARM64",
 )
+
+
+@functools.cache
+def nvvm_supports_arch(arch: str) -> bool:
+    """Return True if the active libNVVM accepts ``-arch=compute_<arch>``."""
+    from numba_cuda_mlir.numba_cuda.cudadrv.error import NvvmSupportError
+    from numba_cuda_mlir.numba_cuda.cudadrv.nvvm import NVVM
+
+    try:
+        return NVVM().check_options([f"-arch=compute_{arch}".encode()])
+    except NvvmSupportError:
+        return False
+
+
+def requires_nvvm_arch(arch: str):
+    return pytest.mark.skipif(
+        not nvvm_supports_arch(arch),
+        reason=f"libNVVM does not support compute_{arch}",
+    )
+
 
 _GPU_CC = None
 

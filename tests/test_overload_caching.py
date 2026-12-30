@@ -12,6 +12,7 @@ from numba_cuda_mlir.numba_cuda import types
 from numba_cuda_mlir.numba_cuda.core.errors import TypingError
 from numba_cuda_mlir.numba_cuda.core.targetconfig import ConfigStack
 from numba_cuda_mlir.numba_cuda.flags import CUDAFlags
+from numba_cuda_mlir.numba_cuda.testing import skip_if_nvjitlink_missing
 from numba_cuda_mlir.numba_cuda.typing.templates import make_overload_template, signature
 
 
@@ -122,6 +123,7 @@ def test_cache_lives_on_template_class(flags_on_stack):
     assert len(calls) == 1
 
 
+@skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
 def test_shared_device_function_across_flag_contexts():
     """Two kernels differing in ``lto`` share an overload: the body runs once, not per context."""
     calls = []
@@ -161,6 +163,7 @@ def test_shared_device_function_across_flag_contexts():
     assert len(calls) == 1
 
 
+@skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
 def test_overload_method_and_attribute_across_flag_contexts():
     """``@overload_method``/``@overload_attribute`` reach the same memoization via ``@overload``."""
     method_calls = []
@@ -279,6 +282,7 @@ def _read_lto_via_values_dict():
     return bool(flags is not None and flags._values.get("lto"))
 
 
+@skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
 @pytest.mark.parametrize(
     "read_lto",
     [
@@ -483,6 +487,7 @@ def test_is_set_probe_is_recorded():
     assert set_default is set_true
 
 
+@skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
 @pytest.mark.parametrize("kind", ["attribute", "method"])
 def test_flag_reading_attribute_and_method_across_flag_contexts(kind):
     """Attribute and method overloads reading a flag get an implementation per value."""

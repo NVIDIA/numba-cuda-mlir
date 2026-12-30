@@ -12,7 +12,7 @@ import pytest
 from numba_cuda_mlir.numba_cuda.core.errors import TypingError
 from numba_cuda_mlir.numba_cuda.types import f2
 from numba_cuda_mlir.testing import NumbaCUDATestCase
-from numba_cuda_mlir.numba_cuda.testing import cc_X_or_above
+from numba_cuda_mlir.numba_cuda.testing import cc_X_or_above, skip_if_nvjitlink_missing
 
 
 def simple_threadidx(ary):
@@ -729,6 +729,7 @@ class TestCudaIntrinsic(NumbaCUDATestCase):
         ref = arg1 + arg2
         np.testing.assert_allclose(ary[0], ref, rtol=self.FLOAT16_RTOL)
 
+    @skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
     def test_hadd_ptx(self):
         compiled = numba_cuda_mlir.cuda.jit("void(f2[:], f2, f2)", lto=True)(simple_hadd_scalar)
         args = (f2[:], f2, f2)
@@ -778,6 +779,7 @@ class TestCudaIntrinsic(NumbaCUDATestCase):
         ref = arg1 - arg2
         np.testing.assert_allclose(ary[0], ref, rtol=self.FLOAT16_RTOL)
 
+    @skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
     def test_hsub_ptx(self):
         compiled = numba_cuda_mlir.cuda.jit("void(f2[:], f2, f2)", lto=True)(simple_hsub_scalar)
         args = (f2[:], f2, f2)
@@ -801,6 +803,7 @@ class TestCudaIntrinsic(NumbaCUDATestCase):
         ref = arg1 * arg2
         np.testing.assert_allclose(ary[0], ref, rtol=self.FLOAT16_RTOL)
 
+    @skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
     def test_hmul_ptx(self):
         compiled = numba_cuda_mlir.cuda.jit("void(f2[:], f2, f2)", lto=True)(simple_hmul_scalar)
         args = (f2[:], f2, f2)
@@ -851,6 +854,7 @@ class TestCudaIntrinsic(NumbaCUDATestCase):
         np.testing.assert_array_equal(ary, -arg)
         np.testing.assert_array_equal(np.signbit(ary), np.signbit(-arg))
 
+    @skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
     @pytest.mark.xfail(
         not cc_X_or_above(10, 0),
         reason="NVVM negates float16 with sub.f16 from -0.0 below compute capability 10.0",

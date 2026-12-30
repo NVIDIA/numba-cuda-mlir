@@ -4,7 +4,7 @@
 import numpy as np
 import numba_cuda_mlir
 from numba_cuda_mlir.testing import NumbaCUDATestCase
-from numba_cuda_mlir.numba_cuda.testing import cc_X_or_above
+from numba_cuda_mlir.numba_cuda.testing import cc_X_or_above, skip_if_nvjitlink_missing
 from numba_cuda_mlir import cuda
 from numba_cuda_mlir.numba_cuda import types
 from numba_cuda_mlir.numba_cuda.types import f2, i2, u2, b1
@@ -215,6 +215,7 @@ class TestOperatorModule:
             expected = op(arg1, arg2)
             np.testing.assert_allclose(got, expected)
 
+    @skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
     def test_fp16_binary_ptx(self):
         functions = (simple_fp16add, simple_fp16sub, simple_fp16mul)
         instrs = ("add.f16", "sub.f16", "mul.f16")
@@ -224,6 +225,7 @@ class TestOperatorModule:
             ptx = compiled.inspect_lto_ptx(args)
             assert instr in ptx
 
+    @skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
     def test_mixed_fp16_binary_arithmetic(self):
         functions = (
             simple_fp16add,
@@ -245,6 +247,7 @@ class TestOperatorModule:
             expected = op(arg1, arg2)
             np.testing.assert_allclose(got, expected)
 
+    @skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
     def test_fp16_inplace_binary_ptx(self):
         functions = (simple_fp16_iadd, simple_fp16_isub, simple_fp16_imul)
         instrs = ("add.f16", "sub.f16", "mul.f16")
@@ -288,6 +291,7 @@ class TestOperatorModule:
             expected = op(arg1)
             np.testing.assert_allclose(got, expected)
 
+    @skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
     @pytest.mark.xfail(
         not cc_X_or_above(10, 0),
         reason="NVVM negates float16 with sub.f16 from -0.0 below compute capability 10.0",
@@ -522,6 +526,7 @@ class TestOperatorModule:
             compiled[1, 1](ary, arg1, arg2, arg3)
             assert ary[0] == False
 
+    @skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
     @pytest.mark.parametrize(
         "func,opstring",
         [
@@ -539,6 +544,7 @@ class TestOperatorModule:
         ptx = compiled.inspect_lto_ptx(args)
         assert opstring in ptx, f"{opstring} not in PTX:\n{ptx}"
 
+    @skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
     @pytest.mark.parametrize(
         "func,opstring",
         [
@@ -556,6 +562,7 @@ class TestOperatorModule:
         ptx = compiled.inspect_lto_ptx(args)
         assert opstring in ptx, f"{opstring} not in PTX:\n{ptx}"
 
+    @skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
     def test_fp16_comparison_ptx(self):
         functions = (
             simple_fp16_gt,
@@ -623,6 +630,7 @@ class TestOperatorModule:
             ptx = compiled.inspect_lto_ptx(args)
             assert opstring[op] in ptx
 
+    @skip_if_nvjitlink_missing("LTO requires nvJitLink >= 12.3")
     def test_mixed_fp16_comparison_promotion_ptx(self):
         functions = (
             simple_fp16_gt,

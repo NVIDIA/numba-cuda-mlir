@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Self
 from numba_cuda_mlir.tools import get_gpu_compute_capability, format_arch, parse_compute_capability
-from numba_cuda_mlir.numba_cuda.cudadrv.driver import _Linker
+from numba_cuda_mlir.numba_cuda.cudadrv.driver import _Linker, _have_nvjitlink
 
 
 def _link_item_has_callbacks(link_item) -> bool:
@@ -78,7 +78,9 @@ def resolve_link_plan(targetoptions: dict, link_items=(), extra_ltoir_items=()) 
     elif has_ptx_link_items or targetoptions.get("debug", False):
         compile_new_inputs_as_ltoir = False
     else:
-        compile_new_inputs_as_ltoir = has_ltoir_link_items or has_cuda_source_link_items
+        compile_new_inputs_as_ltoir = has_ltoir_link_items or (
+            has_cuda_source_link_items and _have_nvjitlink()
+        )
 
     return ResolvedLinkPlan(
         compile_new_inputs_as_ltoir=compile_new_inputs_as_ltoir,

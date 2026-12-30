@@ -6,6 +6,7 @@ import math as builtin_math
 import operator
 from numba_cuda_mlir.lowering_utilities import (
     DeferredMethodCall,
+    complex_modulus,
     type_conversions,
     convert,
     constant,
@@ -686,9 +687,7 @@ def lower_abs_number(builder, target, args, kwargs):
     arg_type = builder.get_numba_type(args[0].name)
 
     if isinstance(arg_type, types.Complex):
-        from numba_cuda_mlir._mlir.dialects import complex as complex_dialect
-
-        result = complex_dialect.abs(value)
+        result = complex_modulus(value)
     elif isinstance(arg_type, types.Float):
         result = math.absf(value)
     elif isinstance(arg_type, types.Integer):

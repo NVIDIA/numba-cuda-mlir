@@ -27,10 +27,12 @@ registry = LoweringRegistry()
 lower = registry.lower
 from numba_cuda_mlir.logging import trace
 from numba_cuda_mlir.lowering_utilities import (
+    complex_modulus,
     convert,
     DeferredMethodCall,
     get_conversion_signedness,
     get_or_insert_function,
+    hypot_float,
 )
 from numba_cuda_mlir.descriptor import MLIRTargetContext
 
@@ -191,9 +193,7 @@ def cmath_polar_cg(mlir_lower, target, args, kwargs):
     x = mlir_lower.load_var(args[0])
     real = complex_dialect.re(x)
     imag = complex_dialect.im(x)
-    # complex.abs is scaled; sqrt(real*real + imag*imag) overflows above
-    # sqrt(DBL_MAX) and underflows to zero below sqrt(DBL_TRUE_MIN).
-    r = complex_dialect.abs(x)
+    r = complex_modulus(x)
     # phi = atan2(imag, real)
     phi = math_dialect.atan2(imag, real)
     mlir_lower.store_var(target, (r, phi))
@@ -340,7 +340,7 @@ def cmath_exp_cg(mlir_lower, target, args, kwargs):
 def _log_modulus(x, y, target_mlir_type):
     """Compute ``log(|x + iy|)`` without overflowing near max or losing subnormals.
 
-    ``complex.abs`` overflows when both components approach ``max_finite`` and
+    The scaled modulus overflows when both components approach ``max_finite`` and
     rounds subnormal moduli (for example ``sqrt(2) * u`` back to ``u``). Scale
     both components by an exact power of two in those two regimes and adjust
     the logarithm afterwards.
@@ -372,8 +372,8 @@ def _log_modulus(x, y, target_mlir_type):
     scale = arith.select(is_large, half, arith.select(is_small, scale_up, one))
     log_adj = arith.select(is_large, pos_ln2, arith.select(is_small, neg_scale_ln2, zero))
 
-    scaled_z = complex_dialect.create_(target_mlir_type, arith.mulf(x, scale), arith.mulf(y, scale))
-    return arith.addf(math_dialect.log(complex_dialect.abs(scaled_z)), log_adj)
+    scaled_modulus = hypot_float(arith.mulf(x, scale), arith.mulf(y, scale))
+    return arith.addf(math_dialect.log(scaled_modulus), log_adj)
 
 
 @lower(cmath.log, types.Complex)

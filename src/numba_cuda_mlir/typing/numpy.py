@@ -365,10 +365,13 @@ class NumpyAbsoluteTemplate(AbstractTemplate):
 
         x = args[0]
 
-        if isinstance(x, types.Number):
+        if isinstance(x, types.Complex):
+            return signature(x.underlying_float, x)
+        elif isinstance(x, types.Number):
             return signature(x, x)
         elif isinstance(x, types.Array):
-            restype = types.Array(dtype=x.dtype, ndim=x.ndim, layout=x.layout)
+            dtype = x.dtype.underlying_float if isinstance(x.dtype, types.Complex) else x.dtype
+            restype = types.Array(dtype=dtype, ndim=x.ndim, layout=x.layout)
             return signature(restype, x)
 
         return None
@@ -805,7 +808,8 @@ class NumpyAbsTemplate(AbstractTemplate):
         x = args[0]
 
         if isinstance(x, types.Array):
-            restype = types.Array(dtype=x.dtype, ndim=x.ndim, layout=x.layout)
+            dtype = x.dtype.underlying_float if isinstance(x.dtype, types.Complex) else x.dtype
+            restype = types.Array(dtype=dtype, ndim=x.ndim, layout=x.layout)
             return signature(restype, x)
 
         return None
@@ -1324,7 +1328,8 @@ class AbsTemplate(AbstractTemplate):
         x = args[0]
 
         if isinstance(x, types.Array):
-            restype = types.Array(dtype=x.dtype, ndim=x.ndim, layout=x.layout)
+            dtype = x.dtype.underlying_float if isinstance(x.dtype, types.Complex) else x.dtype
+            restype = types.Array(dtype=dtype, ndim=x.ndim, layout=x.layout)
             return signature(restype, x)
 
         return None

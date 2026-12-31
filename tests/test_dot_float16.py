@@ -43,3 +43,10 @@ def test_dot_float16_rounds_once():
     floats = np.array([2048, 1, -2048], dtype=np.float16)
     assert_dot_matches_numpy(floats, np.ones(3, dtype=np.float16))
     assert_dot_matches_numpy(np.ones(3, dtype=np.int8), floats)
+
+
+def test_dot_float16_multiplies_in_float32():
+    a = np.array([1 + 2**-10, -1], dtype=np.float16)
+    b = np.array([1 - 2**-10, 1], dtype=np.float16)
+    assert_dot_matches_numpy(a, b)
+    assert_dot_matches_numpy(b, a)

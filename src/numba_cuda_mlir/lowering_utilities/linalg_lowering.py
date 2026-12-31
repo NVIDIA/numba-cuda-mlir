@@ -12,6 +12,7 @@ from numba_cuda_mlir.lowering_utilities import (
     array_alloca,
     array_element_value_store,
     set_error_code_if_zero,
+    constant,
     convert,
     mul,
     add,
@@ -68,9 +69,7 @@ def lower_matmul(mlir_lower, target, target_type, args):
     result_tensor = tensor.empty(sizes=result_dims, element_type=element_type)
 
     # Initialize result tensor with zeros
-    zero_value = 0.0 if isinstance(target_type.dtype, types.Float) else 0
-    zero = arith.constant(result=element_type, value=zero_value)
-    result_tensor = linalg.fill(zero, outs=[result_tensor])
+    result_tensor = linalg.fill(constant(0, element_type), outs=[result_tensor])
 
     matmul_result = linalg.matmul(lhs_tensor, rhs_tensor, outs=[result_tensor])
 

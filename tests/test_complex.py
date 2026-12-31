@@ -270,3 +270,22 @@ def test_complex_ordering_is_rejected():
         less.compile(signature)
     with pytest.raises(TypingError, match=r"le\(complex128, complex128\)"):
         less_equal.compile(signature)
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_complex_matrix_product(dtype):
+    @cuda.jit
+    def kernel(a, b, out):
+        product = a @ b
+        dot = np.dot(a, b)
+        for i in range(product.shape[0]):
+            for j in range(product.shape[1]):
+                out[0, i, j] = product[i, j]
+                out[1, i, j] = dot[i, j]
+
+    a = np.array([[1 + 2j, -3j, 0.5], [2 - 1j, 4, -1 + 1j]], dtype=dtype)
+    b = np.array([[1j, 2], [1 - 1j, -0.5j], [3, 2 + 2j]], dtype=dtype)
+    out = np.zeros((2, 2, 2), dtype=dtype)
+    kernel[1, 1](a, b, out)
+
+    np.testing.assert_array_equal(out, [a @ b, a @ b])

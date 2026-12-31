@@ -72,9 +72,14 @@ def lower_matmul(mlir_lower, target, target_type, args):
     zero = arith.constant(result=element_type, value=zero_value)
     result_tensor = linalg.fill(zero, outs=[result_tensor])
 
-    matmul_result = linalg.matmul(lhs_tensor, rhs_tensor, outs=[result_tensor])
+    # Skip the contraction on a size mismatch (flagged above) so linalg.matmul does not
+    # read past the shorter operand before the kernel reports the error.
+    with scf.if_ctx_manager(dims_match, results=[result_tensor.type], has_else=True) as if_op:
+        scf.yield_([linalg.matmul(lhs_tensor, rhs_tensor, outs=[result_tensor])])
+    with scf.else_ctx_manager(if_op):
+        scf.yield_([result_tensor])
 
-    mlir_lower.store_var(target, value_tensor_to_storage_memref(target_type, matmul_result))
+    mlir_lower.store_var(target, value_tensor_to_storage_memref(target_type, if_op.results[0]))
 
 
 def get_array_dims(mlir_lower, arg, arg_type):
@@ -678,8 +683,10 @@ def lower_linalg_dot_vector(mlir_lower, target, target_type, args):
         )
         result_tensor = linalg.fill(zero, outs=[empty])
 
+        # Keep the reads in bounds if the sizes differ (the mismatch is flagged above).
+        bound = arith.minui(n, rhs_dim)
         # TODO: use linalg.dot instead of scf.ForOp. Currently, this exposes a race condition.
-        loop = scf.ForOp(lower_bound=c0, upper_bound=n, step=c1, iter_args=[result_tensor])
+        loop = scf.ForOp(lower_bound=c0, upper_bound=bound, step=c1, iter_args=[result_tensor])
 
         with ir.InsertionPoint(loop.body):
             i = loop.induction_variable

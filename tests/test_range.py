@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import math
 from numba_cuda_mlir import cuda
 import numpy as np
 import logging
@@ -114,6 +115,17 @@ def test_range_reuse():
     out = cuda.to_device(np.zeros(1, dtype=np.int64))
     compute[1, 1](out, 4)
     assert out.copy_to_host()[0] == 48
+
+
+def test_range_ceil_stop():
+    @cuda.jit
+    def k(src, x):
+        for i in range(2, math.ceil(src[0])):
+            x[0] += i
+
+    x = cuda.to_device(np.zeros(1, dtype=np.int64))
+    k[1, 1](cuda.to_device(np.array([5.5])), x)
+    assert x.copy_to_host()[0] == sum(range(2, math.ceil(5.5)))
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ from numba_cuda_mlir.lowering_utilities import (
     convert,
     mul,
     add,
+    or_,
     expensive_coerce_tensor_type,
     for_each_array_index,
     get_conversion_signedness,
@@ -344,6 +345,15 @@ def lower_transpose(mlir_lower, target, array):
     mlir_lower.store_var(target, tensor_to_memref(transpose_op.results[0]))
 
 
+def _dot_reduce(accumulator, product, element_type):
+    """Combine a product into the running dot-product sum. np.dot of boolean
+    arrays returns bool, whose reduction is a logical OR of the AND-products;
+    arith.addi on i1 would compute parity instead."""
+    if isinstance(element_type, ir.IntegerType) and element_type.width == 1:
+        return or_(accumulator, product)
+    return add(accumulator, product)
+
+
 def lower_linalg_dot(mlir_lower, target, target_type, args):
     lhs_type = mlir_lower.get_numba_type(args[0].name)
     rhs_type = mlir_lower.get_numba_type(args[1].name)
@@ -452,7 +462,7 @@ def lower_linalg_nd_dot(mlir_lower, target, target_type, args):
                 load(lhs_type, lhs, [*lhs_indices, k]),
                 load(rhs_type, rhs, [*rhs_indices[:rhs_axis], k, *rhs_indices[rhs_axis:]]),
             )
-            scf.yield_([add(loop.inner_iter_args[0], product)])
+            scf.yield_([_dot_reduce(loop.inner_iter_args[0], product, element_type)])
         array_element_value_store(target_type, result, indices, loop.results[0])
 
     result_type = ir.MemRefType.get(
@@ -512,7 +522,7 @@ def lower_linalg_dot_vector(mlir_lower, target, target_type, args):
 
             product = mul(lhs_element, rhs_element)
             current_value = tensor.extract(tensor=current_result, indices=[c0, c0])
-            new_value = add(current_value, product)
+            new_value = _dot_reduce(current_value, product, element_type)
 
             updated_result = tensor.insert(scalar=new_value, dest=current_result, indices=[c0, c0])
             scf.yield_([updated_result])

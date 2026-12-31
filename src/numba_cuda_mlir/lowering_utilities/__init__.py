@@ -2240,7 +2240,9 @@ def _simple_scalar_conversion_op(src: ir.Type, dst: ir.Type):
         case ir.FloatType(), ir.FloatType():
             return arith.truncf if src.width > dst.width else arith.extf
         case ir.IntegerType(), ir.IntegerType():
-            return arith.trunci if src.width > dst.width else arith.extsi
+            if src.width > dst.width:
+                return arith.trunci
+            return arith.extsi if src.width > 1 else arith.extui
         case ir.FloatType(), ir.IntegerType():
             return arith.fptosi
         case ir.IntegerType(), ir.FloatType():

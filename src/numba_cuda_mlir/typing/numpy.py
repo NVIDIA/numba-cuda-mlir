@@ -540,14 +540,11 @@ class NumpyDotTemplate(AbstractTemplate):
                 return signature(restype, lhs, rhs)
 
             # ND @ 1D or 1D @ ND or ND @ MD
-            if lhs.ndim >= 2 and rhs.ndim == 1:
-                restype = types.Array(dtype=lhs.dtype, ndim=lhs.ndim - 1, layout=lhs.layout)
-                return signature(restype, lhs, rhs)
-
-            if lhs.ndim >= 1 and rhs.ndim >= 2:
-                restype = types.Array(
-                    dtype=lhs.dtype, ndim=lhs.ndim + rhs.ndim - 2, layout=lhs.layout
-                )
+            if lhs.ndim >= 1 and rhs.ndim >= 1:
+                target_dtype = lhs.dtype.unify(self.context, rhs.dtype)
+                if target_dtype is None:
+                    return None
+                restype = types.Array(dtype=target_dtype, ndim=lhs.ndim + rhs.ndim - 2, layout="C")
                 return signature(restype, lhs, rhs)
 
         return None

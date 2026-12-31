@@ -16,6 +16,7 @@ from numba_cuda_mlir.lowering_utilities import (
     mul,
     add,
     expensive_coerce_tensor_type,
+    get_conversion_signedness,
 )
 from numba_cuda_mlir.array_storage import ArrayStorageLayout
 from numba_cuda_mlir.numba_cuda import types
@@ -670,11 +671,12 @@ def lower_linalg_dot_vector(mlir_lower, target, target_type, args):
             scf.yield_([])
 
         element_type = mlir_lower.get_value_type(target_type)
-        empty = tensor.empty(sizes=[c1, c1], element_type=element_type)
+        accumulator_type = T.f32() if isinstance(element_type, ir.F16Type) else element_type
+        empty = tensor.empty(sizes=[c1, c1], element_type=accumulator_type)
 
         zero = arith.constant(
-            result=element_type,
-            value=0 if isinstance(element_type, ir.IntegerType) else 0.0,
+            result=accumulator_type,
+            value=0 if isinstance(accumulator_type, ir.IntegerType) else 0.0,
         )
         result_tensor = linalg.fill(zero, outs=[empty])
 
@@ -687,8 +689,13 @@ def lower_linalg_dot_vector(mlir_lower, target, target_type, args):
 
             lhs_element = tensor.extract(tensor=lhs_tensor, indices=[i])
             rhs_element = tensor.extract(tensor=rhs_tensor, indices=[i])
+            lhs_signed = get_conversion_signedness(lhs_type.dtype, target_type)
+            rhs_signed = get_conversion_signedness(rhs_type.dtype, target_type)
 
-            product = mul(lhs_element, rhs_element)
+            product = mul(
+                convert(lhs_element, accumulator_type, signed=lhs_signed),
+                convert(rhs_element, accumulator_type, signed=rhs_signed),
+            )
             current_value = tensor.extract(tensor=current_result, indices=[c0, c0])
             new_value = add(current_value, product)
 
@@ -698,4 +705,4 @@ def lower_linalg_dot_vector(mlir_lower, target, target_type, args):
         result_tensor = loop.results[0]
 
         scalar_value = tensor.extract(tensor=result_tensor, indices=[c0, c0])
-        mlir_lower.store_var(target, scalar_value)
+        mlir_lower.store_var(target, convert(scalar_value, element_type))

@@ -487,6 +487,19 @@ class NumpyMatmulTemplate(AbstractTemplate):
         return None
 
 
+def _dot_result_dtype(context, lhs_dtype, rhs_dtype):
+    """Result dtype of np.dot, promoting Boolean as NumPy does: a boolean operand
+    takes the other (numeric) operand's dtype and bool@bool stays bool. Numba's
+    Boolean.unify returns None, hence the explicit handling; a non-numeric other
+    operand falls through to unify so it is still rejected."""
+    numeric = (types.Boolean, types.Number)
+    if isinstance(lhs_dtype, types.Boolean) and isinstance(rhs_dtype, numeric):
+        return rhs_dtype
+    if isinstance(rhs_dtype, types.Boolean) and isinstance(lhs_dtype, numeric):
+        return lhs_dtype
+    return lhs_dtype.unify(context, rhs_dtype)
+
+
 @registry.register_global(np.dot)
 class NumpyDotTemplate(AbstractTemplate):
     """Typing template for np.dot"""
@@ -526,28 +539,25 @@ class NumpyDotTemplate(AbstractTemplate):
         if isinstance(lhs, types.Array) and isinstance(rhs, types.Array):
             # 1D @ 1D -> scalar
             if lhs.ndim == 1 and rhs.ndim == 1:
-                target_dtype = lhs.dtype.unify(self.context, rhs.dtype)
+                target_dtype = _dot_result_dtype(self.context, lhs.dtype, rhs.dtype)
                 if target_dtype is None:
                     return None
                 return signature(target_dtype, lhs, rhs)
 
             # 2D @ 2D -> 2D
             if lhs.ndim == 2 and rhs.ndim == 2:
-                target_dtype = lhs.dtype.unify(self.context, rhs.dtype)
+                target_dtype = _dot_result_dtype(self.context, lhs.dtype, rhs.dtype)
                 if target_dtype is None:
                     return None
                 restype = types.Array(dtype=target_dtype, ndim=2, layout=lhs.layout)
                 return signature(restype, lhs, rhs)
 
             # ND @ 1D or 1D @ ND or ND @ MD
-            if lhs.ndim >= 2 and rhs.ndim == 1:
-                restype = types.Array(dtype=lhs.dtype, ndim=lhs.ndim - 1, layout=lhs.layout)
-                return signature(restype, lhs, rhs)
-
-            if lhs.ndim >= 1 and rhs.ndim >= 2:
-                restype = types.Array(
-                    dtype=lhs.dtype, ndim=lhs.ndim + rhs.ndim - 2, layout=lhs.layout
-                )
+            if lhs.ndim >= 1 and rhs.ndim >= 1:
+                target_dtype = _dot_result_dtype(self.context, lhs.dtype, rhs.dtype)
+                if target_dtype is None:
+                    return None
+                restype = types.Array(dtype=target_dtype, ndim=lhs.ndim + rhs.ndim - 2, layout="C")
                 return signature(restype, lhs, rhs)
 
         return None

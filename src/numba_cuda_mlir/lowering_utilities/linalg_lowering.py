@@ -9,13 +9,19 @@ from numba_cuda_mlir.lowering_utilities import (
     tensor_to_memref,
     memref_to_value_tensor,
     value_tensor_to_storage_memref,
-    array_alloca,
+    array_element_value_load,
     array_element_value_store,
     set_error_code_if_zero,
+    constant,
     convert,
     mul,
     add,
+    or_,
     expensive_coerce_tensor_type,
+    for_each_array_index,
+    get_conversion_signedness,
+    get_storage_type,
+    index_of,
 )
 from numba_cuda_mlir.array_storage import ArrayStorageLayout
 from numba_cuda_mlir.numba_cuda import types
@@ -339,6 +345,15 @@ def lower_transpose(mlir_lower, target, array):
     mlir_lower.store_var(target, tensor_to_memref(transpose_op.results[0]))
 
 
+def _dot_reduce(accumulator, product, element_type):
+    """Combine a product into the running dot-product sum. np.dot of boolean
+    arrays returns bool, whose reduction is a logical OR of the AND-products;
+    arith.addi on i1 would compute parity instead."""
+    if isinstance(element_type, ir.IntegerType) and element_type.width == 1:
+        return or_(accumulator, product)
+    return add(accumulator, product)
+
+
 def lower_linalg_dot(mlir_lower, target, target_type, args):
     lhs_type = mlir_lower.get_numba_type(args[0].name)
     rhs_type = mlir_lower.get_numba_type(args[1].name)
@@ -348,10 +363,8 @@ def lower_linalg_dot(mlir_lower, target, target_type, args):
         lower_linalg_scalar_array_dot(mlir_lower, target, target_type, args)
     elif (lhs_type.ndim == 0 and rhs_type.ndim > 1) or (lhs_type.ndim > 1 and rhs_type.ndim == 0):
         lower_np_binop(mlir_lower, target, target_type, args, linalg.mul)
-    elif lhs_type.ndim >= 2 and rhs_type.ndim == 1:
-        lower_linalg_nd_1d_dot(mlir_lower, target, target_type, args)
-    elif lhs_type.ndim >= 1 and rhs_type.ndim >= 2:
-        lower_linalg_nd_md_dot(mlir_lower, target, target_type, args)
+    elif lhs_type.ndim >= 1 and rhs_type.ndim >= 1:
+        lower_linalg_nd_dot(mlir_lower, target, target_type, args)
     else:
         raise NotImplementedError(f"Not support np.dot between {lhs_type} and {rhs_type}.")
 
@@ -406,239 +419,58 @@ def lower_linalg_scalar_array_dot(mlir_lower, target, target_type, args):
     )
 
 
-def lower_linalg_nd_1d_dot(mlir_lower, target, target_type, args):
-    lhs_type = mlir_lower.get_numba_type(args[0].name)
-    rhs_type = mlir_lower.get_numba_type(args[1].name)
-    lhs_ndim = lhs_type.ndim
-    rhs_ndim = rhs_type.ndim
+def lower_linalg_nd_dot(mlir_lower, target, target_type, args):
+    """
+    Lower np.dot of an N-D array and a 1-D or M-D array: a sum of products over the last
+    dimension of the first array and the only or second-to-last dimension of the second one.
+    """
+    dtype = target_type.dtype
+    element_type = mlir_lower.get_value_type(dtype)
+    lhs_type, rhs_type = (mlir_lower.get_numba_type(arg.name) for arg in args)
+    lhs, rhs = (mlir_lower.load_var(arg) for arg in args)
+    lhs_dims, lhs_ndim = get_array_dims(mlir_lower, args[0], lhs_type)
+    rhs_dims, rhs_ndim = get_array_dims(mlir_lower, args[1], rhs_type)
+    lhs_axis = lhs_ndim - 1
+    rhs_axis = max(rhs_ndim - 2, 0)
+    lhs_size = lhs_dims.pop(lhs_axis)
+    rhs_size = rhs_dims.pop(rhs_axis)
 
-    # Ensure lhs is N-dimensional and rhs is 1D
-    assert lhs_ndim > 1 and rhs_ndim == 1, (
-        f"linalg_nd_1d expects lhs.ndim > 1 and rhs.ndim == 1, got lhs.ndim={lhs_ndim}, rhs.ndim={rhs_ndim}"
-    )
-
-    # Get dimensions
-    lhs_dims = []
-    for i in range(lhs_ndim):
-        index = arith.constant(result=ir.IndexType.get(), value=i)
-        dim = memref.dim(source=mlir_lower.load_var(args[0]), index=index)
-        lhs_dims.append(dim)
-
-    rhs_dim = memref.dim(
-        source=mlir_lower.load_var(args[1]),
-        index=arith.constant(result=ir.IndexType.get(), value=0),
-    )
-
-    # Verify that the last dimension of lhs matches the dimension of rhs
-    dims_match = arith.cmpi(predicate=arith.CmpIPredicate.eq, lhs=lhs_dims[-1], rhs=rhs_dim)
+    dims_mismatch = arith.cmpi(predicate=arith.CmpIPredicate.ne, lhs=lhs_size, rhs=rhs_size)
     error_memref = mlir_lower._get_or_create_error_global()
-    dims_mismatch = arith.xori(dims_match, arith.constant(result=T.i(1), value=1))
     with scf.if_ctx_manager(dims_mismatch):
         set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
         scf.yield_([])
+    # Keep the reads in bounds if the sizes differ
+    size = arith.minui(lhs_size, rhs_size)
 
-    # Result dimensions are all but the last dimension of lhs
-    result_dims = lhs_dims[:-1]
-
-    # Create result memref
-    element_type = mlir_lower.get_value_type(target_type.dtype)
-    if ArrayStorageLayout(target_type).byte_addressed:
-        result_memref = array_alloca(target_type, result_dims)
-    else:
-        result_memref = memref.alloc(
-            memref=mlir_lower.get_mlir_type(target_type),
-            dynamic_sizes=result_dims,
-            symbol_operands=[],
+    def load(array_type, array, indices):
+        value = array_element_value_load(
+            array_type,
+            array,
+            indices,
+            dynamic_shared_memory=mlir_lower._is_dynamic_shared_memory(array),
         )
+        signed = get_conversion_signedness(array_type.dtype, dtype)
+        return convert(value, element_type, signed=signed)
 
-    # Convert inputs to source-level value tensors
-    lhs_tensor = memref_to_value_tensor(lhs_type, mlir_lower.load_var(args[0]))
-    rhs_tensor = memref_to_value_tensor(rhs_type, mlir_lower.load_var(args[1]))
-
-    # Create nested loops to compute dot product
-    def build_nested_dot_loops(result_memref, indices_so_far, dim_idx):
-        if dim_idx == len(result_dims):
-            # Base case - compute dot product over the last dimension
-            last_dim_size = lhs_dims[-1]
-
-            # Create parallel loop to iterate over the last dimension with reduction
-            init_value = arith.constant(
-                result=element_type,
-                value=0.0 if isinstance(element_type, ir.FloatType) else 0,
-            )
-
-            parallel_op = scf.ParallelOp(
-                lowerBound=[arith.constant(result=ir.IndexType.get(), value=0)],
-                upperBound=[last_dim_size],
-                step=[arith.constant(result=ir.IndexType.get(), value=1)],
-                initVals=[init_value],
-                results_=[init_value.type],
-            )
-            parallel_block = ir.Block.create_at_start(parallel_op.regions[0], [ir.IndexType.get()])
-
-            with ir.InsertionPoint(parallel_block):
-                k = parallel_block.arguments[0]
-
-                # Extract elements from lhs and rhs
-                lhs_indices = indices_so_far + [k]
-                rhs_indices = [k]
-
-                lhs_element = tensor.extract(tensor=lhs_tensor, indices=lhs_indices)
-                rhs_element = tensor.extract(tensor=rhs_tensor, indices=rhs_indices)
-
-                # Multiply
-                product = mul(lhs_element, rhs_element)
-
-                # Reduce by adding
-                reduce_op = scf.reduce([product], num_reductions=1)
-                reduction_block = ir.Block.create_at_start(
-                    reduce_op.reductions[0], [product.type, product.type]
-                )
-                with ir.InsertionPoint(reduction_block):
-                    lhs_arg = reduction_block.arguments[0]
-                    rhs_arg = reduction_block.arguments[1]
-                    sum_result = add(lhs_arg, rhs_arg)
-                    scf.reduce_return(sum_result)
-
-            # Store the result from the parallel operation
-            final_sum = parallel_op.results[0]
-            array_element_value_store(target_type, result_memref, indices_so_far, final_sum)
-            return
-
-        # Create loop for current dimension
-        lb = arith.constant(result=ir.IndexType.get(), value=0)
-        ub = result_dims[dim_idx]
-        step = arith.constant(result=ir.IndexType.get(), value=1)
-
-        loop = scf.ForOp(lower_bound=lb, upper_bound=ub, step=step, iter_args=[])
-
+    def store_sum(indices):
+        lhs_indices, rhs_indices = indices[:lhs_axis], indices[lhs_axis:]
+        loop = scf.ForOp(index_of(0), size, index_of(1), iter_args=[constant(0, element_type)])
         with ir.InsertionPoint(loop.body):
-            iv = loop.induction_variable
-            new_indices = indices_so_far + [iv]
-
-            # Recurse to next dimension
-            build_nested_dot_loops(result_memref, new_indices, dim_idx + 1)
-            scf.yield_([])
-
-    # Start the nested loop construction
-    build_nested_dot_loops(result_memref, [], 0)
-    mlir_lower.store_var(target, result_memref)
-
-
-def lower_linalg_nd_md_dot(mlir_lower, target, target_type, args):
-    lhs_type = mlir_lower.get_numba_type(args[0].name)
-    rhs_type = mlir_lower.get_numba_type(args[1].name)
-    lhs_ndim = lhs_type.ndim
-    rhs_ndim = rhs_type.ndim
-
-    # Get dimensions
-    lhs_dims = []
-    for i in range(lhs_ndim):
-        index = arith.constant(result=ir.IndexType.get(), value=i)
-        dim = memref.dim(source=mlir_lower.load_var(args[0]), index=index)
-        lhs_dims.append(dim)
-
-    rhs_dims = []
-    for i in range(rhs_ndim):
-        index = arith.constant(result=ir.IndexType.get(), value=i)
-        dim = memref.dim(source=mlir_lower.load_var(args[1]), index=index)
-        rhs_dims.append(dim)
-
-    # Verify that the last dimension of lhs matches the second last dimension of rhs
-    dims_match = arith.cmpi(predicate=arith.CmpIPredicate.eq, lhs=lhs_dims[-1], rhs=rhs_dims[-2])
-    error_memref = mlir_lower._get_or_create_error_global()
-    dims_mismatch = arith.xori(dims_match, arith.constant(result=T.i(1), value=1))
-    with scf.if_ctx_manager(dims_mismatch):
-        set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
-        scf.yield_([])
-
-    # Result dimensions: all but the last dimension of lhs + all but the second last dimension of rhs
-    result_dims = lhs_dims[:-1] + rhs_dims[:-2] + [rhs_dims[-1]]
-
-    # Create result memref
-    element_type = mlir_lower.get_value_type(target_type.dtype)
-    if ArrayStorageLayout(target_type).byte_addressed:
-        result_memref = array_alloca(target_type, result_dims)
-    else:
-        result_memref = memref.alloc(
-            memref=mlir_lower.get_mlir_type(target_type),
-            dynamic_sizes=result_dims,
-            symbol_operands=[],
-        )
-
-    # Convert inputs to source-level value tensors
-    lhs_tensor = memref_to_value_tensor(lhs_type, mlir_lower.load_var(args[0]))
-    rhs_tensor = memref_to_value_tensor(rhs_type, mlir_lower.load_var(args[1]))
-
-    # Create nested loops to compute dot product
-    def build_nested_dot_loops(result_memref, indices_so_far, dim_idx):
-        if dim_idx == len(result_dims):
-            # Base case - compute dot product over the reduction dimension
-            reduction_dim_size = lhs_dims[-1]  # same as rhs_dims[-2]
-
-            # Create parallel loop to iterate over the last dimension with reduction
-            init_value = arith.constant(
-                result=element_type,
-                value=0.0 if isinstance(element_type, ir.FloatType) else 0,
+            k = loop.induction_variable
+            product = mul(
+                load(lhs_type, lhs, [*lhs_indices, k]),
+                load(rhs_type, rhs, [*rhs_indices[:rhs_axis], k, *rhs_indices[rhs_axis:]]),
             )
+            scf.yield_([_dot_reduce(loop.inner_iter_args[0], product, element_type)])
+        array_element_value_store(target_type, result, indices, loop.results[0])
 
-            parallel_op = scf.ParallelOp(
-                lowerBound=[arith.constant(result=ir.IndexType.get(), value=0)],
-                upperBound=[reduction_dim_size],
-                step=[arith.constant(result=ir.IndexType.get(), value=1)],
-                initVals=[init_value],
-                results_=[init_value.type],
-            )
-            parallel_block = ir.Block.create_at_start(parallel_op.regions[0], [ir.IndexType.get()])
-
-            with ir.InsertionPoint(parallel_block):
-                k = parallel_block.arguments[0]
-
-                lhs_indices = indices_so_far[: len(lhs_dims) - 1] + [k]
-                rhs_indices = (
-                    indices_so_far[len(lhs_dims) - 1 : len(lhs_dims) - 1 + len(rhs_dims) - 2]
-                    + [k]
-                    + [indices_so_far[-1]]
-                )
-
-                lhs_element = tensor.extract(tensor=lhs_tensor, indices=lhs_indices)
-                rhs_element = tensor.extract(tensor=rhs_tensor, indices=rhs_indices)
-
-                product = mul(lhs_element, rhs_element)
-
-                reduce_op = scf.reduce([product], num_reductions=1)
-                reduction_block = ir.Block.create_at_start(
-                    reduce_op.reductions[0], [product.type, product.type]
-                )
-                with ir.InsertionPoint(reduction_block):
-                    lhs_arg = reduction_block.arguments[0]
-                    rhs_arg = reduction_block.arguments[1]
-                    sum_result = add(lhs_arg, rhs_arg)
-                    scf.reduce_return(sum_result)
-
-            # Store the result from the parallel operation
-            final_sum = parallel_op.results[0]
-            array_element_value_store(target_type, result_memref, indices_so_far, final_sum)
-            return
-
-        # Create loop for current dimension
-        lb = arith.constant(result=ir.IndexType.get(), value=0)
-        ub = result_dims[dim_idx]
-        step = arith.constant(result=ir.IndexType.get(), value=1)
-
-        loop = scf.ForOp(lower_bound=lb, upper_bound=ub, step=step, iter_args=[])
-
-        with ir.InsertionPoint(loop.body):
-            iv = loop.induction_variable
-            new_indices = indices_so_far + [iv]
-
-            # Recurse to next dimension
-            build_nested_dot_loops(result_memref, new_indices, dim_idx + 1)
-            scf.yield_([])
-
-    # Start the nested loop construction
-    build_nested_dot_loops(result_memref, [], 0)
-    mlir_lower.store_var(target, result_memref)
+    result_type = ir.MemRefType.get(
+        [ir.ShapedType.get_dynamic_size()] * target_type.ndim, get_storage_type(dtype)
+    )
+    result = memref.alloc(result_type, lhs_dims + rhs_dims, [])
+    for_each_array_index(result, store_sum)
+    mlir_lower.store_var(target, result)
 
 
 def lower_linalg_dot_vector(mlir_lower, target, target_type, args):
@@ -690,7 +522,7 @@ def lower_linalg_dot_vector(mlir_lower, target, target_type, args):
 
             product = mul(lhs_element, rhs_element)
             current_value = tensor.extract(tensor=current_result, indices=[c0, c0])
-            new_value = add(current_value, product)
+            new_value = _dot_reduce(current_value, product, element_type)
 
             updated_result = tensor.insert(scalar=new_value, dest=current_result, indices=[c0, c0])
             scf.yield_([updated_result])

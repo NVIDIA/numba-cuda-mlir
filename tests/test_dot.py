@@ -10,6 +10,8 @@ from numba_cuda_mlir import cuda
 
 def values(shape, dtype=np.float64):
     x = np.arange(np.prod(shape)) % 23 - 7
+    if np.issubdtype(dtype, np.bool_):
+        return (np.arange(np.prod(shape)) % 3 != 0).reshape(shape)
     if np.issubdtype(dtype, np.floating):
         x = x + 0.5
     return x.astype(dtype).reshape(shape)
@@ -59,6 +61,40 @@ def test_dot_shapes(shape_a, shape_b):
 def test_dot_dtypes(dtype_a, dtype_b):
     assert_dot_matches_numpy(values((2, 3), dtype_a), values(3, dtype_b))
     assert_dot_matches_numpy(values(3, dtype_a), values((3, 2), dtype_b))
+
+
+BOOLEAN_DTYPE_PAIRS = [
+    (np.bool_, np.bool_),
+    (np.bool_, np.float64),
+    (np.float64, np.bool_),
+    (np.bool_, np.int32),
+    (np.int32, np.bool_),
+    (np.bool_, np.int8),
+    (np.int8, np.bool_),
+    (np.bool_, np.uint8),
+    (np.uint8, np.bool_),
+]
+
+
+@pytest.mark.parametrize("dtype_a,dtype_b", BOOLEAN_DTYPE_PAIRS)
+def test_dot_boolean(dtype_a, dtype_b):
+    assert_dot_matches_numpy(values((2, 3), dtype_a), values(3, dtype_b))
+    assert_dot_matches_numpy(values(3, dtype_a), values((3, 2), dtype_b))
+    assert_dot_matches_numpy(values((2, 3), dtype_a), values((3, 4), dtype_b))
+
+
+@pytest.mark.parametrize("dtype_a,dtype_b", BOOLEAN_DTYPE_PAIRS)
+def test_dot_1d_boolean(dtype_a, dtype_b):
+    @cuda.jit
+    def kernel(a, b, out):
+        out[0] = np.dot(a, b)
+
+    a = values(6, dtype_a)
+    b = values(6, dtype_b)
+    expected = np.dot(a, b)
+    out = np.zeros(1, dtype=np.asarray(expected).dtype)
+    kernel[1, 1](a, b, out)
+    np.testing.assert_array_equal(out[0], expected)
 
 
 def test_dot_fortran_order():
